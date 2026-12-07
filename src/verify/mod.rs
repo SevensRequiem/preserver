@@ -1,6 +1,7 @@
 //! Decides whether a downloaded file may become visible, and says how it was trusted.
 
 pub(crate) mod pgp;
+pub(crate) mod sigsum;
 mod sums;
 #[cfg(test)]
 pub(crate) mod testkey;
@@ -8,7 +9,7 @@ pub(crate) mod testkey;
 use crate::catalog::{SigOver, Source};
 use crate::keys::{self, Keyring, RsaKey};
 use crate::platform;
-use crate::resolve::{Item, hex, url_base};
+use crate::resolve::{Item, hex, unhex, url_base};
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::BTreeMap;
@@ -18,6 +19,8 @@ use std::path::{Path, PathBuf};
 
 /// Signatures, sums files and keys are read whole; nothing honest comes near this.
 pub(crate) const SIDE_LIMIT: u64 = 16 << 20;
+/// A Sigsum proof is about 2 KiB: 520 bytes, 75 per tree level and 220 per cosignature.
+const PROOF_LIMIT: u64 = 64 << 10;
 /// Decoder memory for a signed `.xz`, in KiB: four times what `xz -9` needs (64 MiB).
 /// Most an honest tarball inflates by under xz.
 pub(crate) const XZ_RATIO: u64 = 64;
@@ -26,6 +29,8 @@ pub(crate) const XZ_MEM_KIB: u32 = 256 << 10;
 pub(crate) struct Verifier<'a> {
     pub keys: &'a [Keyring<'a>],
     pub rsa: &'a [RsaKey<'a>],
+    /// Sigsum trust policies by name.
+    pub sigsum: &'a [(&'a str, sigsum::Policy)],
     /// `tofu.json`: the hash first seen for each url that nothing else vouches for.
     pub tofu: &'a Path,
     /// Raises a desktop notification: urgent, title, body.
@@ -37,14 +42,14 @@ pub(crate) fn side(file: &Path, url: &str) -> PathBuf {
     file.with_file_name(url_base(url))
 }
 
-fn read_side(path: &Path) -> Result<Vec<u8>> {
+fn read_side(path: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     File::open(path)
         .with_context(|| path.display().to_string())?
-        .take(SIDE_LIMIT + 1)
+        .take(limit + 1)
         .read_to_end(&mut out)?;
-    if out.len() as u64 > SIDE_LIMIT {
-        bail!("{} is larger than {SIDE_LIMIT} bytes", path.display());
+    if out.len() as u64 > limit {
+        bail!("{} is larger than {limit} bytes", path.display());
     }
     Ok(out)
 }
@@ -89,11 +94,40 @@ impl Verifier<'_> {
     }
 
     /// Checks the detached signature `sig` over `data` and returns the signer's label.
-    fn check_sig(&self, s: &Source, sig: &Path, data: &Path) -> Result<String> {
+    /// `sha256` is `data`'s hash, which a Sigsum proof covers in place of the bytes.
+    fn check_sig(
+        &self,
+        s: &Source,
+        sig: &Path,
+        data: &Path,
+        sha256: Option<&str>,
+    ) -> Result<String> {
+        if !s.sigsum_policy.is_empty() {
+            let policy = self
+                .sigsum
+                .iter()
+                .find(|(n, _)| *n == s.sigsum_policy)
+                .map(|(_, p)| p)
+                .with_context(|| {
+                    format!("sigsum policy {:?} is not compiled in", s.sigsum_policy)
+                })?;
+            let Some(sha256) = sha256 else {
+                bail!("a sigsum proof covers a file, not a sums file");
+            };
+            let keys = s
+                .sigsum_keys
+                .iter()
+                .map(|k| sigsum::ssh_ed25519(k).context("bad sigsum key in catalog"))
+                .collect::<Result<Vec<_>>>()?;
+            let proof = String::from_utf8(read_side(sig, PROOF_LIMIT)?).context("sigsum proof")?;
+            sigsum::verify(policy, &keys, &unhex(sha256)?, &proof)?;
+            return Ok(format!("sigsum:{}", s.sigsum_policy));
+        }
         if !s.minisign.is_empty() {
             let key = minisign_verify::PublicKey::from_base64(&s.minisign)
                 .map_err(|e| anyhow::anyhow!("bad minisign key in catalog: {e}"))?;
-            let text = String::from_utf8(read_side(sig)?).context("minisign signature")?;
+            let text =
+                String::from_utf8(read_side(sig, SIDE_LIMIT)?).context("minisign signature")?;
             let sig = minisign_verify::Signature::decode(&text)
                 .map_err(|e| anyhow::anyhow!("minisign: {e}"))?;
             let mut v = key
@@ -127,7 +161,7 @@ impl Verifier<'_> {
                 None => Box::new(f),
             })
         };
-        let signer = pgp::detached(&ring, &read_side(sig)?, &mut open)?;
+        let signer = pgp::detached(&ring, &read_side(sig, SIDE_LIMIT)?, &mut open)?;
         signer.pinned(&s.signers)?;
         Ok(format!("gpg:{}", signer.primary))
     }
@@ -138,16 +172,16 @@ impl Verifier<'_> {
         let sf = side(file, sums_url);
         let name = file_name(&sf);
         let text = if s.sums_sig == "clear" {
-            let (signer, covered) =
-                pgp::clearsigned(&self.ring(s)?, &read_side(&sf)?).with_context(|| name.clone())?;
+            let (signer, covered) = pgp::clearsigned(&self.ring(s)?, &read_side(&sf, SIDE_LIMIT)?)
+                .with_context(|| name.clone())?;
             signer.pinned(&s.signers).with_context(|| name.clone())?;
             covered
         } else {
             if let Some(sig_url) = &it.sums_sig_url {
-                self.check_sig(s, &side(file, sig_url), &sf)
+                self.check_sig(s, &side(file, sig_url), &sf, None)
                     .with_context(|| name.clone())?;
             }
-            String::from_utf8_lossy(&read_side(&sf)?).into_owned()
+            String::from_utf8_lossy(&read_side(&sf, SIDE_LIMIT)?).into_owned()
         };
         sums::find_sum(&text, &it.name)
             .map(str::to_string)
@@ -244,7 +278,7 @@ impl Verifier<'_> {
         }
         if let Some(sig_url) = &it.sig_url {
             let signer = self
-                .check_sig(s, &side(file, sig_url), file)
+                .check_sig(s, &side(file, sig_url), file, Some(&h256))
                 .with_context(|| it.name.clone())?;
             how.push(signer);
         }
@@ -295,6 +329,15 @@ mod tests {
 
         /// Runs `f` with a verifier over `keys` whose notifications land in `notes`.
         fn with<R>(&self, keys: &[Keyring], f: impl FnOnce(&Verifier) -> R) -> R {
+            self.with_sigsum(keys, &[], f)
+        }
+
+        fn with_sigsum<R>(
+            &self,
+            keys: &[Keyring],
+            sigsum: &[(&str, sigsum::Policy)],
+            f: impl FnOnce(&Verifier) -> R,
+        ) -> R {
             let tofu = self.tmp.path().join("state/tofu.json");
             let note = |_: bool, title: &str, body: &str| {
                 self.notes.lock().unwrap().push(format!("{title}: {body}"));
@@ -302,6 +345,7 @@ mod tests {
             f(&Verifier {
                 keys,
                 rsa: &[],
+                sigsum,
                 tofu: &tofu,
                 note: &note,
             })
@@ -499,6 +543,62 @@ mod tests {
             std::fs::write(&file, b"Test").unwrap();
             let err = v.item(&s, &it, &file).unwrap_err();
             assert!(format!("{err:#}").contains("bad signature"), "{err:#}");
+        });
+    }
+
+    #[test]
+    fn sigsum_proof_end_to_end() {
+        let log = sigsum::tests::TestLog::new();
+        let policy = sigsum::Policy::parse(&log.policy_text("group q 2 w0 w1 w2\nquorum q\n"));
+        let policies = [("test", policy.unwrap())];
+        let env = Env::new();
+        let file = env.write("age.tar.gz", DATA);
+        let msg: [u8; 32] = Sha256::digest(DATA).into();
+        let proof = env.write(
+            "age.tar.gz.proof",
+            log.proof_text(&msg, 6, 5, &[0, 2]).as_bytes(),
+        );
+        let mut s = source();
+        s.sig = ".proof".into();
+        s.sigsum_policy = "test".into();
+        s.sigsum_keys = vec![log.submitter_ssh()];
+        let mut it = item("age.tar.gz");
+        it.sha256 = sha256(DATA);
+        it.sig_url = Some(format!("{}.proof", it.url));
+        let err = |v: &Verifier, s: &Source, it: &Item| {
+            format!("{:#}", v.item(s, it, &file).unwrap_err())
+        };
+        env.with_sigsum(&[], &policies, |v| {
+            assert_eq!(
+                v.item(&s, &it, &file).unwrap(),
+                ("hash+sigsum:test".into(), sha256(DATA))
+            );
+            let mut other = s.clone();
+            other.sigsum_policy = "sigsum-generic-2025-1".into();
+            assert!(err(v, &other, &it).contains("not compiled in"));
+            let mut sums = item("age.tar.gz");
+            sums.sums_url = Some("https://example.invalid/d/SHA256SUMS".into());
+            sums.sums_sig_url = Some("https://example.invalid/d/SHA256SUMS.proof".into());
+            env.write(
+                "SHA256SUMS",
+                format!("{}  age.tar.gz\n", sha256(DATA)).as_bytes(),
+            );
+            env.write(
+                "SHA256SUMS.proof",
+                log.proof_text(&msg, 6, 5, &[0, 2]).as_bytes(),
+            );
+            assert!(err(v, &s, &sums).contains("not a sums file"));
+            it.sha256.clear();
+            std::fs::write(&file, b"a release.\n").unwrap();
+            assert!(err(v, &s, &it).contains("bad signature"));
+            std::fs::write(&file, DATA).unwrap();
+            std::fs::write(&proof, vec![b'\n'; 64 << 10]).unwrap();
+            assert!(err(v, &s, &it).contains("malformed"));
+            std::fs::write(&proof, vec![b'\n'; (64 << 10) + 1]).unwrap();
+            assert!(err(v, &s, &it).contains("larger than"));
+        });
+        env.with(&[], |v| {
+            assert!(err(v, &s, &it).contains("not compiled in"));
         });
     }
 

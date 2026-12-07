@@ -1,7 +1,31 @@
 //! The trust anchors, compiled in. `keys/FINGERPRINTS` lists every primary key in them and a
 //! test holds the two together; `keys/fetch.sh` fetches a missing one and never replaces one.
 
+use crate::verify::sigsum::Policy;
+use std::sync::LazyLock;
+
 pub(crate) type Keyring<'a> = (&'a str, &'a [u8]);
+
+/// Sigsum trust policies by name, as published (sigsum-rs `builtin-policies/`).
+pub(crate) const SIGSUM_POLICIES: &[(&str, &str)] = &[(
+    "sigsum-generic-2025-1",
+    include_str!("../keys/sigsum/sigsum-generic-2025-1.policy"),
+)];
+
+#[expect(
+    clippy::expect_used,
+    reason = "compiled-in text; a test parses every policy"
+)]
+pub(crate) static SIGSUM: LazyLock<Vec<(&'static str, Policy)>> = LazyLock::new(|| {
+    SIGSUM_POLICIES
+        .iter()
+        .map(|(name, text)| (*name, Policy::parse(text).expect("built-in sigsum policy")))
+        .collect()
+});
+
+pub(crate) fn policy(name: &str) -> Option<&'static Policy> {
+    SIGSUM.iter().find(|(n, _)| *n == name).map(|(_, p)| p)
+}
 
 pub(crate) const EMBEDDED: &[Keyring<'static>] = &[
     ("alpine-ncopa", include_bytes!("../keys/alpine-ncopa.gpg")),

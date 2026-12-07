@@ -91,6 +91,7 @@ impl Env {
             verifier: Verifier {
                 keys: &[("test", &ring)],
                 rsa: &rsa,
+                sigsum: &[],
                 tofu: &self.paths.tofu,
                 note: &note,
             },

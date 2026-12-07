@@ -4636,6 +4636,7 @@ dependencies = [
  "proptest",
  "quick-xml 0.42.0",
  "regex",
+ "ring",
  "rpassword",
  "rsa",
  "rustix 1.1.6",

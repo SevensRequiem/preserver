@@ -1,4 +1,5 @@
 use crate::keys;
+use crate::verify::sigsum;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde::Deserialize;
@@ -192,6 +193,10 @@ pub(crate) struct Source {
     pub keyring: String,
     pub signers: Vec<String>,
     pub minisign: String,
+    /// The compiled-in Sigsum policy (`keys/sigsum/`) under which `sig` names each file's proof.
+    pub sigsum_policy: String,
+    /// The submitters' keys, `ssh-ed25519 <base64>` lines without a comment.
+    pub sigsum_keys: Vec<String>,
     /// The embedded keyring a downloaded key file must still match.
     pub stored: String,
 
@@ -272,9 +277,14 @@ impl Source {
         if !self.minisign.is_empty() && !valid_minisign_key(&self.minisign) {
             bail!("bad minisign key");
         }
+        self.validate_sigsum()?;
         // Fail closed here as well as at verification: a signature nothing can check is a bug.
         let signed = !self.sig.is_empty() || !self.sums_sig.is_empty() || self.sig_over.is_some();
-        if signed && self.minisign.is_empty() && self.keyring.is_empty() {
+        if signed
+            && self.minisign.is_empty()
+            && self.keyring.is_empty()
+            && self.sigsum_policy.is_empty()
+        {
             bail!("has a signature but no keyring");
         }
         for ring in [&self.keyring, &self.stored] {
@@ -287,6 +297,42 @@ impl Source {
 }
 
 impl Source {
+    /// A Sigsum proof is the file's only signature: it covers the file's hash, not a sums file,
+    /// and no keyring or minisign key takes part.
+    fn validate_sigsum(&self) -> Result<()> {
+        if self.sigsum_policy.is_empty() != self.sigsum_keys.is_empty() {
+            bail!("sigsum_policy and sigsum_keys go together");
+        }
+        if self.sigsum_policy.is_empty() {
+            return Ok(());
+        }
+        if keys::policy(&self.sigsum_policy).is_none() {
+            bail!(
+                "sigsum policy {:?} is not compiled in (keys/sigsum/)",
+                self.sigsum_policy
+            );
+        }
+        if let Some(k) = self
+            .sigsum_keys
+            .iter()
+            .find(|k| sigsum::ssh_ed25519(k).is_err())
+        {
+            bail!("bad sigsum key {k:?}");
+        }
+        if self.sig.is_empty() {
+            bail!("sigsum needs sig, the suffix of each file's proof");
+        }
+        if !self.keyring.is_empty()
+            || !self.minisign.is_empty()
+            || !self.signers.is_empty()
+            || !self.sums_sig.is_empty()
+            || self.sig_over.is_some()
+        {
+            bail!("sigsum takes no keyring, minisign, signers, sums_sig or sig_over");
+        }
+        Ok(())
+    }
+
     fn validate_format(&self, kind: Kind) -> Result<()> {
         let Some(format) = self.format else {
             if kind == Kind::Repo {
@@ -708,6 +754,78 @@ mod tests {
             one("")
         );
         assert!(Catalog::parse(&dup).is_err(), "duplicate set");
+    }
+
+    #[test]
+    fn sigsum_validation() {
+        const BASE: &str = "name = \"a\"\nkind = \"http\"\nresolve = \"static\"";
+        const POLICY: &str = "sigsum_policy = \"sigsum-generic-2025-1\"";
+        const KEYS: &str = "sigsum_keys = [\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAz2WM5CyPLqiNjk7CLl4roDXwKhQ0QExXLebukZEZFS\"]";
+        let good = format!("{BASE}\nsig = \".proof\"\n{POLICY}\n{KEYS}");
+        let cat = Catalog::parse(&one(&good)).unwrap();
+        assert_eq!(cat.sets[0].sources[0].sigsum_keys.len(), 1);
+        let cases = [
+            (
+                "policy without keys",
+                format!("{BASE}\nsig = \".proof\"\n{POLICY}"),
+                "go together",
+            ),
+            (
+                "keys without policy",
+                format!("{BASE}\nsig = \".proof\"\n{KEYS}"),
+                "go together",
+            ),
+            (
+                "unknown policy",
+                format!(
+                    "{BASE}\nsig = \".proof\"\nsigsum_policy = \"sigsum-generic-2024-1\"\n{KEYS}"
+                ),
+                "not compiled in",
+            ),
+            (
+                "rsa key",
+                format!(
+                    "{BASE}\nsig = \".proof\"\n{POLICY}\nsigsum_keys = [\"ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAAAgQC7\"]"
+                ),
+                "bad sigsum key",
+            ),
+            (
+                "key with a comment",
+                good.replace("\"]", " age\"]"),
+                "bad sigsum key",
+            ),
+            (
+                "without sig",
+                format!("{BASE}\n{POLICY}\n{KEYS}"),
+                "sigsum needs sig",
+            ),
+            (
+                "with a keyring",
+                format!("{good}\nkeyring = \"rust\""),
+                "sigsum takes no keyring",
+            ),
+            (
+                "with minisign",
+                format!(
+                    "{good}\nminisign = \"RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\""
+                ),
+                "sigsum takes no keyring",
+            ),
+            (
+                "with sums_sig",
+                format!("{good}\nsums = \"SHA256SUMS\"\nsums_sig = \".asc\""),
+                "sigsum takes no keyring",
+            ),
+            (
+                "with sig_over",
+                format!("{good}\nsig_over = \"xz\""),
+                "sigsum takes no keyring",
+            ),
+        ];
+        for (name, source, want) in cases {
+            let err = format!("{:#}", Catalog::parse(&one(&source)).unwrap_err());
+            assert!(err.contains(want), "{name}: {err}");
+        }
     }
 
     #[test]

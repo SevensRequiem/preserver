@@ -21,6 +21,7 @@ minisign-verify = "=0.3.0"
 pgp = { version = "=0.21.1", default-features = false }
 quick-xml = { version = "=0.42.0", default-features = false }
 regex = "=1.13.1"
+ring = "=0.17.14"
 rsa = { version = "=0.9.10", default-features = false, features = ["std", "pem"] }
 rpassword = "=7.5.5"
 ruzstd = "=0.9.1"
