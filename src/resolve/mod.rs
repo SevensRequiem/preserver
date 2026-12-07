@@ -5,7 +5,7 @@ mod json;
 pub(crate) mod listing;
 
 use crate::catalog::{Kind, Resolve, SigOver, Source};
-use crate::net::download::Downloader;
+use crate::net::download::{Downloader, HttpStatus};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -39,6 +39,17 @@ pub(crate) struct Resolver<'a> {
 
 pub(crate) const GH_API: &str = "https://api.github.com/repos/";
 pub(crate) const HF_BASE: &str = "https://huggingface.co/";
+
+/// `releases/latest` answered 404: the repo has no release yet, or is deleted or private.
+/// GitHub does not say which, so only the caller's prior-version rule makes it safe to skip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NoRelease;
+
+impl std::fmt::Display for NoRelease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no release")
+    }
+}
 
 /// A file name that is safe inside the staging directory.
 pub(crate) fn valid_file_name(s: &str) -> bool {
@@ -255,7 +266,14 @@ impl Resolver<'_> {
                 .with_context(|| format!("{}: no release tag matches {}", s.repo, s.pattern))?
         } else {
             let url = format!("{}{}/releases/latest", self.gh_api, s.repo);
-            serde_json::from_slice(&self.get(&url, DOC_LIMIT)?)?
+            let body = self.get(&url, DOC_LIMIT).map_err(|e| {
+                if e.downcast_ref::<HttpStatus>() == Some(&HttpStatus(404)) {
+                    e.context(NoRelease)
+                } else {
+                    e
+                }
+            })?;
+            serde_json::from_slice(&body)?
         };
         let mut items: Vec<Item> = Vec::new();
         for g in &s.assets {
@@ -528,6 +546,30 @@ pub(crate) mod tests {
 
         s.assets = vec!["nothing-*".into()];
         assert!(r.resolve(&s).is_err());
+    }
+
+    #[test]
+    fn a_missing_latest_release_is_no_release_and_other_statuses_are_not() {
+        let srv = serve(&[]);
+        let dl = downloader();
+        let base = srv.url("");
+        let r = resolver(&dl, &base);
+        let mut s = http(Resolve::GhLatest);
+        s.repo = "o/r".into();
+        s.assets = vec!["*".into()];
+        let e = r.resolve(&s).unwrap_err();
+        assert!(e.downcast_ref::<NoRelease>().is_some(), "{e:#}");
+        assert_eq!(e.downcast_ref::<HttpStatus>(), Some(&HttpStatus(404)));
+        let text = format!("{e:#}");
+        assert!(
+            text.contains(&format!("{base}o/r/releases/latest")) && text.contains("HTTP 404"),
+            "{text}"
+        );
+
+        srv.set(|b| b.status = Some(403));
+        let e = r.resolve(&s).unwrap_err();
+        assert!(e.downcast_ref::<NoRelease>().is_none(), "{e:#}");
+        assert_eq!(e.downcast_ref::<HttpStatus>(), Some(&HttpStatus(403)));
     }
 
     #[test]

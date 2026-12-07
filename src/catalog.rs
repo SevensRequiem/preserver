@@ -12,6 +12,10 @@ const EMBEDDED: &str = include_str!("../catalog.toml");
 pub(crate) struct Catalog {
     #[serde(rename = "set")]
     pub sets: Vec<Set>,
+    /// The recovery kit's inputs: fetched like a set into `.state/kit/`, never listed with the
+    /// sets, so `select`, `enqueue_all`, INDEX and `public --list` do not see it.
+    #[serde(default)]
+    pub kit: Option<Set>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -67,6 +71,23 @@ impl Set {
             .filter(|s| v.sources.contains(&s.name))
             .map(|s| s.est)
             .sum()
+    }
+
+    /// Defaults `keep`, then checks every source and the variants.
+    fn validate(&mut self) -> Result<()> {
+        if self.keep == 0 {
+            self.keep = 2;
+        }
+        let mut names = HashSet::new();
+        for src in &self.sources {
+            src.validate()
+                .with_context(|| format!("catalog: {}/{}", self.name, src.name))?;
+            if !names.insert(&src.name) {
+                bail!("catalog: duplicate source {}/{}", self.name, src.name);
+            }
+        }
+        self.validate_variants()
+            .with_context(|| format!("catalog: {}", self.name))
     }
 
     fn validate_variants(&self) -> Result<()> {
@@ -199,6 +220,9 @@ pub(crate) struct Source {
     pub sigsum_keys: Vec<String>,
     /// The embedded keyring a downloaded key file must still match.
     pub stored: String,
+    /// `[kit]` with `gh-latest` only: a 404 from `releases/latest` is no failure while the
+    /// newest kit version has nothing from this source either.
+    pub unreleased_ok: bool,
 
     /// Repo sources only.
     pub format: Option<RepoFormat>,
@@ -262,6 +286,9 @@ impl Source {
             if self.name == "git" || version_dir.is_match(&self.name) {
                 bail!("reserved name for an in-place source");
             }
+        }
+        if self.unreleased_ok && self.resolve != Some(Resolve::GhLatest) {
+            bail!("unreleased_ok needs resolve = \"gh-latest\"");
         }
         self.validate_format(kind)?;
         self.validate_listing()?;
@@ -477,19 +504,27 @@ impl Catalog {
             {
                 bail!("catalog: bad, reserved or duplicate set {:?}", set.name);
             }
-            if set.keep == 0 {
-                set.keep = 2;
+            if let Some(src) = set.sources.iter().find(|s| s.unreleased_ok) {
+                bail!(
+                    "catalog: {}/{}: unreleased_ok is for [kit] only",
+                    set.name,
+                    src.name
+                );
             }
-            let mut names = HashSet::new();
-            for src in &set.sources {
-                src.validate()
-                    .with_context(|| format!("catalog: {}/{}", set.name, src.name))?;
-                if !names.insert(&src.name) {
-                    bail!("catalog: duplicate source {}/{}", set.name, src.name);
-                }
+            set.validate()?;
+        }
+        if let Some(kit) = &mut c.kit {
+            if kit.name != "kit" {
+                bail!("catalog: [kit] must be named \"kit\", not {:?}", kit.name);
             }
-            set.validate_variants()
-                .with_context(|| format!("catalog: {}", set.name))?;
+            // The kit job fetches versioned files only; an in-place source would be ignored.
+            if let Some(src) = kit.sources.iter().find(|s| s.kind().in_place()) {
+                bail!(
+                    "catalog: kit/{}: the kit takes http and hf sources only",
+                    src.name
+                );
+            }
+            kit.validate()?;
         }
         Ok(c)
     }
@@ -824,6 +859,58 @@ mod tests {
         ];
         for (name, source, want) in cases {
             let err = format!("{:#}", Catalog::parse(&one(&source)).unwrap_err());
+            assert!(err.contains(want), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn kit_validation() {
+        const GH: &str = "name = \"a\"\nkind = \"http\"\nresolve = \"gh-latest\"\nrepo = \"o/r\"\nassets = [\"*\"]\nlicense = \"MIT\"";
+        let c = Catalog::embedded().unwrap();
+        let kit = c.kit.as_ref().unwrap();
+        assert_eq!(kit.name, "kit");
+        assert!(c.sets.iter().all(|s| s.name != "kit"));
+        let names: Vec<&str> = kit.sources.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["age", "preserver"]);
+        assert!(!kit.sources[0].unreleased_ok && !kit.sources[0].sigsum_keys.is_empty());
+        assert!(kit.sources[1].unreleased_ok);
+
+        let kit = |name: &str, source: &str| {
+            format!(
+                "{}[kit]\nname = \"{name}\"\ntitle = \"t\"\npriority = 0\nestimate = 1\n[[kit.source]]\n{source}\n",
+                one("name = \"g\"\nkind = \"git\"\nurl = \"https://x\"")
+            )
+        };
+        let ok = Catalog::parse(&kit("kit", &format!("{GH}\nunreleased_ok = true"))).unwrap();
+        assert!(ok.kit.unwrap().sources[0].unreleased_ok);
+        let cases = [
+            ("misnamed", kit("tools", GH), "must be named \"kit\""),
+            (
+                "unreleased_ok in a set",
+                one(&format!("{GH}\nunreleased_ok = true")),
+                "unreleased_ok is for [kit] only",
+            ),
+            (
+                "unreleased_ok without gh-latest",
+                kit(
+                    "kit",
+                    "name = \"a\"\nkind = \"http\"\nresolve = \"static\"\nurls = [\"https://x/a\"]\nunreleased_ok = true",
+                ),
+                "unreleased_ok needs resolve",
+            ),
+            (
+                "in-place source",
+                kit("kit", "name = \"a\"\nkind = \"git\"\nurl = \"https://x\""),
+                "http and hf sources only",
+            ),
+            (
+                "duplicate source",
+                format!("{}[[kit.source]]\n{GH}\n", kit("kit", GH)),
+                "duplicate source kit/a",
+            ),
+        ];
+        for (name, text, want) in cases {
+            let err = format!("{:#}", Catalog::parse(&text).unwrap_err());
             assert!(err.contains(want), "{name}: {err}");
         }
     }

@@ -1503,3 +1503,39 @@ est = 206
 [[set.variant]]
 name = "no-gutenberg"
 sources = ["linux-git", "llvm-bin"]
+
+# The recovery kit's inputs, outside the sets: fetched into <archive>/.state/kit/<date>/ by the kit job
+# and never listed in INDEX, `public --list` or the copy set names.
+[kit]
+name = "kit"
+title = "Recovery kit inputs"
+priority = 0
+estimate = 0.3
+keep = 1
+use = "What reads the archive on a machine with only the drive: age and preserver release binaries."
+
+[[kit.source]]
+name = "age"
+kind = "http"
+resolve = "gh-latest"
+repo = "FiloSottile/age"
+assets = ["age-v*-linux-amd64.tar.gz", "age-v*-linux-arm64.tar.gz", "age-v*-windows-amd64.zip", "age-v*-source.tar.gz"]
+sig = ".proof"
+sigsum_policy = "sigsum-generic-2025-1"
+sigsum_keys = [
+  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM1WpnEswJLPzvXJDiswowy48U+G+G1kmgwUE2eaRHZG",
+  "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAz2WM5CyPLqiNjk7CLl4roDXwKhQ0QExXLebukZEZFS",
+]
+license = "BSD-3-Clause"
+est = 0.05
+
+[[kit.source]]
+name = "preserver"
+kind = "http"
+resolve = "gh-latest"
+repo = "SevensRequiem/preserver"
+assets = ["preserver-x86_64-unknown-linux-musl", "preserver-aarch64-unknown-linux-musl", "preserver-x86_64-pc-windows-msvc.exe", "preserver-gui-x86_64-unknown-linux-gnu", "preserver-gui-x86_64-pc-windows-msvc.exe", "preserver-install.tar.gz"]
+sums = "SHA256SUMS"
+unreleased_ok = true
+license = "MIT OR Apache-2.0"
+est = 0.25

@@ -53,7 +53,7 @@ pub(crate) fn label(kind: &JobKind) -> &'static str {
     match kind {
         JobKind::Local => "local folders",
         JobKind::Github { .. } => "GitHub",
-        JobKind::Set { .. } | JobKind::Mirror { .. } | JobKind::Copy { .. } => "job",
+        JobKind::Set { .. } | JobKind::Mirror { .. } | JobKind::Copy { .. } | JobKind::Kit => "job",
     }
 }
 

@@ -28,6 +28,7 @@ pub(super) struct Env {
     /// An Alpine key's name and PEM.
     pub(super) rsa: Option<(String, String)>,
     pub(super) metalink: String,
+    sigsum: Vec<(&'static str, crate::verify::sigsum::Policy)>,
 }
 
 pub(super) const GB: u64 = 1_000_000_000;
@@ -48,6 +49,7 @@ impl Env {
             ring: None,
             rsa: None,
             metalink: String::new(),
+            sigsum: Vec::new(),
         }
     }
 
@@ -79,19 +81,20 @@ impl Env {
             self.notes.lock().unwrap().push(format!("{title}: {body}"));
         };
         let free = move |_: &Path| Ok(free);
+        let gh_api = self.srv.url("gh/");
         f(&Public {
             cat,
             paths: &self.paths,
             resolver: Resolver {
                 dl: &self.dl,
-                gh_api: "",
+                gh_api: &gh_api,
                 hf_base: "",
                 plain_http: true,
             },
             verifier: Verifier {
                 keys: &[("test", &ring)],
                 rsa: &rsa,
-                sigsum: &[],
+                sigsum: &self.sigsum,
                 tofu: &self.paths.tofu,
                 note: &note,
             },
@@ -188,6 +191,7 @@ pub(super) fn catalog(keep: usize, sources: Vec<Source>) -> Catalog {
             variants: Vec::new(),
             sources,
         }],
+        kit: None,
     }
 }
 
@@ -1350,13 +1354,14 @@ fn resolve_cached_across_replans() {
     src.pattern = r"^f-([\d.]+)\.tar\.gz$".into();
     let cat = catalog(2, vec![src]);
     env.with(&cat, (900 * GB, 1000 * GB), |p| {
-        let first = p.resolve_set("job", &cat.sets[0]).unwrap();
+        let dir = env.set_dir();
+        let first = p.resolve_set("job", &cat.sets[0], &dir).unwrap();
         let listings = env.srv.hits().len();
         assert_eq!(listings, 2);
-        let again = p.resolve_set("job", &cat.sets[0]).unwrap();
+        let again = p.resolve_set("job", &cat.sets[0], &dir).unwrap();
         assert_eq!(env.srv.hits().len(), listings, "a re-plan lists nothing");
         assert_eq!(first[0].1, again[0].1);
-        p.resolve_set("other", &cat.sets[0]).unwrap();
+        p.resolve_set("other", &cat.sets[0], &dir).unwrap();
         assert_eq!(env.srv.hits().len(), 2 * listings, "the cache is per job");
     });
 }
@@ -1378,8 +1383,9 @@ fn resolve_cache_survives_a_stop_and_ends_with_the_job() {
     let drive: DriveId = "0123-ABCD".parse().unwrap();
     let ids = enqueue_all(&env.store, &[&cat.sets[0]], &drive, true, &|_| false).unwrap();
     let mut job = env.store.job(&ids[0].1).unwrap();
+    let dir = env.set_dir();
     env.with(&cat, (900 * GB, 1000 * GB), |p| {
-        p.resolve_set(&job.id, &cat.sets[0]).unwrap();
+        p.resolve_set(&job.id, &cat.sets[0], &dir).unwrap();
         let listings = env.srv.hits().len();
         for state in [
             JobState::Paused,
@@ -1388,7 +1394,7 @@ fn resolve_cache_survives_a_stop_and_ends_with_the_job() {
         ] {
             job.state = state;
             p.settle(&mut job, &env.paths.mnt, &[]);
-            p.resolve_set(&job.id, &cat.sets[0]).unwrap();
+            p.resolve_set(&job.id, &cat.sets[0], &dir).unwrap();
             assert_eq!(
                 env.srv.hits().len(),
                 listings,
@@ -1397,7 +1403,7 @@ fn resolve_cache_survives_a_stop_and_ends_with_the_job() {
         }
         job.state = JobState::Canceled;
         p.settle(&mut job, &env.paths.mnt, &[]);
-        p.resolve_set(&job.id, &cat.sets[0]).unwrap();
+        p.resolve_set(&job.id, &cat.sets[0], &dir).unwrap();
         assert_eq!(
             env.srv.hits().len(),
             2 * listings,
@@ -1850,4 +1856,301 @@ fn a_repo_payload_that_never_matches_is_held() {
     let job = env.sync(&cat);
     assert_eq!((job.state, job.known_bad), (JobState::Failed, true));
     assert_eq!(full_gets(&env, "repo/pool/a"), 0, "{:?}", env.srv.hits());
+}
+
+const TOOL: &[u8] = b"a tool release, proven in a sigsum log\n";
+const APP: &[u8] = b"an app release, listed in its sums file\n";
+
+/// An Env whose verifier knows the sigsum policy `test` of the returned log.
+fn kit_env() -> (Env, crate::verify::sigsum::tests::TestLog) {
+    let log = crate::verify::sigsum::tests::TestLog::new();
+    let mut env = Env::new();
+    let policy = log.policy_text("group q 2 w0 w1 w2\nquorum q\n");
+    env.sigsum = vec![(
+        "test",
+        crate::verify::sigsum::Policy::parse(&policy).unwrap(),
+    )];
+    (env, log)
+}
+
+/// The demo set plus a kit shaped like the real one: `tool` proven by sigsum, `app` listed in
+/// a SHA256SUMS asset and allowed to have no release yet.
+fn kit_catalog(env: &Env, log: &crate::verify::sigsum::tests::TestLog) -> Catalog {
+    let gh = |name: &str, asset: &str| Source {
+        name: name.into(),
+        kind: Some(Kind::Http),
+        resolve: Some(Resolve::GhLatest),
+        repo: format!("o/{name}"),
+        assets: vec![asset.into()],
+        license: "MIT".into(),
+        ..Source::default()
+    };
+    let mut cat = catalog(2, vec![env.signed("src", "d/a.bin")]);
+    cat.kit = Some(Set {
+        name: "kit".into(),
+        title: "Kit inputs".into(),
+        usage: String::new(),
+        priority: 0,
+        estimate: 0.001,
+        keep: 1,
+        variants: Vec::new(),
+        sources: vec![
+            Source {
+                sig: ".proof".into(),
+                sigsum_policy: "test".into(),
+                sigsum_keys: vec![log.submitter_ssh()],
+                ..gh("tool", "tool-*.tar.gz")
+            },
+            Source {
+                sums: "SHA256SUMS".into(),
+                unreleased_ok: true,
+                ..gh("app", "app-*")
+            },
+        ],
+    });
+    cat
+}
+
+/// A `releases/latest` answer whose assets carry GitHub's sha256 digests.
+fn gh_release(env: &Env, tag: &str, assets: &[(&str, &[u8])]) -> Vec<u8> {
+    let assets: Vec<serde_json::Value> = assets
+        .iter()
+        .map(|(name, data)| {
+            serde_json::json!({
+                "name": name,
+                "browser_download_url": env.srv.url(&format!("dl/{tag}/{name}")),
+                "digest": format!("sha256:{}", sha_hex(data)),
+                "size": data.len(),
+            })
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::json!({ "tag_name": tag, "assets": assets })).unwrap()
+}
+
+/// The fake GitHub API and downloads, plus the demo set's file. Without `app` its repo
+/// answers 404; without `good_proof` the tool's proof covers other bytes.
+fn serve_kit(env: &Env, log: &crate::verify::sigsum::tests::TestLog, app: bool, good_proof: bool) {
+    let demo = b"the demo file\n".to_vec();
+    let demo_sig = env.key.sign(&demo);
+    let tool = gh_release(env, "v1", &[("tool-1.tar.gz", TOOL)]);
+    let proven: &[u8] = if good_proof { TOOL } else { b"other bytes" };
+    let msg: [u8; 32] = Sha256::digest(proven).into();
+    let proof = log.proof_text(&msg, 6, 5, &[0, 2]);
+    let sums = format!("{}  app-1.bin\n", sha_hex(APP));
+    let app_rel = gh_release(
+        env,
+        "v1",
+        &[("app-1.bin", APP), ("SHA256SUMS", sums.as_bytes())],
+    );
+    let mut routes: Vec<(&str, &[u8])> = vec![
+        ("d/a.bin", &demo),
+        ("d/a.bin.sig", &demo_sig),
+        ("gh/o/tool/releases/latest", &tool),
+        ("dl/v1/tool-1.tar.gz", TOOL),
+        ("dl/v1/tool-1.tar.gz.proof", proof.as_bytes()),
+    ];
+    if app {
+        routes.extend([
+            ("gh/o/app/releases/latest", &app_rel[..]),
+            ("dl/v1/app-1.bin", APP),
+            ("dl/v1/SHA256SUMS", sums.as_bytes()),
+        ]);
+    }
+    env.routes(&routes);
+}
+
+fn kit_dir(env: &Env) -> PathBuf {
+    env.paths.mnt.join("preserver/.state/kit")
+}
+
+fn kit_status(env: &Env) -> serde_json::Value {
+    let st = status::Status::read(&env.paths.status_file("public"));
+    st.sets
+        .into_iter()
+        .find(|s| s["name"] == "kit")
+        .unwrap_or_default()
+}
+
+/// One kit run: enqueue, work the queue, return the job.
+fn sync_kit(env: &Env, cat: &Catalog) -> Job {
+    let drive: DriveId = "0123-ABCD".parse().unwrap();
+    let id = enqueue_kit(&env.store, &drive, true).unwrap();
+    env.work_queue(cat);
+    env.store.job(&id).unwrap()
+}
+
+/// The newest kit version's directory and its files.
+fn newest_kit(env: &Env) -> (PathBuf, Vec<String>) {
+    let versions = version_dirs(&kit_dir(env));
+    assert_eq!(versions.len(), 1, "keep = 1");
+    let dir = kit_dir(env).join(&versions[0]);
+    let files = files(&dir);
+    (dir, files)
+}
+
+#[test]
+fn the_kit_publishes_verified_inputs_into_the_state_dir_and_then_is_unchanged() {
+    let (env, log) = kit_env();
+    let cat = kit_catalog(&env, &log);
+    serve_kit(&env, &log, true, true);
+    let job = sync_kit(&env, &cat);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    let (dir, files) = newest_kit(&env);
+    for f in [
+        "SET.toml",
+        "SHA256SUMS",
+        "app/SHA256SUMS",
+        "app/app-1.bin",
+        "tool/tool-1.tar.gz",
+        "tool/tool-1.tar.gz.proof",
+    ] {
+        assert!(files.iter().any(|x| x == f), "{f}: {files:?}");
+    }
+    assert_eq!(std::fs::read(dir.join("app/app-1.bin")).unwrap(), APP);
+    assert_eq!(std::fs::read(dir.join("tool/tool-1.tar.gz")).unwrap(), TOOL);
+    let sf = read_set_file(&dir.join("SET.toml"));
+    assert_eq!(sf.set, "kit");
+    let verify: Vec<&str> = sf.entries.iter().map(|e| e.verify.as_str()).collect();
+    assert!(verify.contains(&"hash+sigsum:test"), "{verify:?}");
+    assert!(!env.paths.mnt.join("preserver/public").exists());
+    assert!(!env.paths.mnt.join("preserver/INDEX.html").exists());
+    let st = kit_status(&env);
+    assert_eq!(st["state"].as_str(), Some("ok"), "{st}");
+    assert!(st.get("detail").is_none(), "{st}");
+
+    // The same releases again: the API is asked, nothing is downloaded, no version is added.
+    let version = dir.file_name().unwrap().to_owned();
+    env.srv.clear_log();
+    let job = sync_kit(&env, &cat);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    for path in ["dl/v1/tool-1.tar.gz", "dl/v1/app-1.bin", "dl/v1/SHA256SUMS"] {
+        assert_eq!(full_gets(&env, path), 0, "{path}");
+    }
+    assert_eq!(newest_kit(&env).0.file_name().unwrap(), version);
+    assert_eq!(kit_status(&env)["state"].as_str(), Some("unchanged"));
+    assert!(env.notes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_kit_stays_out_of_select_index_and_list() {
+    let (env, log) = kit_env();
+    let cat = kit_catalog(&env, &log);
+    serve_kit(&env, &log, true, true);
+    let sets = cat.select(&[], false).unwrap();
+    assert!(sets.iter().all(|s| s.name != "kit"));
+    assert!(cat.select(&["kit".into()], false).is_err());
+    let drive: DriveId = "0123-ABCD".parse().unwrap();
+    enqueue_all(&env.store, &sets, &drive, true, &|_| false).unwrap();
+    assert!(
+        env.store
+            .jobs()
+            .unwrap()
+            .iter()
+            .all(|j| j.kind != JobKind::Kit)
+    );
+    env.work_queue(&cat);
+    assert_eq!(sync_kit(&env, &cat).state, JobState::Done);
+
+    let index = std::fs::read_to_string(env.paths.mnt.join("preserver/INDEX.html")).unwrap();
+    assert!(index.contains("<h2 id=\"demo\">demo</h2>"), "{index}");
+    assert!(
+        !index.contains("kit") && !index.contains("Kit inputs"),
+        "{index}"
+    );
+    index::write(&cat, &env.paths.mnt.join("preserver")).unwrap();
+    let index = std::fs::read_to_string(env.paths.mnt.join("preserver/INDEX.html")).unwrap();
+    assert!(!index.contains("kit"), "{index}");
+    let st = status::Status::read(&env.paths.status_file("public"));
+    assert!(st.sets.iter().any(|s| s["name"] == "kit"));
+    let list = list_text(&cat, Some(&env.paths.mnt), &st).unwrap();
+    assert!(list.contains("demo") && !list.contains("kit"), "{list}");
+}
+
+#[test]
+fn a_kit_source_without_a_release_is_left_out_until_it_has_had_one() {
+    let (env, log) = kit_env();
+    let mut cat = kit_catalog(&env, &log);
+    serve_kit(&env, &log, false, true);
+
+    // Only the unreleased source: nothing to fetch, a note, and the job is done.
+    let full = cat.kit.as_ref().unwrap().sources.clone();
+    cat.kit.as_mut().unwrap().sources = vec![full[1].clone()];
+    let job = sync_kit(&env, &cat);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    let st = kit_status(&env);
+    assert_eq!(st["state"].as_str(), Some("skipped"), "{st}");
+    assert_eq!(st["detail"].as_str(), Some("app: no release yet"));
+    assert_eq!(version_dirs(&kit_dir(&env)), Vec::<String>::new());
+
+    // With the released one too, that one is published and the note stays.
+    cat.kit.as_mut().unwrap().sources = full;
+    let job = sync_kit(&env, &cat);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    let (_, files) = newest_kit(&env);
+    assert!(files.iter().any(|f| f == "tool/tool-1.tar.gz"), "{files:?}");
+    assert!(!files.iter().any(|f| f.starts_with("app/")), "{files:?}");
+    let st = kit_status(&env);
+    assert_eq!(st["state"].as_str(), Some("ok"), "{st}");
+    assert_eq!(st["detail"].as_str(), Some("app: no release yet"));
+
+    // Its first release joins the kit.
+    serve_kit(&env, &log, true, true);
+    let job = sync_kit(&env, &cat);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    let (dir, files) = newest_kit(&env);
+    assert!(files.iter().any(|f| f == "app/app-1.bin"), "{files:?}");
+    assert!(kit_status(&env).get("detail").is_none());
+
+    // A 404 once a release was kept is a deleted or private repo: a failure, not a skip,
+    // and the kept version stays.
+    serve_kit(&env, &log, false, true);
+    let job = sync_kit(&env, &cat);
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.error.unwrap();
+    assert!(
+        err.contains("app: release vanished, keeping the last one"),
+        "{err}"
+    );
+    assert!(err.contains("HTTP 404"), "{err}");
+    assert_eq!(kit_status(&env)["state"].as_str(), Some("failed"));
+    assert_eq!(newest_kit(&env).0, dir);
+    assert_eq!(std::fs::read(dir.join("app/app-1.bin")).unwrap(), APP);
+}
+
+#[test]
+fn a_bad_kit_proof_fails_and_lands_in_the_kit_ledger() {
+    let (env, log) = kit_env();
+    let cat = kit_catalog(&env, &log);
+    serve_kit(&env, &log, true, false);
+    let job = sync_kit(&env, &cat);
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.error.unwrap();
+    assert!(err.contains("tool-1.tar.gz"), "{err}");
+    assert_eq!(
+        version_dirs(&kit_dir(&env)),
+        Vec::<String>::new(),
+        "nothing unverified is visible"
+    );
+    let ledger = std::fs::read_to_string(kit_dir(&env).join(".preserver/bad.json")).unwrap();
+    assert!(
+        ledger.contains(&env.srv.url("dl/v1/tool-1.tar.gz")),
+        "{ledger}"
+    );
+
+    env.srv.clear_log();
+    let job = sync_kit(&env, &cat);
+    assert_eq!((job.state, job.known_bad), (JobState::Failed, true));
+    assert_eq!(full_gets(&env, "dl/v1/tool-1.tar.gz"), 0);
+}
+
+#[test]
+fn there_is_one_unfinished_kit_job() {
+    let env = Env::new();
+    let drive: DriveId = "0123-ABCD".parse().unwrap();
+    let a = enqueue_kit(&env.store, &drive, true).unwrap();
+    let b = enqueue_kit(&env.store, &drive, true).unwrap();
+    assert_eq!(a, b);
+    let jobs = env.store.jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].kind, JobKind::Kit);
 }

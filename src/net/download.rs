@@ -35,6 +35,20 @@ const MAX_REDIRECTS: usize = 10;
 const CHUNK: usize = 64 << 10;
 const SIDECAR_VERSION: u8 = 1;
 
+/// The status of a document request that answered neither 200 nor a redirect. It sits under
+/// `<url> via <hop>` in the anyhow chain, so callers downcast instead of matching text and the
+/// message reads as before: `<url> via <hop>: HTTP 404`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct HttpStatus(pub u16);
+
+impl std::fmt::Display for HttpStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatus {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Expect {
     None,
@@ -866,14 +880,15 @@ impl Downloader {
         })
     }
 
-    /// One request for a document or its headers: a 200 or an error, with whether to try again.
+    /// One request for a document or its headers: a 200 or an error, with whether to try again
+    /// and the status that refused it.
     fn doc(
         &self,
         url: &str,
         head: bool,
-    ) -> Result<ureq::http::Response<ureq::Body>, (bool, String)> {
+    ) -> Result<ureq::http::Response<ureq::Body>, (bool, anyhow::Error)> {
         let github = url.starts_with("https://api.github.com/");
-        let (resp, at) = Self::call(url, Duration::from_secs(120), |hop| {
+        let called = Self::call(url, Duration::from_secs(120), |hop| {
             let req = if head {
                 self.agent.head(hop)
             } else {
@@ -884,12 +899,13 @@ impl Downloader {
             } else {
                 req
             }
-        })?;
+        });
+        let (resp, at) = called.map_err(|(again, msg)| (again, anyhow::anyhow!(msg)))?;
         match resp.status().as_u16() {
             200 => Ok(resp),
             s => Err((
                 matches!(s, 408 | 429 | 500..=599),
-                format!("{}: HTTP {s}", via(url, &at)),
+                anyhow::Error::new(HttpStatus(s)).context(via(url, &at)),
             )),
         }
     }
@@ -946,12 +962,12 @@ impl Downloader {
         loop {
             match self.doc(url, head) {
                 Ok(r) => return Ok(r),
-                Err((again, msg)) if again && tries < 2 => {
+                Err((again, e)) if again && tries < 2 => {
                     tries += 1;
-                    tracing::info!("{msg}; retrying");
+                    tracing::info!("{e:#}; retrying");
                     std::thread::sleep(Duration::from_secs(2 * tries));
                 }
-                Err((_, msg)) => anyhow::bail!(msg),
+                Err((_, e)) => return Err(e),
             }
         }
     }

@@ -28,6 +28,7 @@ fn print(jobs: &[Job]) {
             JobKind::Copy { target, .. } => format!("copy -> {}", target.name()),
             JobKind::Github { .. } => "github".to_string(),
             JobKind::Local => "local folders".to_string(),
+            JobKind::Kit => "kit".to_string(),
         };
         println!(
             "{:<28} {:<24} {:>4} {:>5}/{:<5} {:>7}/{:<8}  {what}{}",

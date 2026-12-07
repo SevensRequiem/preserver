@@ -222,6 +222,7 @@ fn job_label(j: &queue::Job) -> String {
         ),
         JobKind::Set { set } => (format!("Public {set}"), public()),
         JobKind::Mirror { set, source } => (format!("Public {set}/{source}"), public()),
+        JobKind::Kit => ("Recovery kit".to_string(), public()),
         JobKind::Copy { target, .. } => (
             format!("Copy to {}", target.name()),
             percent(p).map_or_else(|| "copying".to_string(), |pc| format!("{pc}%")),
@@ -278,7 +279,12 @@ fn commands(i: &Inputs) -> Vec<CommandItem> {
         || running(|j| j.kind == JobKind::Local);
     let public = starts(&Command::Public)
         || i.public.running()
-        || running(|j| matches!(j.kind, JobKind::Set { .. } | JobKind::Mirror { .. }));
+        || running(|j| {
+            matches!(
+                j.kind,
+                JobKind::Set { .. } | JobKind::Mirror { .. } | JobKind::Kit
+            )
+        });
     let mut out = vec![
         CommandItem {
             cmd: Command::Personal,
@@ -1056,6 +1062,12 @@ mod tests {
         i.jobs = vec![kind_job(r#""local""#, running, "{}")];
         let en: Vec<_> = model(&i).commands.iter().map(|c| c.enabled).collect();
         assert_eq!(en, [true, false, true, true]);
+        // The kit is public work: it greys the public entry, nothing else.
+        i.jobs = vec![kind_job(r#""kit""#, running, "{}")];
+        let m = model(&i);
+        let en: Vec<_> = m.commands.iter().map(|c| c.enabled).collect();
+        assert_eq!(en, [true, true, false, true]);
+        assert_eq!(m.jobs[0].label, "Recovery kit: running");
     }
 
     #[test]

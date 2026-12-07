@@ -35,6 +35,9 @@ pub(crate) enum JobKind {
     },
     /// `preserver personal --local-only`: the `[[local]]` folders.
     Local,
+    /// The recovery kit: the catalog's `[kit]` fetched into `.state/kit/`. Serialized as
+    /// `"kit"`; an older binary cannot parse that and skips the file (`Store::jobs`).
+    Kit,
 }
 
 /// Where a copy goes: a drive (by filesystem id, wherever it is mounted) or a plain directory.
@@ -122,7 +125,7 @@ pub(crate) enum Lane {
 impl JobKind {
     pub(crate) fn lane(&self) -> Lane {
         match self {
-            Self::Set { .. } | Self::Mirror { .. } => Lane::Download,
+            Self::Set { .. } | Self::Mirror { .. } | Self::Kit => Lane::Download,
             Self::Copy { .. } => Lane::Copy,
             Self::Github { .. } | Self::Local => Lane::Personal,
         }
@@ -289,5 +292,32 @@ mod tests {
         assert_eq!((old.recheck_seen, old.known_bad), (0, false));
         let ctl: Control = serde_json::from_str(r#"{"retry":3}"#).unwrap();
         assert_eq!((ctl.retry, ctl.recheck), (3, 0));
+    }
+
+    #[test]
+    fn the_kit_job_is_one_download_job_and_old_binaries_skip_it() {
+        assert_eq!(serde_json::to_string(&JobKind::Kit).unwrap(), r#""kit""#);
+        let k: JobKind = serde_json::from_str(r#""kit""#).unwrap();
+        assert_eq!(k, JobKind::Kit);
+        assert_eq!(k.lane(), Lane::Download);
+        assert!(k.same(&JobKind::Kit));
+        assert!(!k.same(&JobKind::Set { set: "kit".into() }));
+
+        // To a binary from before the kit, `"kit"` is an unknown kind like this one: the file
+        // fails to parse and `Store::jobs` skips it, so a rollback leaves the queue working.
+        let tmp = crate::testutil::TempDir::new();
+        let dir = tmp.path().join("queue");
+        let store = super::super::Store::new(dir.clone());
+        let drive: DriveId = "0123-ABCD".parse().unwrap();
+        let kit = store.create(&JobKind::Kit, &drive, 0).unwrap();
+        let future = serde_json::to_string(&kit)
+            .unwrap()
+            .replace(r#""kit""#, r#""from_the_future""#)
+            .replace(&kit.id, "0-0-1");
+        assert!(future.contains("from_the_future"), "{future}");
+        std::fs::write(dir.join("0-0-1.json"), future).unwrap();
+        let jobs = store.jobs().unwrap();
+        assert_eq!(jobs.len(), 1, "an unknown kind is skipped, not an error");
+        assert_eq!(jobs[0].id, kit.id);
     }
 }

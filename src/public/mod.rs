@@ -18,7 +18,7 @@ use crate::net::throttle::Throttle;
 use crate::paths::Paths;
 use crate::queue::bad::{self, Bad};
 use crate::queue::{Job, JobKind, JobState, Lane, Pass, Planned, Store, Work, Worker, runnable};
-use crate::resolve::{GH_API, HF_BASE, Item, Resolver};
+use crate::resolve::{GH_API, HF_BASE, Item, NoRelease, Resolver};
 use crate::verify::Verifier;
 use crate::{actions, platform, status};
 use anyhow::{Context, Result, bail};
@@ -26,7 +26,7 @@ use gix::protocol::transport::client::blocking_io::http::Http;
 use jiff::{Timestamp, Zoned};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -137,6 +137,20 @@ impl Public<'_> {
         root.join("preserver").join("public")
     }
 
+    /// Where the kit's versions live, as `kit/` under it: copy and INDEX never read `.state/`.
+    fn state_dir(root: &Path) -> std::path::PathBuf {
+        root.join("preserver").join(".state")
+    }
+
+    /// A Set or Kit job's status name and the directory its version directory sits in.
+    fn versioned_dir<'k>(kind: &'k JobKind, root: &Path) -> Option<(&'k str, PathBuf)> {
+        match kind {
+            JobKind::Set { set } => Some((set, Self::public_dir(root))),
+            JobKind::Kit => Some(("kit", Self::state_dir(root))),
+            _ => None,
+        }
+    }
+
     /// Bytes the drive can still take with the reserve kept free.
     fn room(&self, root: &Path) -> Result<u64> {
         let (free, total) = (self.free)(root)?;
@@ -146,7 +160,7 @@ impl Public<'_> {
     /// Refuses a set whose estimate would eat into the reserve. Otherwise returns how many
     /// bytes the set may still take, the reserve kept free. In-place sources are budgeted by
     /// their own jobs, so their estimates are left out here.
-    fn budget(&self, set: &Set, root: &Path) -> Result<u64> {
+    fn budget(&self, set: &Set, dir: &Path, root: &Path) -> Result<u64> {
         let left = self.room(root)?;
         let versioned: f64 = set
             .sources
@@ -159,7 +173,7 @@ impl Public<'_> {
         // prepare() moves the partials whose expected hash the new plan still wants into the
         // new stage and deletes the rest, whose bytes come back as free space.
         let mut staged = Vec::new();
-        let stage = Self::public_dir(root).join(&set.name).join(".staging");
+        let stage = dir.join(".staging");
         if stage.is_dir() {
             versioned::regular_files(&stage, "", &mut staged)?;
         }
@@ -201,7 +215,16 @@ impl Public<'_> {
         }
     }
 
-    fn resolve_set<'s>(&self, job: &str, set: &'s Set) -> Result<Vec<(&'s Source, Vec<Item>)>> {
+    /// Resolves the set's versioned sources into `by`, once per job. An `unreleased_ok` source
+    /// whose repo answers `NoRelease` is left out (cached as no items, see `notes`) while the
+    /// newest version in `dir` has nothing from it; once it has, the 404 is a failure, so a
+    /// deleted or private repo never thins out the kit.
+    fn resolve_set<'s>(
+        &self,
+        job: &str,
+        set: &'s Set,
+        dir: &Path,
+    ) -> Result<Vec<(&'s Source, Vec<Item>)>> {
         let mut by = Vec::new();
         let mut errs = Vec::new();
         for src in set
@@ -215,7 +238,9 @@ impl Public<'_> {
                 .and_then(|m| m.get(&src.name))
                 .cloned();
             if let Some(items) = cached {
-                by.push((src, items));
+                if !items.is_empty() {
+                    by.push((src, items));
+                }
                 continue;
             }
             match self.resolver.resolve(src) {
@@ -226,6 +251,26 @@ impl Public<'_> {
                         .insert(src.name.clone(), items.clone());
                     by.push((src, items));
                 }
+                Err(e) if src.unreleased_ok && e.downcast_ref::<NoRelease>().is_some() => {
+                    // Anything at that path counts as a prior release: the safe side is failing.
+                    let prior = versioned::version_dirs(dir)
+                        .into_iter()
+                        .next()
+                        .is_some_and(|v| {
+                            std::fs::symlink_metadata(dir.join(v).join(&src.name)).is_ok()
+                        });
+                    if prior {
+                        errs.push(format!(
+                            "{}: release vanished, keeping the last one: {e:#}",
+                            src.name
+                        ));
+                    } else {
+                        self.resolved()
+                            .entry(job.to_string())
+                            .or_default()
+                            .insert(src.name.clone(), Vec::new());
+                    }
+                }
                 Err(e) => errs.push(format!("{}: resolve: {e:#}", src.name)),
             }
         }
@@ -233,6 +278,21 @@ impl Public<'_> {
             bail!(errs.join("; "));
         }
         Ok(by)
+    }
+
+    /// The status note for the sources this job left out for having no release yet: the
+    /// ones `resolve_set` cached with no items, which a real resolution never yields.
+    fn notes(&self, job: &str) -> String {
+        let resolved = self.resolved();
+        let mut notes: Vec<String> = resolved
+            .get(job)
+            .into_iter()
+            .flatten()
+            .filter(|(_, items)| items.is_empty())
+            .map(|(name, _)| format!("{name}: no release yet"))
+            .collect();
+        notes.sort();
+        notes.join("; ")
     }
 
     fn resolved(&self) -> std::sync::MutexGuard<'_, HashMap<String, HashMap<String, Vec<Item>>>> {
@@ -250,53 +310,51 @@ impl Public<'_> {
     /// The worker's planner: what a set job has to download. A set that needs nothing (no
     /// usable source, over budget, unchanged) is recorded here and plans no files.
     pub(crate) fn plan(&self, job: &Job, root: &Path, ok: &[usize]) -> Result<Work<'_>> {
-        let name = match &job.kind {
-            JobKind::Set { set } => set,
+        let (name, base) = match &job.kind {
             JobKind::Mirror { set, source } => {
                 return self.plan_mirror(job, set, source, root, ok);
             }
-            _ => bail!("not a public job"),
+            kind => Self::versioned_dir(kind, root).context("not a public job")?,
         };
-        let set = self
-            .cat
-            .sets
-            .iter()
-            .find(|s| s.name == *name)
-            .with_context(|| format!("no set {name:?} in the catalog"))?;
+        let set = if job.kind == JobKind::Kit {
+            self.cat.kit.as_ref().context("the catalog has no [kit]")?
+        } else {
+            self.cat
+                .sets
+                .iter()
+                .find(|s| s.name == name)
+                .with_context(|| format!("no set {name:?} in the catalog"))?
+        };
         if !set.sources.iter().any(Source::on) {
             self.record(name, "skipped", "", "no enabled sources");
             return Ok(Vec::new().into());
         }
         // The drive is writable by whoever holds it: a link in the way would send the
         // staging cleanup and the downloads out of the set.
-        let dir = Self::public_dir(root).join(name);
-        versioned::plain_dirs(&[
-            &root.join("preserver"),
-            &Self::public_dir(root),
-            &dir,
-            &dir.join(".staging"),
-        ])?;
-        let allowed = match self.budget(set, root) {
+        let dir = base.join(name);
+        versioned::plain_dirs(&[&root.join("preserver"), &base, &dir, &dir.join(".staging")])?;
+        let allowed = match self.budget(set, &dir, root) {
             Ok(n) => n,
             Err(e) => {
                 self.record(name, "skipped", "", &format!("{e:#}"));
                 return Ok(Vec::new().into());
             }
         };
-        let by = self.resolve_set(&job.id, set)?;
+        let by = self.resolve_set(&job.id, set, &dir)?;
+        let notes = self.notes(&job.id);
         if by.is_empty() {
-            self.record(
-                name,
-                "skipped",
-                "",
-                "git and repo mirrors arrive in phase 3",
-            );
+            let why = if notes.is_empty() {
+                "git and repo mirrors arrive in phase 3"
+            } else {
+                &notes
+            };
+            self.record(name, "skipped", "", why);
             return Ok(Vec::new().into());
         }
         std::fs::create_dir_all(&dir).with_context(|| dir.display().to_string())?;
         match versioned::prepare(set, &dir, &by, allowed)? {
             Prepared::Unchanged(version) => {
-                self.record(name, "unchanged", &version, "");
+                self.record(name, "unchanged", &version, &notes);
                 Ok(Vec::new().into())
             }
             Prepared::Staged(staged, fetches) => {
@@ -555,10 +613,12 @@ impl Public<'_> {
             self.settle_mirror(job, &set, &source, root, g, ok);
             return;
         }
-        let JobKind::Set { set } = &job.kind else {
+        let kind = job.kind.clone();
+        let Some((set, base)) = Self::versioned_dir(&kind, root) else {
             return;
         };
         let staged = self.staged().remove(&job.id);
+        let notes = self.notes(&job.id);
         if matches!(
             job.state,
             JobState::Done | JobState::Failed | JobState::Canceled
@@ -570,7 +630,7 @@ impl Public<'_> {
                 let Some(staged) = staged else { return };
                 let mut refused = Vec::new();
                 match staged.publish(&self.verifier, Timestamp::now(), &mut refused) {
-                    Ok(version) => self.record(set, "ok", &version, ""),
+                    Ok(version) => self.record(set, "ok", &version, &notes),
                     Err(e) => {
                         let msg = format!("{e:#}");
                         self.record(set, "failed", "", &msg);
@@ -595,7 +655,10 @@ impl Public<'_> {
                         job.reported.push(u.clone());
                     }
                 }
-                bad::record(&Self::public_dir(root).join(set), refused);
+                bad::record(&base.join(set), refused);
+                if kind == JobKind::Kit {
+                    return;
+                }
                 if let Err(e) = index::write(self.cat, &root.join("preserver")) {
                     tracing::warn!("index: {e:#}");
                 }
@@ -722,7 +785,16 @@ impl Public<'_> {
     /// Resolves a set and prints what a real run would fetch.
     fn dry_run(&self, set: &Set, root: Option<&Path>, w: &mut dyn Write) -> Result<()> {
         writeln!(w, "== {} (estimate {:.1} GB)", set.name, set.estimate)?;
-        if let Some(Err(e)) = root.map(|r| self.budget(set, r)) {
+        let kit = self.cat.kit.as_ref().is_some_and(|k| std::ptr::eq(k, set));
+        let dir = |r: &Path| {
+            let base = if kit {
+                Self::state_dir(r)
+            } else {
+                Self::public_dir(r)
+            };
+            base.join(&set.name)
+        };
+        if let Some(Err(e)) = root.map(|r| self.budget(set, &dir(r), r)) {
             writeln!(w, "   would skip: {e:#}")?;
         }
         let mut total = 0;
@@ -766,6 +838,10 @@ impl Public<'_> {
             }
             let items = match self.resolver.resolve(src) {
                 Ok(i) => i,
+                Err(e) if src.unreleased_ok && e.downcast_ref::<NoRelease>().is_some() => {
+                    writeln!(w, "   {:<22} no release yet, left out", src.name)?;
+                    continue;
+                }
                 Err(e) => {
                     writeln!(w, "   {:<22} FAILED: {e:#}", src.name)?;
                     continue;
@@ -829,6 +905,45 @@ pub(crate) fn enqueue_all(
         }
     }
     Ok(out)
+}
+
+/// Queues the kit job: priority 0, one unfinished at a time, a stopped one retried.
+pub(crate) fn enqueue_kit(store: &Store, drive: &DriveId, tidy: bool) -> Result<String> {
+    store.enqueue(&JobKind::Kit, drive, 0, tidy)
+}
+
+/// A public job's name in reports and `status/public.json`.
+fn job_name(kind: &JobKind) -> Option<String> {
+    match kind {
+        JobKind::Mirror { set, source } => Some(format!("{set}/{source}")),
+        JobKind::Set { set } => Some(set.clone()),
+        JobKind::Kit => Some("kit".into()),
+        _ => None,
+    }
+}
+
+/// Fails with every failed job's error, `(name, error, news)`, and notifies those that are
+/// news, the kit apart from the sets.
+fn report(failed: &[(String, String, bool)]) -> Result<()> {
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let text = |part: &[&(String, String, bool)]| {
+        part.iter()
+            .map(|(name, err, _)| format!("{name}: {err}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let (kit, sets): (Vec<_>, Vec<_>) = failed.iter().partition(|(name, ..)| name == "kit");
+    for (title, part) in [
+        ("Recovery kit refresh failed", &kit),
+        ("Public sync had failures", &sets),
+    ] {
+        if part.iter().any(|(.., news)| *news) {
+            notify(true, title, &trunc(&text(part), 600));
+        }
+    }
+    bail!(text(&failed.iter().collect::<Vec<_>>()))
 }
 
 fn downloader(cfg: &Config) -> Downloader {
@@ -962,36 +1077,22 @@ pub(crate) fn daemon_pass(paths: &Paths, pass: Pass) -> Result<()> {
     // Same lock order as run(): queue, then public.
     status::job(&mut paths.clone(), "public", |paths| {
         work(&public(&cat, paths, &cfg, &dl), &store, &dl, pass)?;
-        let mut errs = Vec::new();
-        let mut news = false;
+        let mut failed = Vec::new();
         for j in store.jobs()? {
-            let name = match &j.kind {
-                JobKind::Mirror { set, source } => format!("{set}/{source}"),
-                JobKind::Set { set } => set.clone(),
-                _ => continue,
+            let Some(name) = job_name(&j.kind) else {
+                continue;
             };
             match j.state {
                 // Nobody waits on the result here, unlike run(): the worker tidies up.
                 JobState::Done | JobState::Canceled => store.remove(&j.id)?,
+                // A file skipped as known bad was reported when it first failed.
                 JobState::Failed if j.updated >= start => {
-                    // A file skipped as known bad was reported when it first failed.
-                    news |= !j.known_bad;
-                    errs.push(format!(
-                        "{name}: {}",
-                        j.error.as_deref().unwrap_or_default()
-                    ));
+                    failed.push((name, j.error.unwrap_or_default(), !j.known_bad));
                 }
                 _ => {}
             }
         }
-        if errs.is_empty() {
-            return Ok(());
-        }
-        let msg = errs.join("; ");
-        if news {
-            notify(true, "Public sync had failures", &trunc(&msg, 600));
-        }
-        bail!(msg)
+        report(&failed)
     })
 }
 
@@ -1113,51 +1214,93 @@ pub(crate) fn run(
     actions::mount(&cfg.primary_uuid);
     let store = Store::new(paths.queue.clone());
     let Some((_lock, ids)) = actions::handoff(paths, "queue", foreground, |tidy| {
-        let jobs = enqueue_all(&store, &sets, &cfg.primary_uuid, tidy, &|_| false)?;
+        let mut ids: Vec<String> = enqueue_all(&store, &sets, &cfg.primary_uuid, tidy, &|_| false)?
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+        if names.is_empty() {
+            ids.push(enqueue_kit(&store, &cfg.primary_uuid, tidy)?);
+        }
         if recheck {
             // A retry too, so a job running now runs again when it stops, rechecking.
-            for (_, id) in &jobs {
+            for id in &ids {
                 store.edit_control(Some(id), |c| {
                     c.retry += 1;
                     c.recheck += 1;
                 })?;
             }
         }
-        Ok(jobs.into_iter().map(|(_, id)| id).collect())
+        Ok(ids)
     })?
     else {
         return Ok(());
     };
+    foreground_work(paths, cfg, &cat, &store, &ids)
+}
+
+/// Works the queue here, the lane lock held, and reports the jobs in `ids`.
+fn foreground_work(
+    paths: &mut Paths,
+    cfg: &Config,
+    cat: &Catalog,
+    store: &Store,
+    ids: &[String],
+) -> Result<()> {
     let dl = downloader(cfg);
     status::job(paths, "public", |paths| {
-        work(&public(&cat, paths, cfg, &dl), &store, &dl, Pass::FRESH)?;
-        let mut errs = Vec::new();
-        let mut news = false;
-        for id in &ids {
+        work(&public(cat, paths, cfg, &dl), store, &dl, Pass::FRESH)?;
+        let mut failed = Vec::new();
+        for id in ids {
             let job = store.job(id)?;
-            let name = match &job.kind {
-                JobKind::Mirror { set, source } => format!("{set}/{source}"),
-                JobKind::Set { set } => set.clone(),
-                _ => continue,
+            let Some(name) = job_name(&job.kind) else {
+                continue;
             };
             match job.state {
                 JobState::Done => {}
                 JobState::Failed => {
-                    news |= !job.known_bad;
-                    errs.push(format!("{name}: {}", job.error.unwrap_or_default()));
+                    failed.push((name, job.error.unwrap_or_default(), !job.known_bad));
                 }
                 s => println!("{name}: {s} (job {id})"),
             }
         }
-        if errs.is_empty() {
-            return Ok(());
-        }
-        let msg = errs.join("; ");
-        if news {
-            notify(true, "Public sync had failures", &trunc(&msg, 600));
-        }
-        bail!(msg)
+        report(&failed)
     })
+}
+
+/// `preserver kit [--dry-run] [--foreground]`: fetches the recovery kit's inputs into
+/// `<archive>/.state/kit/<version>/`.
+pub(crate) fn run_kit(paths: &mut Paths, cfg: &Config, dry: bool, foreground: bool) -> Result<()> {
+    let cat = Catalog::embedded()?;
+    let kit = cat.kit.as_ref().context("the catalog has no [kit]")?;
+    if dry {
+        let mounted = paths.mount(&cfg.primary_uuid);
+        if let Err(e) = &mounted {
+            println!("note: {e:#}, so the budget is unchecked");
+        }
+        let dl = downloader(cfg);
+        let p = public(&cat, paths, cfg, &dl);
+        let root = mounted.is_ok().then_some(paths.mnt.as_path());
+        let mut out = std::io::stdout().lock();
+        p.dry_run(kit, root, &mut out)?;
+        writeln!(
+            out,
+            "   would publish into {}",
+            root.map_or_else(
+                || "<archive>/.state/kit/<date>/".to_string(),
+                |r| format!("{}/<date>/", Public::state_dir(r).join("kit").display())
+            )
+        )?;
+        return Ok(());
+    }
+    actions::mount(&cfg.primary_uuid);
+    let store = Store::new(paths.queue.clone());
+    let Some((_lock, ids)) = actions::handoff(paths, "queue", foreground, |tidy| {
+        Ok(vec![enqueue_kit(&store, &cfg.primary_uuid, tidy)?])
+    })?
+    else {
+        return Ok(());
+    };
+    foreground_work(paths, cfg, &cat, &store, &ids)
 }
 
 #[cfg(test)]

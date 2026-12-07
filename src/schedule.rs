@@ -205,8 +205,27 @@ fn try_tick(paths: &Paths, now: &Zoned, public_queued: &mut Option<Timestamp>) -
     let ids = public::enqueue_all(&store, &sets, &cfg.primary_uuid, false, &|k| {
         paused.contains(&k)
     })?;
+    if !paused.contains(&&JobKind::Kit) {
+        public::enqueue_kit(&store, &cfg.primary_uuid, false)?;
+    }
     *public_queued = Some(now.timestamp());
-    tracing::info!("schedule: queued {} public sets", ids.len());
+    tracing::info!("schedule: queued {} public sets and the kit", ids.len());
+    Ok(())
+}
+
+/// The daemon queues the kit once at start: an upgrade restarts it, so a new binary refreshes
+/// the kit the same day. A kit job a person paused stays paused.
+pub(crate) fn queue_kit(paths: &Paths) -> Result<()> {
+    let cfg = Config::load(&paths.cfg)?;
+    let store = Store::new(paths.queue.clone());
+    let paused = store
+        .jobs()?
+        .iter()
+        .any(|j| j.kind == JobKind::Kit && j.state == JobState::Paused);
+    if !paused {
+        let id = public::enqueue_kit(&store, &cfg.primary_uuid, false)?;
+        tracing::info!("queued the kit as {id}");
+    }
     Ok(())
 }
 
@@ -404,6 +423,41 @@ mod tests {
                 .count();
             assert_eq!(n, want, "{}", set.name);
         }
+        let kits: Vec<_> = jobs.iter().filter(|j| j.kind == JobKind::Kit).collect();
+        assert_eq!(kits.len(), 1, "the occurrence queues one kit job");
+        assert_eq!(kits[0].state, JobState::Queued);
+
+        // A kit job someone paused stays paused, at the next occurrence and at daemon start.
+        let mut kit = kits[0].clone();
+        kit.state = JobState::Paused;
+        let file = paths.queue.join(format!("{}.json", kit.id));
+        std::fs::write(file, serde_json::to_vec(&kit).unwrap()).unwrap();
+        try_tick(&paths, &at("2026-11-15T12:00:00"), &mut queued).unwrap();
+        queue_kit(&paths).unwrap();
+        assert_eq!(ctl(&kit.id).retry, 0);
+        assert_eq!(store.job(&kit.id).unwrap().state, JobState::Paused);
+        let kits = store.jobs().unwrap();
+        assert_eq!(kits.iter().filter(|j| j.kind == JobKind::Kit).count(), 1);
+    }
+
+    #[test]
+    fn daemon_start_queues_one_kit_job() {
+        let tmp = crate::testutil::TempDir::new();
+        let paths = crate::testutil::paths(tmp.path());
+        std::fs::create_dir_all(&paths.cfg).unwrap();
+        std::fs::write(
+            paths.cfg.join("config.toml"),
+            "owners = [\"a\"]\nprimary_uuid = \"0123-ABCD\"\n",
+        )
+        .unwrap();
+        queue_kit(&paths).unwrap();
+        queue_kit(&paths).unwrap();
+        let jobs = Store::new(paths.queue.clone()).jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(
+            (&jobs[0].kind, jobs[0].state),
+            (&JobKind::Kit, JobState::Queued)
+        );
     }
 
     #[test]

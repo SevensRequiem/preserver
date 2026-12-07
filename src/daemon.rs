@@ -71,6 +71,9 @@ pub(crate) fn run(paths: &Paths) -> Result<()> {
         }
         Err(e) => tracing::warn!("config: {e:#}"),
     }
+    if let Err(e) = schedule::queue_kit(paths) {
+        tracing::warn!("kit: {e:#}");
+    }
 
     // `wake` lives as long as this loop, so `woken` never disconnects, even when the watchers
     // drop their senders (Windows has none yet).

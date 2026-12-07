@@ -50,6 +50,15 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["list", "dry_run"])]
         recheck: bool,
     },
+    /// Fetch and verify the recovery kit's inputs (age, preserver releases) into the archive
+    Kit {
+        /// Print what would be fetched and where it would go
+        #[arg(long)]
+        dry_run: bool,
+        /// Run here even when the daemon runs, instead of queueing for it
+        #[arg(long)]
+        foreground: bool,
+    },
     /// Inspect and control the job queue
     Queue {
         #[command(subcommand)]
@@ -181,6 +190,10 @@ fn load() -> Result<(Paths, Config)> {
 
 /// # Errors
 /// Returns the failure of the subcommand, or "not implemented yet" for the ones of later phases.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one flat dispatch arm per subcommand"
+)]
 pub fn run(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Init { import } => {
@@ -245,6 +258,13 @@ pub fn run(cli: Cli) -> Result<()> {
             public::run(
                 &mut paths, &cfg, &sets, dry_run, first_pass, foreground, recheck,
             )
+        }
+        Command::Kit {
+            dry_run,
+            foreground,
+        } => {
+            let (mut paths, cfg) = load()?;
+            public::run_kit(&mut paths, &cfg, dry_run, foreground)
         }
         Command::Copy {
             target,

@@ -263,6 +263,28 @@ fn with_the_daemon_running_personal_only_queues() {
 }
 
 #[test]
+fn with_the_daemon_running_kit_only_queues_one_job() {
+    let (root, cmd) = personal_setup("kit", false);
+    let lock = std::fs::File::create(root.join("run/preserver-daemon.lock")).unwrap();
+    lock.try_lock().unwrap();
+    for _ in 0..2 {
+        let out = cmd().arg("kit").output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(stdout(&out).contains("queued as "), "{}", stdout(&out));
+    }
+    assert!(root.join("home/.local/state/preserver/queue/wake").exists());
+    let out = cmd().args(["queue", "list"]).output().unwrap();
+    let list = stdout(&out);
+    assert_eq!(list.matches("kit").count(), 1, "{list}");
+    assert!(
+        !root
+            .join("home/.local/state/preserver/status/public.json")
+            .exists(),
+        "nothing ran here"
+    );
+}
+
+#[test]
 fn personal_without_init_fails() {
     let root = fresh_dir("noinit");
     write_config(&root);
