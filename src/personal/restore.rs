@@ -32,7 +32,9 @@ fn git(args: &[&std::ffi::OsStr], what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Decrypts a `.bundle.age` and clones it into `dir`, which must be empty or absent.
+/// Decrypts a `.bundle.age` and clones it into `dir`, which must be empty or absent. Every branch
+/// and tag in the bundle becomes a local ref: a clone alone makes only the default branch local,
+/// and removing `origin` would take the others with it.
 pub(crate) fn restore_bundle(identities: &Identities, file: &Path, dir: &Path) -> Result<()> {
     check_target(dir)?;
     // The plain bundle goes next to the target: that filesystem has to hold the repo anyway,
@@ -45,8 +47,11 @@ pub(crate) fn restore_bundle(identities: &Identities, file: &Path, dir: &Path) -
     // A fresh directory, so a name someone else planted next to the target is refused, not reused.
     let scratch = parent.join(format!(".preserver-restore-{}", std::process::id()));
     platform::private_dir_new(&scratch).with_context(|| scratch.display().to_string())?;
-    let tmp = scratch.join("repo.bundle");
     let result = (|| {
+        // Absolute, because the fetch below runs in `dir` and would resolve a relative path there.
+        let tmp = std::fs::canonicalize(&scratch)
+            .with_context(|| scratch.display().to_string())?
+            .join("repo.bundle");
         let sealed = std::fs::File::open(file).with_context(|| file.display().to_string())?;
         let mut plain = crypt::decrypt(identities, std::io::BufReader::new(sealed))
             .context("decrypt (is this the key the backup was made for?)")?;
@@ -60,6 +65,22 @@ pub(crate) fn restore_bundle(identities: &Identities, file: &Path, dir: &Path) -
                 dir.as_os_str(),
             ],
             "clone",
+        )?;
+        // `--update-head-ok`: the checked-out branch is among the heads; the bundle gives it the
+        // commit the clone already checked out, so the worktree stays clean.
+        git(
+            &[
+                "-C".as_ref(),
+                dir.as_os_str(),
+                "fetch".as_ref(),
+                "-q".as_ref(),
+                "--update-head-ok".as_ref(),
+                "--".as_ref(),
+                tmp.as_os_str(),
+                "+refs/heads/*:refs/heads/*".as_ref(),
+                "+refs/tags/*:refs/tags/*".as_ref(),
+            ],
+            "fetch branches and tags",
         )?;
         git(
             &[
@@ -135,7 +156,12 @@ mod tests {
         std::fs::write(work.join("f.txt"), "content").unwrap();
         tgit(&work, &["add", "."]);
         tgit(&work, &["commit", "-q", "-m", "one"]);
-        tgit(&work, &["branch", "side"]);
+        tgit(&work, &["tag", "v1"]);
+        tgit(&work, &["switch", "-q", "-c", "side"]);
+        std::fs::write(work.join("side.txt"), "side").unwrap();
+        tgit(&work, &["add", "."]);
+        tgit(&work, &["commit", "-q", "-m", "two"]);
+        tgit(&work, &["switch", "-q", "main"]);
         tgit(&work, &["bundle", "create", "-q", "plain.bundle", "--all"]);
         let file = tmp.join("r.bundle.age");
         let mut w = crypt::encrypt(&[recipient], std::fs::File::create(&file).unwrap()).unwrap();
@@ -159,13 +185,49 @@ mod tests {
             std::fs::read_to_string(out.join("f.txt")).unwrap(),
             "content"
         );
-        assert_eq!(tgit(&out, &["remote"]), "");
-        assert_eq!(tgit(&out, &["branch", "--show-current"]), "main");
+        assert_every_ref_is_local(&out);
         let left: Vec<_> = std::fs::read_dir(tmp.path().join("out"))
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(left, ["repo"], "the plain bundle is removed");
+    }
+
+    fn assert_every_ref_is_local(out: &Path) {
+        assert_eq!(tgit(out, &["remote"]), "");
+        assert_eq!(tgit(out, &["branch", "--show-current"]), "main");
+        assert_eq!(
+            tgit(out, &["for-each-ref", "--format=%(refname)"]),
+            "refs/heads/main\nrefs/heads/side\nrefs/tags/v1"
+        );
+        assert_eq!(tgit(out, &["show", "side:side.txt"]), "side");
+        assert_eq!(tgit(out, &["status", "--porcelain"]), "");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restores_into_a_relative_dir() {
+        let tmp = TempDir::new();
+        let id = x25519::Identity::generate();
+        let file = sealed_bundle(tmp.path(), id.to_public());
+        let ids: Identities = vec![Box::new(id)];
+        // A relative spelling of the target from the test's working directory (getcwd is
+        // physical, so each `..` climbs one real directory). The target sits deeper than the
+        // cwd, so the same `..`s read from inside it stop short of `/` and name another path.
+        let cwd = std::env::current_dir().unwrap();
+        let mut abs = std::fs::canonicalize(tmp.path()).unwrap().join("out");
+        let mut out = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            out.push("..");
+            abs.push("d");
+        }
+        abs.push("repo");
+        out.push(abs.strip_prefix("/").unwrap());
+        assert!(out.is_relative());
+
+        restore_bundle(&ids, &file, &out).unwrap();
+        tgit(&abs, &["fsck", "--strict"]);
+        assert_every_ref_is_local(&abs);
     }
 
     #[test]

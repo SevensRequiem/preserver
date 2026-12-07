@@ -253,7 +253,7 @@ enum RepoFormat { Fedora, Debian, Alpine }    // enum + match: three walkers in 
 | Shim | `preserver-ssh` is a symlink to the binary. main sees argv0 and execs /usr/bin/ssh with `ControlPath=$XDG_RUNTIME_DIR/preserver-ssh-%C` first. The master (`ControlMaster=auto`) may open the connection and prompt. Any other caller, gix's ssh included, gets `ControlMaster=no` and no way to authenticate, so a missing master fails at once instead of waiting for a touch (`platform/linux/mod.rs`, `ssh_command`) | not needed |
 | Change detection | `<oid> <refname>\n` lines sorted by refname bytes (heads and tags only, unpeeled, the same as `for-each-ref`), compared byte-for-byte with the existing `.refs` file | same |
 | Bundle | exec `git -C mirror bundle create -q - --all`, stdout into the in-process age Encryptor, then `.tmp` and rename | needs Git for Windows |
-| Restore | Phase 1: in-process age decrypt, then exec `git clone` + `remote remove origin` (parity). Phase 4: native. Parse the v2/v3 header, `gix_pack::Bundle::write_to_directory` (index-pack), init, write refs + HEAD, check out with gix worktree-mutation. The kit and Windows then need no git | same |
+| Restore | Phase 1: in-process age decrypt, then exec `git clone`, `git fetch` of every head and tag from the bundle into local refs (a clone makes only the default branch local), then `remote remove origin`. Phase 4: native. Parse the v2/v3 header, `gix_pack::Bundle::write_to_directory` (index-pack), init, write refs + HEAD, check out with gix worktree-mutation. The kit and Windows then need no git | same |
 
 ### 3.6 Copy to other drives (`preserver copy`)
 
