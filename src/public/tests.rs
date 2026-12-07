@@ -82,6 +82,7 @@ impl Env {
         };
         let free = move |_: &Path| Ok(free);
         let gh_api = self.srv.url("gh/");
+        let release_key = crate::verify::release::tests::public();
         f(&Public {
             cat,
             paths: &self.paths,
@@ -95,6 +96,7 @@ impl Env {
                 keys: &[("test", &ring)],
                 rsa: &rsa,
                 sigsum: &self.sigsum,
+                release: &release_key,
                 tofu: &self.paths.tofu,
                 note: &note,
             },
@@ -1903,6 +1905,7 @@ fn kit_catalog(env: &Env, log: &crate::verify::sigsum::tests::TestLog) -> Catalo
             },
             Source {
                 sums: "SHA256SUMS".into(),
+                sums_sig: crate::catalog::MLDSA65.into(),
                 unreleased_ok: true,
                 ..gh("app", "app-*")
             },
@@ -1937,10 +1940,15 @@ fn serve_kit(env: &Env, log: &crate::verify::sigsum::tests::TestLog, app: bool, 
     let msg: [u8; 32] = Sha256::digest(proven).into();
     let proof = log.proof_text(&msg, 6, 5, &[0, 2]);
     let sums = format!("{}  app-1.bin\n", sha_hex(APP));
+    let sums_sig = crate::verify::release::tests::signed(sums.as_bytes());
     let app_rel = gh_release(
         env,
         "v1",
-        &[("app-1.bin", APP), ("SHA256SUMS", sums.as_bytes())],
+        &[
+            ("app-1.bin", APP),
+            ("SHA256SUMS", sums.as_bytes()),
+            ("SHA256SUMS.mldsa65", &sums_sig),
+        ],
     );
     let mut routes: Vec<(&str, &[u8])> = vec![
         ("d/a.bin", &demo),
@@ -1954,6 +1962,7 @@ fn serve_kit(env: &Env, log: &crate::verify::sigsum::tests::TestLog, app: bool, 
             ("gh/o/app/releases/latest", &app_rel[..]),
             ("dl/v1/app-1.bin", APP),
             ("dl/v1/SHA256SUMS", sums.as_bytes()),
+            ("dl/v1/SHA256SUMS.mldsa65", &sums_sig),
         ]);
     }
     env.routes(&routes);
@@ -2000,6 +2009,7 @@ fn the_kit_publishes_verified_inputs_into_the_state_dir_and_then_is_unchanged() 
         "SET.toml",
         "SHA256SUMS",
         "app/SHA256SUMS",
+        "app/SHA256SUMS.mldsa65",
         "app/app-1.bin",
         "tool/tool-1.tar.gz",
         "tool/tool-1.tar.gz.proof",
@@ -2012,6 +2022,7 @@ fn the_kit_publishes_verified_inputs_into_the_state_dir_and_then_is_unchanged() 
     assert_eq!(sf.set, "kit");
     let verify: Vec<&str> = sf.entries.iter().map(|e| e.verify.as_str()).collect();
     assert!(verify.contains(&"hash+sigsum:test"), "{verify:?}");
+    assert!(verify.contains(&"hash+sums+mldsa65"), "{verify:?}");
     assert!(!env.paths.mnt.join("preserver/public").exists());
     assert!(!env.paths.mnt.join("preserver/INDEX.html").exists());
     let st = kit_status(&env);
@@ -2029,6 +2040,38 @@ fn the_kit_publishes_verified_inputs_into_the_state_dir_and_then_is_unchanged() 
     assert_eq!(newest_kit(&env).0.file_name().unwrap(), version);
     assert_eq!(kit_status(&env)["state"].as_str(), Some("unchanged"));
     assert!(env.notes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_kit_release_without_a_good_signature_is_not_published() {
+    const SIG: &str = "dl/v1/SHA256SUMS.mldsa65";
+    for missing in [true, false] {
+        let (env, log) = kit_env();
+        let cat = kit_catalog(&env, &log);
+        serve_kit(&env, &log, true, true);
+        env.srv.set(|b| {
+            let routes = b.routes.as_mut().unwrap();
+            if missing {
+                routes.remove(SIG);
+            } else {
+                routes.get_mut(SIG).unwrap()[100] ^= 1;
+            }
+        });
+        let job = sync_kit(&env, &cat);
+        assert_eq!(job.state, JobState::Failed, "missing {missing}");
+        let err = job.error.unwrap();
+        let want = if missing {
+            "SHA256SUMS.mldsa65"
+        } else {
+            "bad signature"
+        };
+        assert!(err.contains(want), "missing {missing}: {err}");
+        let published = version_dirs(&kit_dir(&env))
+            .iter()
+            .flat_map(|v| files(&kit_dir(&env).join(v)))
+            .any(|f| f.starts_with("app/"));
+        assert!(!published, "missing {missing}");
+    }
 }
 
 #[test]

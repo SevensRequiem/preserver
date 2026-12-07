@@ -34,3 +34,4 @@ mod tray_model;
 mod verify;
 
 pub use git::ssh::{SHIM, shim_main};
+pub use verify::release::{setup_release_key, sign_sums};

@@ -1,12 +1,13 @@
 //! Decides whether a downloaded file may become visible, and says how it was trusted.
 
 pub(crate) mod pgp;
+pub(crate) mod release;
 pub(crate) mod sigsum;
 mod sums;
 #[cfg(test)]
 pub(crate) mod testkey;
 
-use crate::catalog::{SigOver, Source};
+use crate::catalog::{MLDSA65, SigOver, Source};
 use crate::keys::{self, Keyring, RsaKey};
 use crate::platform;
 use crate::resolve::{Item, hex, unhex, url_base};
@@ -31,6 +32,8 @@ pub(crate) struct Verifier<'a> {
     pub rsa: &'a [RsaKey<'a>],
     /// Sigsum trust policies by name.
     pub sigsum: &'a [(&'a str, sigsum::Policy)],
+    /// preserver's release key, encoded; empty when none is compiled in.
+    pub release: &'a [u8],
     /// `tofu.json`: the hash first seen for each url that nothing else vouches for.
     pub tofu: &'a Path,
     /// Raises a desktop notification: urgent, title, body.
@@ -167,11 +170,29 @@ impl Verifier<'_> {
     }
 
     /// The published hash for `it` from its sums file, after checking the sums file's own
-    /// signature when the source has one.
-    fn sums(&self, s: &Source, it: &Item, sums_url: &str, file: &Path) -> Result<String> {
+    /// signature when the source has one, and the verdict that signature adds, if any.
+    fn sums(
+        &self,
+        s: &Source,
+        it: &Item,
+        sums_url: &str,
+        file: &Path,
+    ) -> Result<(String, Option<&'static str>)> {
         let sf = side(file, sums_url);
         let name = file_name(&sf);
-        let text = if s.sums_sig == "clear" {
+        let mut verdict = None;
+        let text = if s.sums_sig == MLDSA65 {
+            let sig_url = it
+                .sums_sig_url
+                .as_deref()
+                .with_context(|| format!("{name}: no release signature"))?;
+            let body = read_side(&sf, SIDE_LIMIT)?;
+            // An ML-DSA-65 signature is 3309 bytes.
+            let sig = read_side(&side(file, sig_url), 4 << 10)?;
+            release::verify(self.release, &body, &sig).with_context(|| name.clone())?;
+            verdict = Some(MLDSA65);
+            String::from_utf8_lossy(&body).into_owned()
+        } else if s.sums_sig == "clear" {
             let (signer, covered) = pgp::clearsigned(&self.ring(s)?, &read_side(&sf, SIDE_LIMIT)?)
                 .with_context(|| name.clone())?;
             signer.pinned(&s.signers).with_context(|| name.clone())?;
@@ -183,9 +204,9 @@ impl Verifier<'_> {
             }
             String::from_utf8_lossy(&read_side(&sf, SIDE_LIMIT)?).into_owned()
         };
-        sums::find_sum(&text, &it.name)
-            .map(str::to_string)
-            .with_context(|| format!("{name} has no entry for {}", it.name))
+        let sum = sums::find_sum(&text, &it.name)
+            .with_context(|| format!("{name} has no entry for {}", it.name))?;
+        Ok((sum.to_string(), verdict))
     }
 
     /// A re-fetched key file must hold exactly the primary keys of the keyring compiled in.
@@ -270,11 +291,12 @@ impl Verifier<'_> {
             how.push("hash".into());
         }
         if let Some(sums_url) = &it.sums_url {
-            let want = self.sums(s, it, sums_url, file)?;
+            let (want, verdict) = self.sums(s, it, sums_url, file)?;
             if !want.eq_ignore_ascii_case(&h256) && !want.eq_ignore_ascii_case(&h512) {
                 bail!("{}: hash does not match {}", it.name, url_base(sums_url));
             }
             how.push("sums".into());
+            how.extend(verdict.map(String::from));
         }
         if let Some(sig_url) = &it.sig_url {
             let signer = self
@@ -346,6 +368,7 @@ mod tests {
                 keys,
                 rsa: &[],
                 sigsum,
+                release: &release::tests::public(),
                 tofu: &tofu,
                 note: &note,
             })
@@ -523,6 +546,54 @@ mod tests {
             env.write("SUMS", good.as_bytes());
             assert!(v.item(&s, &it, &file).is_err(), "not clearsigned at all");
         });
+    }
+
+    #[test]
+    fn release_signed_sums() {
+        let env = Env::new();
+        let file = env.write("preserver-x86_64-unknown-linux-musl", DATA);
+        let good = format!("{}  preserver-x86_64-unknown-linux-musl\n", sha256(DATA));
+        let mut s = source();
+        s.sums = "SHA256SUMS".into();
+        s.sums_sig = MLDSA65.into();
+        let mut it = item("preserver-x86_64-unknown-linux-musl");
+        it.sha256 = sha256(DATA);
+        it.sums_url = Some("https://example.invalid/d/SHA256SUMS".into());
+        it.sums_sig_url = Some("https://example.invalid/d/SHA256SUMS.mldsa65".into());
+        let sums = env.write("SHA256SUMS", good.as_bytes());
+        env.with(&[], |v| {
+            let err = format!("{:#}", v.item(&s, &it, &file).unwrap_err());
+            assert!(
+                err.contains("SHA256SUMS.mldsa65"),
+                "missing signature: {err}"
+            );
+
+            env.write(
+                "SHA256SUMS.mldsa65",
+                &release::tests::signed(good.as_bytes()),
+            );
+            assert_eq!(v.item(&s, &it, &file).unwrap().0, "hash+sums+mldsa65");
+
+            let mut flipped = good.clone().into_bytes();
+            flipped[0] ^= 1;
+            std::fs::write(&sums, &flipped).unwrap();
+            let err = format!("{:#}", v.item(&s, &it, &file).unwrap_err());
+            assert_eq!(
+                err,
+                "SHA256SUMS: bad signature: not made by the release key"
+            );
+        });
+        std::fs::write(&sums, &good).unwrap();
+        let none = Verifier {
+            keys: &[],
+            rsa: &[],
+            sigsum: &[],
+            release: &[],
+            tofu: Path::new("/nonexistent"),
+            note: &|_, _, _| {},
+        };
+        let err = format!("{:#}", none.item(&s, &it, &file).unwrap_err());
+        assert_eq!(err, "SHA256SUMS: no release key compiled in");
     }
 
     #[test]

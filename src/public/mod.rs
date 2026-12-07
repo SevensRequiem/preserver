@@ -1012,6 +1012,7 @@ fn public<'a>(cat: &'a Catalog, paths: &'a Paths, cfg: &Config, dl: &'a Download
             keys: keys::EMBEDDED,
             rsa: keys::ALPINE,
             sigsum: &keys::SIGSUM,
+            release: keys::RELEASE,
             tofu: &paths.tofu,
             note: &notify,
         },

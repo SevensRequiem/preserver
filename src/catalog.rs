@@ -177,6 +177,9 @@ pub(crate) struct Tree {
     pub metalink: String,
 }
 
+/// `sums_sig` of a source whose sums file is signed with preserver's release key.
+pub(crate) const MLDSA65: &str = "mldsa65";
+
 /// What a detached signature covers when it isn't the file as downloaded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -209,7 +212,8 @@ pub(crate) struct Source {
     pub sig_over: Option<SigOver>,
     /// The sums file: a name with `{file}`, a glob for listings and releases, or a plain name.
     pub sums: String,
-    /// `clear` for a clearsigned sums file, else the suffix of its detached signature.
+    /// `clear` for a clearsigned sums file, `mldsa65` for preserver's own release signature
+    /// (`<sums>.mldsa65` under the compiled-in key), else the suffix of its detached signature.
     pub sums_sig: String,
     pub keyring: String,
     pub signers: Vec<String>,
@@ -305,8 +309,19 @@ impl Source {
             bail!("bad minisign key");
         }
         self.validate_sigsum()?;
+        if !self.sums_sig.is_empty() && self.sums.is_empty() {
+            bail!("sums_sig needs sums");
+        }
+        let release = self.sums_sig == MLDSA65;
+        if release
+            && !(self.keyring.is_empty() && self.signers.is_empty() && self.minisign.is_empty())
+        {
+            bail!("sums_sig = \"mldsa65\" takes no keyring, signers or minisign");
+        }
         // Fail closed here as well as at verification: a signature nothing can check is a bug.
-        let signed = !self.sig.is_empty() || !self.sums_sig.is_empty() || self.sig_over.is_some();
+        let signed = !self.sig.is_empty()
+            || (!self.sums_sig.is_empty() && !release)
+            || self.sig_over.is_some();
         if signed
             && self.minisign.is_empty()
             && self.keyring.is_empty()
@@ -324,6 +339,15 @@ impl Source {
 }
 
 impl Source {
+    /// The suffix of the sums file's detached signature, if it has one.
+    pub(crate) fn sums_sig_suffix(&self) -> Option<&str> {
+        match self.sums_sig.as_str() {
+            "" | "clear" => None,
+            MLDSA65 => Some(".mldsa65"),
+            suffix => Some(suffix),
+        }
+    }
+
     /// A Sigsum proof is the file's only signature: it covers the file's hash, not a sums file,
     /// and no keyring or minisign key takes part.
     fn validate_sigsum(&self) -> Result<()> {
@@ -911,6 +935,65 @@ mod tests {
         ];
         for (name, text, want) in cases {
             let err = format!("{:#}", Catalog::parse(&text).unwrap_err());
+            assert!(err.contains(want), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn release_signature_validation() {
+        const GH: &str = "name = \"a\"\nkind = \"http\"\nresolve = \"gh-latest\"\nrepo = \"o/r\"\nassets = [\"*\"]\nlicense = \"MIT\"";
+        let c = Catalog::embedded().unwrap();
+        let preserver = &c.kit.as_ref().unwrap().sources[1];
+        assert_eq!(
+            (preserver.name.as_str(), preserver.sums_sig.as_str()),
+            ("preserver", MLDSA65)
+        );
+        assert_eq!(preserver.sums_sig_suffix(), Some(".mldsa65"));
+
+        let src = one(&format!(
+            "{GH}\nsums = \"SHA256SUMS\"\nsums_sig = \"mldsa65\""
+        ));
+        let ok = Catalog::parse(&src).unwrap();
+        assert_eq!(ok.sets[0].sources[0].sums_sig, MLDSA65);
+        let signed = format!("{GH}\nsums = \"SHA256SUMS\"\nsums_sig = \"mldsa65\"");
+        let cases = [
+            (
+                "without sums",
+                format!("{GH}\nsums_sig = \"mldsa65\""),
+                "sums_sig needs sums",
+            ),
+            (
+                "with a keyring",
+                format!("{signed}\nkeyring = \"fedora\""),
+                "takes no keyring",
+            ),
+            (
+                "with signers",
+                format!("{signed}\nsigners = [\"{}\"]", "A".repeat(40)),
+                "takes no keyring",
+            ),
+            (
+                "with minisign",
+                format!(
+                    "{signed}\nminisign = \"RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3\""
+                ),
+                "takes no keyring",
+            ),
+            (
+                "with sigsum",
+                format!(
+                    "{signed}\nsig = \".proof\"\nsigsum_policy = \"sigsum-generic-2025-1\"\nsigsum_keys = [\"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM1WpnEswJLPzvXJDiswowy48U+G+G1kmgwUE2eaRHZG\"]"
+                ),
+                "sigsum takes no keyring",
+            ),
+            (
+                "with a per-file signature",
+                format!("{signed}\nsig = \".sig\""),
+                "has a signature but no keyring",
+            ),
+        ];
+        for (name, text, want) in cases {
+            let err = format!("{:#}", Catalog::parse(&one(&text)).unwrap_err());
             assert!(err.contains(want), "{name}: {err}");
         }
     }

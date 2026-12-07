@@ -18,6 +18,7 @@ gix-transport = { version = "=0.62.0", default-features = false, features = ["bl
 jiff = { version = "=0.2.43", default-features = false, features = ["std", "serde", "tz-system", "tzdb-zoneinfo"] }
 lzma-rust2 = { version = "=0.25.0", default-features = false, features = ["std", "xz"] }
 minisign-verify = "=0.3.0"
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["zeroize"] }
 pgp = { version = "=0.21.1", default-features = false }
 quick-xml = { version = "=0.42.0", default-features = false }
 regex = "=1.13.1"
@@ -38,6 +39,7 @@ tracing-subscriber = { version = "=0.3.23", default-features = false, features =
 ureq = { version = "=3.5.2", default-features = false, features = ["rustls-no-provider", "platform-verifier", "rustls-webpki-roots"] }
 # pins the version ureq's rustls-webpki-roots feature pulls in
 webpki-roots = { version = "=1.0.11", default-features = false }
+zeroize = { version = "=1.9.1", default-features = false }
 eframe = { version = "=0.37.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -62,6 +64,8 @@ path = "src/bin/preserver-gui.rs"
 required-features = ["gui"]
 
 [dev-dependencies]
+# The release-key example's seed comes from the OS CSPRNG.
+getrandom = "=0.4.3"
 # Test keys: its rand_core re-export is the RNG trait rpgp key generation wants, and getrandom
 # lets the Alpine tests make RSA keys.
 # ureq logs through it; the http test captures that output.

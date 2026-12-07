@@ -189,10 +189,9 @@ impl Resolver<'_> {
             }
             if let Some(sums) = &it.sums_url
                 && it.sums_sig_url.is_none()
-                && !s.sums_sig.is_empty()
-                && s.sums_sig != "clear"
+                && let Some(suffix) = s.sums_sig_suffix()
             {
-                it.sums_sig_url = Some(format!("{sums}{}", s.sums_sig));
+                it.sums_sig_url = Some(format!("{sums}{suffix}"));
             }
             for side in [&it.sig_url, &it.sums_url, &it.sums_sig_url]
                 .into_iter()

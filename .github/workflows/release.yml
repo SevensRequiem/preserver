@@ -113,9 +113,25 @@ jobs:
       - name: Checksums
         working-directory: dist-out
         run: sha256sum preserver-* > SHA256SUMS
+      - name: Toolchain from rust-toolchain.toml
+        working-directory: src
+        run: rustup toolchain install --profile minimal
+      - name: Build the signer
+        working-directory: src
+        run: cargo build --locked --example sign-sums
+      # The secret reaches this step only, not the build; sign-sums fails unless the
+      # signature verifies under the key compiled in from keys/release.
+      - name: Sign the checksums
+        working-directory: dist-out
+        env:
+          PRESERVER_RELEASE_KEY: ${{ secrets.PRESERVER_RELEASE_KEY }}
+        run: |
+          [ -n "$PRESERVER_RELEASE_KEY" ] || { echo "the PRESERVER_RELEASE_KEY secret is not set" >&2; exit 1; }
+          ../src/target/debug/examples/sign-sums
+          test -s SHA256SUMS.mldsa65
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$TAG" dist-out/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "Download preserver-TARGET (and, for the desktop window, preserver-gui-TARGET: x86_64/aarch64 linux-gnu needs glibc; Windows .exe), SHA256SUMS and preserver-install.tar.gz into one folder. Run sha256sum -c --ignore-missing SHA256SUMS, extract the tarball there, then run ./install.sh . (Linux) or install.bat . (Windows)."
+          gh release create "$TAG" dist-out/* --repo "$GITHUB_REPOSITORY" --verify-tag --title "$TAG" --notes "Download preserver-TARGET (and, for the desktop window, preserver-gui-TARGET: x86_64/aarch64 linux-gnu needs glibc; Windows .exe), SHA256SUMS and preserver-install.tar.gz into one folder. SHA256SUMS.mldsa65 is an ML-DSA-65 signature over SHA256SUMS by the release key in keys/release/ (context preserver-release-v1); preserver's recovery kit checks it. Run sha256sum -c --ignore-missing SHA256SUMS, extract the tarball there, then run ./install.sh . (Linux) or install.bat . (Windows)."

@@ -1536,6 +1536,7 @@ resolve = "gh-latest"
 repo = "SevensRequiem/preserver"
 assets = ["preserver-x86_64-unknown-linux-musl", "preserver-aarch64-unknown-linux-musl", "preserver-x86_64-pc-windows-msvc.exe", "preserver-gui-x86_64-unknown-linux-gnu", "preserver-gui-x86_64-pc-windows-msvc.exe", "preserver-install.tar.gz"]
 sums = "SHA256SUMS"
+sums_sig = "mldsa65"
 unreleased_ok = true
 license = "MIT OR Apache-2.0"
 est = 0.25

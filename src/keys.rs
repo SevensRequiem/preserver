@@ -39,6 +39,11 @@ pub(crate) const EMBEDDED: &[Keyring<'static>] = &[
     ("rust", include_bytes!("../keys/rust.gpg")),
 ];
 
+/// preserver's release key: an encoded ML-DSA-65 public key (FIPS 204 pkEncode). Empty until
+/// `cargo run --example release-key` writes it; then nothing it doesn't sign is trusted.
+pub(crate) const RELEASE: &[u8] = include_bytes!("../keys/release/preserver-release.mldsa65.pub");
+const _: () = assert!(RELEASE.is_empty() || RELEASE.len() == 1952);
+
 pub(crate) fn find<'a>(rings: &[Keyring<'a>], name: &str) -> Option<&'a [u8]> {
     rings.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
 }
