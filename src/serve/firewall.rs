@@ -161,18 +161,34 @@ pub(crate) fn open(addr: SocketAddr, hours: u32, pending: &Pending) {
         println!("leaving the firewall alone");
         return;
     }
-    if !status(&rule.add(hours)) {
-        eprintln!("firewall-cmd did not open the port; LAN clients may not get through");
+    // Held across pkexec, so a stop signal meanwhile waits in `close` for the outcome instead
+    // of finding nothing to remove while the rule is being added.
+    let mut slot = pending.lock().unwrap_or_else(PoisonError::into_inner);
+    // A signal can end pkexec after firewalld applied the rule: then firewalld says so.
+    let opened = status(&rule.add(hours)) || output(&rule.query()).is_some();
+    let (port, zone) = (rule.port, rule.zone.clone());
+    if opened {
+        *slot = Some(rule);
+    }
+    drop(slot);
+    // A SIGHUP during pkexec has the signal's thread removing the rule now: a panic on the
+    // lost terminal here would abort the process under it.
+    if !opened {
+        let _ = writeln!(
+            std::io::stderr(),
+            "firewall-cmd did not open the port; LAN clients may not get through"
+        );
         return;
     }
-    println!(
-        "opened TCP port {} in zone {}; it closes when this server stops, or after {hours} h",
-        rule.port, rule.zone
+    let _ = writeln!(
+        std::io::stdout(),
+        "opened TCP port {port} in zone {zone}; it closes when this server stops, or after {hours} h"
     );
-    *pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(rule);
 }
 
-/// Removes the port this run opened, if any. Called once at exit.
+/// Removes the port this run opened, if any. Called once at exit, maybe after SIGHUP took the
+/// terminal away: the removal comes first, and messages are written with their errors
+/// dropped, since `println!` panics on EIO and would abort before the port is closed.
 pub(crate) fn close(pending: &Pending) {
     let Some(rule) = pending
         .lock()
@@ -181,9 +197,20 @@ pub(crate) fn close(pending: &Pending) {
     else {
         return;
     };
-    println!("closing TCP port {} in zone {}", rule.port, rule.zone);
-    if !status(&rule.remove()) {
-        eprintln!("firewall-cmd did not close the port; it expires by itself");
+    if status(&rule.remove()) {
+        let _ = writeln!(
+            std::io::stdout(),
+            "closed TCP port {} in zone {}",
+            rule.port,
+            rule.zone
+        );
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "firewall-cmd did not close TCP port {} in zone {}; it expires by itself",
+            rule.port,
+            rule.zone
+        );
     }
 }
 

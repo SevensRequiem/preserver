@@ -13,26 +13,32 @@ use crate::paths::Paths;
 use crate::platform;
 use anyhow::{Context, Result, bail};
 use http::{Got, HEAD_CAP, Method, Request};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 const KEYS: &str = "kit/offline/keys/";
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Limits {
-    /// The first request's head, and the rest of any head after its first byte.
+    /// The first request's head, the rest of any head after its first byte, and the wait for
+    /// the next request on a kept-alive connection while others wait for a thread.
     pub head: Duration,
     /// Waiting for the next request on a kept-alive connection, and for a stalled send.
     pub idle: Duration,
-    /// Connection threads; a connection past them is accepted and closed at once.
+    /// Connection threads; past them new connections wait in the listen backlog.
     pub conns: usize,
+    /// Threads one peer address may hold; its next connections are parked, unanswered, until
+    /// one of them ends, so one host cannot take every thread. At most `conns` are parked.
+    pub per_peer: usize,
+    /// The slowest average a response body may be sent at, in bytes per second, after `idle`
+    /// of grace: a reader that takes a byte now and then cannot hold its thread for good.
+    pub min_rate: u64,
 }
 
 impl Limits {
@@ -40,6 +46,8 @@ impl Limits {
         head: Duration::from_secs(10),
         idle: Duration::from_secs(60),
         conns: 32,
+        per_peer: 8,
+        min_rate: 32 << 10,
     };
 }
 
@@ -96,12 +104,60 @@ impl Tree {
     }
 }
 
+/// The connections of a server, under one lock so that a stop, a slot given back and a
+/// connection parked or admitted never interleave.
+#[derive(Default)]
+struct Conns {
+    /// Running connection threads.
+    active: usize,
+    /// Parked connections, all peers together.
+    parked: usize,
+    peers: HashMap<IpAddr, Peer>,
+    /// A clone of every connection a thread serves, so `stop` can shut it down.
+    open: HashMap<u64, TcpStream>,
+    next_id: u64,
+    /// The addresses `serve` accepts on, for `stop` to wake it.
+    listening: Vec<SocketAddr>,
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct Peer {
+    running: usize,
+    parked: VecDeque<TcpStream>,
+}
+
+impl Conns {
+    fn register(&mut self, s: TcpStream) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.open.insert(id, s);
+        id
+    }
+
+    fn release(&mut self, peer: IpAddr, id: u64) {
+        self.open.remove(&id);
+        self.active -= 1;
+        if let Some(p) = self.peers.get_mut(&peer) {
+            p.running -= 1;
+            if p.running == 0 {
+                // A thread hands over to its peer's parked connections before it lets go, so
+                // any left here are dropped only after a stop or a panic.
+                self.parked -= p.parked.len();
+                self.peers.remove(&peer);
+            }
+        }
+    }
+}
+
 pub(crate) struct Server {
     /// The drive's mount point; every path served is below `<root>/preserver/`.
     root: PathBuf,
     trees: Vec<Tree>,
     limits: Limits,
-    active: AtomicUsize,
+    conns: Mutex<Conns>,
+    /// Signalled when a thread lets go of its slot, and at a stop.
+    freed: Condvar,
 }
 
 impl Server {
@@ -116,8 +172,13 @@ impl Server {
                 })
                 .collect(),
             limits,
-            active: AtomicUsize::new(0),
+            conns: Mutex::default(),
+            freed: Condvar::new(),
         }
+    }
+
+    fn state(&self) -> MutexGuard<'_, Conns> {
+        self.conns.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The file a request path names, with its length, when the allowlist has it.
@@ -152,12 +213,27 @@ impl Server {
         Some((f, len))
     }
 
-    /// Accepts until the listener fails for good. Each connection gets a thread while fewer
-    /// than `limits.conns` run; past that it is closed unanswered.
+    /// Accepts until `stop` or until the listener fails for good. A connection is accepted
+    /// only while fewer than `limits.conns` threads run, so the ones past that wait in the
+    /// kernel's backlog instead of being dropped.
     pub(crate) fn serve(self: &Arc<Self>, listener: &TcpListener) -> io::Result<()> {
+        self.state().listening.push(listener.local_addr()?);
         loop {
-            let s = match listener.accept() {
-                Ok((s, _)) => s,
+            {
+                let mut c = self.state();
+                while c.active >= self.limits.conns && !c.stopped {
+                    c = self.freed.wait(c).unwrap_or_else(PoisonError::into_inner);
+                }
+                if c.stopped {
+                    return Ok(());
+                }
+            }
+            let accepted = listener.accept();
+            if self.state().stopped {
+                return Ok(());
+            }
+            match accepted {
+                Ok((s, from)) => self.admit(s, from.ip()),
                 // EINVAL: the socket does not listen (any more), nothing to wait for.
                 Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(e),
                 Err(e) => {
@@ -165,32 +241,78 @@ impl Server {
                     // the loop does not spin while the condition lasts.
                     tracing::warn!("accept: {e}");
                     std::thread::sleep(Duration::from_millis(100));
-                    continue;
                 }
-            };
-            // Relaxed: the count publishes no other memory, and only this thread adds to it,
-            // so a stale read can only see more running connections than there are.
-            if self.active.load(Ordering::Relaxed) >= self.limits.conns {
-                drop(s);
-                continue;
-            }
-            self.active.fetch_add(1, Ordering::Relaxed);
-            let srv = Arc::clone(self);
-            let spawned = std::thread::Builder::new()
-                .name("serve-conn".into())
-                .spawn(move || {
-                    let slot = Slot(&srv.active);
-                    srv.connection(s);
-                    drop(slot);
-                });
-            if let Err(e) = spawned {
-                tracing::warn!("no thread for a connection: {e}");
-                self.active.fetch_sub(1, Ordering::Relaxed);
             }
         }
     }
 
-    fn connection(&self, mut s: TcpStream) {
+    /// Gives `s` a thread, or parks it when its peer already holds `limits.per_peer`.
+    fn admit(self: &Arc<Self>, s: TcpStream, peer: IpAddr) {
+        let mut guard = self.state();
+        let c = &mut *guard;
+        let p = c.peers.entry(peer).or_default();
+        if p.running >= self.limits.per_peer {
+            if c.parked < self.limits.conns {
+                p.parked.push_back(s);
+                c.parked += 1;
+            }
+            return;
+        }
+        let Ok(clone) = s.try_clone() else {
+            return;
+        };
+        p.running += 1;
+        c.active += 1;
+        let id = c.register(clone);
+        drop(guard);
+        let slot = Slot {
+            srv: Arc::clone(self),
+            peer,
+            id,
+            held: true,
+        };
+        let spawned = std::thread::Builder::new()
+            .name("serve-conn".into())
+            .spawn(move || slot.run(s));
+        // A failed spawn drops the closure, and the slot in it gives its counts back.
+        if let Err(e) = spawned {
+            tracing::warn!("no thread for a connection: {e}");
+        }
+    }
+
+    /// Ends serving: every open connection is shut down, parked ones are closed, `serve`
+    /// returns, and nothing is answered once this returns. Only stop signals call it, and
+    /// those are handled on Linux only.
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn stop(&self) {
+        let addrs = {
+            let mut guard = self.state();
+            let c = &mut *guard;
+            c.stopped = true;
+            for s in c.open.values() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+            for p in c.peers.values_mut() {
+                p.parked.clear();
+            }
+            c.parked = 0;
+            std::mem::take(&mut c.listening)
+        };
+        self.freed.notify_all();
+        // A blocked accept has no other portable wake-up than a connection; it sees the flag.
+        for a in addrs {
+            let _ = TcpStream::connect_timeout(&a, Duration::from_secs(2));
+        }
+    }
+
+    /// Whether a kept-alive connection should give its thread up rather than idle: every
+    /// thread is taken, or its own peer has connections parked.
+    fn busy(&self, peer: IpAddr) -> bool {
+        let c = self.state();
+        c.active >= self.limits.conns || c.peers.get(&peer).is_some_and(|p| !p.parked.is_empty())
+    }
+
+    fn connection(&self, mut s: TcpStream, peer: IpAddr) {
         let _ = s.set_write_timeout(Some(self.limits.idle));
         let _ = s.set_nodelay(true);
         let mut buf = [0u8; HEAD_CAP];
@@ -220,7 +342,11 @@ impl Server {
             if !keep {
                 return linger(s);
             }
-            first = self.limits.idle;
+            first = if self.busy(peer) {
+                self.limits.head
+            } else {
+                self.limits.idle
+            };
         }
     }
 
@@ -249,12 +375,46 @@ impl Server {
             return Ok(());
         }
         f.seek(SeekFrom::Start(first))?;
-        let sent = io::copy(&mut f.take(count), s)?;
-        if sent != count {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "file shrank while it was sent",
-            ));
+        self.send(s, &mut f, count)
+    }
+
+    /// Sends `count` bytes of `f`, all of them within `idle` plus `count / min_rate` seconds:
+    /// the write timeout alone is per call, which a peer reading a byte at a time never hits.
+    fn send(&self, s: &mut TcpStream, f: &mut File, count: u64) -> io::Result<()> {
+        let deadline = Instant::now()
+            + self.limits.idle
+            + Duration::from_secs(count / self.limits.min_rate.max(1));
+        let mut buf = vec![0u8; 64 << 10];
+        let mut left = count;
+        while left > 0 {
+            let want = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
+            let n = f.read(&mut buf[..want])?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "file shrank while it was sent",
+                ));
+            }
+            let mut out = &buf[..n];
+            while !out.is_empty() {
+                let Some(rest) = deadline
+                    .checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero())
+                else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "peer reads slower than the minimum rate",
+                    ));
+                };
+                s.set_write_timeout(Some(rest.min(self.limits.idle)))?;
+                match s.write(out) {
+                    Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                    Ok(k) => out = &out[k..],
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            left -= n as u64;
         }
         Ok(())
     }
@@ -263,34 +423,83 @@ impl Server {
     /// tree.
     fn banner(&self, addr: SocketAddr) -> String {
         let base = base_url(addr);
-        let key =
-            platform::open_beneath(&self.root, &format!("preserver/{KEYS}fedora.gpg")).is_ok();
         let mut out = format!("serving {base} until Ctrl-C (read-only, plain HTTP)\n");
         let mut repos = String::new();
         for t in &self.trees {
             let files = t.files(&self.root);
             let _ = writeln!(out, "  {}  {} files", t.url, files.len());
-            repos.push_str(&repo_sections(&base, &t.url, &files, key));
+            repos.push_str(&repo_sections(&base, &t.url, &files));
         }
         if repos.is_empty() {
             out.push_str("no repodata/repomd.xml in the served trees, so no .repo lines\n");
         } else {
             out.push_str("\nOn each LAN client, as /etc/yum.repos.d/preserver-lan.repo:\n\n");
             out.push_str(&repos);
-            if !key {
-                out.push_str("(the kit has no offline/keys/fedora.gpg: dnf checks packages against the keys the client already trusts)\n");
-            }
+            out.push_str(
+                "(gpgkey is the client's own Fedora key file, as in its fedora.repo. Never point it at this server: \
+                 an attacker on the LAN can answer that URL with a key of their own. A client without the file can \
+                 copy kit/offline/keys/fedora.gpg from the drive itself, check its fingerprints and name that copy.)\n",
+            );
         }
         out
     }
 }
 
-/// Gives a connection's slot back however its thread ends.
-struct Slot<'a>(&'a AtomicUsize);
+/// A connection thread's claim on a slot and on its peer's share, given back however the
+/// thread ends.
+struct Slot {
+    srv: Arc<Server>,
+    peer: IpAddr,
+    /// The served connection's entry in `Conns::open`.
+    id: u64,
+    held: bool,
+}
 
-impl Drop for Slot<'_> {
+impl Slot {
+    /// Serves `s`, then the peer's parked connections one after another.
+    fn run(mut self, mut s: TcpStream) {
+        loop {
+            self.srv.connection(s, self.peer);
+            match self.next() {
+                Some(n) => s = n,
+                None => return,
+            }
+        }
+    }
+
+    /// The peer's next parked connection, or else the slot given back in the same critical
+    /// section, so a connection parked meanwhile always finds a thread that will take it.
+    fn next(&mut self) -> Option<TcpStream> {
+        let mut guard = self.srv.state();
+        let c = &mut *guard;
+        c.open.remove(&self.id);
+        while !c.stopped {
+            let Some(s) = c
+                .peers
+                .get_mut(&self.peer)
+                .and_then(|p| p.parked.pop_front())
+            else {
+                break;
+            };
+            c.parked -= 1;
+            if let Ok(clone) = s.try_clone() {
+                self.id = c.register(clone);
+                return Some(s);
+            }
+        }
+        c.release(self.peer, self.id);
+        self.held = false;
+        self.srv.freed.notify_one();
+        None
+    }
+}
+
+impl Drop for Slot {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if self.held {
+            self.srv.state().release(self.peer, self.id);
+            self.srv.freed.notify_one();
+        }
     }
 }
 
@@ -343,13 +552,17 @@ fn error(s: &mut TcpStream, status: u16, body: bool, close: bool) -> io::Result<
 }
 
 /// Closes after an answer without losing it: closing with unread bytes in the socket makes
-/// the kernel send a reset, which can drop the answer before the client reads it.
+/// the kernel send a reset, which can drop the answer before the client reads it. Two
+/// seconds in all, however the peer paces what it still sends.
 fn linger(mut s: TcpStream) {
     let _ = s.shutdown(Shutdown::Write);
-    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let end = Instant::now() + Duration::from_secs(2);
     let mut sink = [0u8; 4096];
-    for _ in 0..64 {
-        if !matches!(s.read(&mut sink), Ok(n) if n > 0) {
+    while let Some(left) = end
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    {
+        if s.set_read_timeout(Some(left)).is_err() || !matches!(s.read(&mut sink), Ok(n) if n > 0) {
             break;
         }
     }
@@ -362,13 +575,21 @@ pub(crate) fn bind_addr(s: &str) -> Result<SocketAddr> {
         .strip_prefix('[')
         .and_then(|r| r.strip_suffix(']'))
         .unwrap_or(s);
+    // IpAddr has no scope id, so a scoped IPv6 address without a port goes through `[a%n]:0`.
     let addr = s
         .parse::<SocketAddr>()
         .or_else(|_| bare.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 0)))
+        .or_else(|_| format!("[{bare}]:0").parse::<SocketAddr>())
         .with_context(|| format!("--bind {s:?}: not ADDR or ADDR:PORT"))?;
     let ip = addr.ip();
     if ip.is_unspecified() {
         bail!("--bind {ip} listens on every interface, the public ones too: name one LAN address");
+    }
+    if let SocketAddr::V6(a) = addr
+        && a.ip().segments()[0] & 0xffc0 == 0xfe80
+        && a.scope_id() == 0
+    {
+        bail!("--bind {ip}: a link-local address needs its interface index, as {ip}%2");
     }
     let lan = match ip {
         IpAddr::V4(a) => a.is_loopback() || a.is_private() || a.is_link_local(),
@@ -395,8 +616,10 @@ fn base_url(addr: SocketAddr) -> String {
     }
 }
 
-/// One dnf `.repo` section per `repodata/repomd.xml` the tree lists, in path order.
-fn repo_sections(base: &str, url: &str, files: &HashMap<String, u64>, key: bool) -> String {
+/// One dnf `.repo` section per `repodata/repomd.xml` the tree lists, in path order. The key
+/// is the client's own: one fetched from this server over plain HTTP would let whoever answers
+/// for it sign the packages (dnf imports a repo's gpgkey for an unknown signer).
+fn repo_sections(base: &str, url: &str, files: &HashMap<String, u64>) -> String {
     let mut dirs: Vec<&str> = files
         .keys()
         .filter_map(|p| p.strip_suffix("repodata/repomd.xml"))
@@ -424,11 +647,11 @@ fn repo_sections(base: &str, url: &str, files: &HashMap<String, u64>, key: bool)
         let _ = writeln!(out, "[{id}]");
         let _ = writeln!(out, "name=preserver LAN {path}");
         let _ = writeln!(out, "baseurl={}/", url_of(base, &path));
-        out.push_str("enabled=1\ngpgcheck=1\nrepo_gpgcheck=0\n");
-        if key {
-            let _ = writeln!(out, "gpgkey={}", url_of(base, &format!("{KEYS}fedora.gpg")));
-        }
-        out.push_str("skip_if_unavailable=1\n\n");
+        out.push_str(
+            "enabled=1\ngpgcheck=1\nrepo_gpgcheck=0\n\
+             gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch\n\
+             skip_if_unavailable=1\n\n",
+        );
     }
     out
 }
@@ -496,19 +719,10 @@ fn pick_trees(
 /// The `serve` subcommand: foreground until Ctrl-C.
 pub(crate) fn run(bind: &str, wanted: &[String], hours: u32) -> Result<()> {
     let addr = bind_addr(bind)?;
-    // First, so a Ctrl-C at any later point (the prompt, pkexec, serving) closes the
+    // First, so a stop signal at any later point (the prompt, pkexec, serving) closes the
     // firewall port this run opened before the process ends.
     #[cfg(target_os = "linux")]
-    let pending = {
-        let pending = firewall::Pending::default();
-        let p = Arc::clone(&pending);
-        platform::on_stop(move || {
-            firewall::close(&p);
-            std::process::exit(0);
-        })
-        .context("waiting for Ctrl-C")?;
-        pending
-    };
+    let (pending, phase) = stop_on_signal()?;
     let mut paths = Paths::from_env()?;
     let cfg = Config::load(&paths.cfg)?;
     paths.mount(&cfg.primary_uuid)?;
@@ -519,13 +733,62 @@ pub(crate) fn run(bind: &str, wanted: &[String], hours: u32) -> Result<()> {
     print!("{}", srv.banner(local));
     let _ = io::stdout().flush();
     #[cfg(target_os = "linux")]
-    firewall::open(local, hours, &pending);
+    {
+        firewall::open(local, hours, &pending);
+        serving(&phase, &srv);
+    }
     #[cfg(not(target_os = "linux"))]
     let _ = hours;
     let res = srv.serve(&listener);
+    // After a stop signal too: `serve` has returned, so nothing is served while pkexec asks.
     #[cfg(target_os = "linux")]
     firewall::close(&pending);
     res.context("accepting connections")
+}
+
+/// Who undoes a run at a stop signal. Before the server runs, the signal's thread closes the
+/// port itself and ends the process with the signal's status. Once it runs, the thread only
+/// stops it, `serve` returns and `run` closes the port.
+#[cfg(target_os = "linux")]
+enum Phase {
+    Setup,
+    Serving(Arc<Server>),
+    Stopped,
+}
+
+#[cfg(target_os = "linux")]
+fn stop_on_signal() -> Result<(firewall::Pending, Arc<Mutex<Phase>>)> {
+    let pending = firewall::Pending::default();
+    let phase = Arc::new(Mutex::new(Phase::Setup));
+    let (p, ph) = (Arc::clone(&pending), Arc::clone(&phase));
+    platform::on_stop(move |status| {
+        let was = std::mem::replace(
+            &mut *ph.lock().unwrap_or_else(PoisonError::into_inner),
+            Phase::Stopped,
+        );
+        if let Phase::Serving(srv) = was {
+            srv.stop();
+            return;
+        }
+        firewall::close(&p);
+        std::process::exit(status);
+    })
+    .context("waiting for Ctrl-C")?;
+    Ok((pending, phase))
+}
+
+/// Hands the server to the signal's thread, unless a signal already came: then that thread
+/// is closing the port and ends the process, and returning here would end it first.
+#[cfg(target_os = "linux")]
+fn serving(phase: &Mutex<Phase>, srv: &Arc<Server>) {
+    let mut ph = phase.lock().unwrap_or_else(PoisonError::into_inner);
+    if matches!(*ph, Phase::Stopped) {
+        drop(ph);
+        loop {
+            std::thread::park();
+        }
+    }
+    *ph = Phase::Serving(Arc::clone(srv));
 }
 
 #[cfg(test)]

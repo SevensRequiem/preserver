@@ -70,14 +70,16 @@ pub enum Command {
     ///
     /// Plain HTTP, no TLS: anyone on the LAN can read what is fetched, and an attacker there
     /// can change responses. Packages stay safe because dnf checks their RPM signatures
-    /// (gpgcheck=1). Fedora's repodata (repomd.xml) is not signed, so such an attacker can
+    /// (gpgcheck=1) against the Fedora key file on the client itself, never a key from this
+    /// server. Fedora's repodata (repomd.xml) is not signed, so such an attacker can
     /// hold clients on old metadata or roll them back to an older one, keeping known-vulnerable
     /// versions installed; they cannot make dnf install a package Fedora did not sign. Serve
     /// only on a network you trust.
     #[command(verbatim_doc_comment)]
     Serve {
         /// The LAN address to listen on: loopback, private (RFC 1918), unique local or
-        /// link-local; no port picks a free one. 0.0.0.0, :: and public addresses are refused
+        /// link-local (IPv6 with %INDEX, its interface index, after it); no port picks a free one.
+        /// 0.0.0.0, :: and public addresses are refused
         #[arg(long, value_name = "ADDR[:PORT]")]
         bind: String,
         /// Serve only this repo tree (repeatable); default every repo tree on the drive

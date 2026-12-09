@@ -256,42 +256,202 @@ fn links_on_the_drive_are_not_followed() {
     }
 }
 
+const NOT_FOUND: &[u8] = b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n";
+
+/// Asserts that `s` got no answer and was not closed within `wait`.
+fn unanswered(s: &mut TcpStream, wait: Duration) {
+    s.set_read_timeout(Some(wait)).unwrap();
+    let mut buf = [0u8; 64];
+    match s.read(&mut buf) {
+        Err(e) => assert!(
+            matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
+            "{e}"
+        ),
+        Ok(n) => panic!(
+            "answered or closed: {:?}",
+            String::from_utf8_lossy(&buf[..n])
+        ),
+    }
+}
+
+fn answered(s: &mut TcpStream) -> u16 {
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut all = Vec::new();
+    let _ = s.read_to_end(&mut all);
+    split(&all).status
+}
+
 #[test]
-fn connections_past_the_cap_are_closed_unanswered() {
+fn connections_past_the_cap_wait_for_a_thread() {
     let d = drive();
     let addr = start(
         d.path(),
         Limits {
             conns: 3,
+            per_peer: 3,
             ..Limits::DEFAULT
         },
     );
     let quiet: Vec<TcpStream> = (0..3).map(|_| TcpStream::connect(addr).unwrap()).collect();
-    // The listener accepts in connect order, so the fourth meets three running threads.
     let mut s = TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    let _ = s.write_all(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n");
-    let mut buf = [0u8; 64];
-    assert!(matches!(s.read(&mut buf), Ok(0) | Err(_)));
-    for q in &quiet {
-        q.shutdown(Shutdown::Both).unwrap();
+    s.write_all(NOT_FOUND).unwrap();
+    // It waits in the backlog while three threads run, instead of being closed at once.
+    unanswered(&mut s, Duration::from_millis(500));
+    quiet[0].shutdown(Shutdown::Both).unwrap();
+    assert_eq!(answered(&mut s), 404);
+}
+
+#[test]
+fn one_peer_cannot_take_every_thread() {
+    let d = drive();
+    let srv = Arc::new(Server::new(
+        d.path().to_path_buf(),
+        &[("repo-fedora".into(), "fedora".into())],
+        Limits {
+            conns: 8,
+            per_peer: 2,
+            ..Limits::DEFAULT
+        },
+    ));
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let s2 = Arc::clone(&srv);
+    std::thread::spawn(move || s2.serve(&l));
+    let quiet: Vec<TcpStream> = (0..2).map(|_| TcpStream::connect(addr).unwrap()).collect();
+    let mut parked = TcpStream::connect(addr).unwrap();
+    parked.write_all(NOT_FOUND).unwrap();
+    unanswered(&mut parked, Duration::from_millis(500));
+    // Another address is served at once while this one is at its share.
+    let other = TcpListener::bind("[::1]:0").ok();
+    if let Some(l6) = other {
+        let a6 = l6.local_addr().unwrap();
+        let s3 = Arc::clone(&srv);
+        std::thread::spawn(move || s3.serve(&l6));
+        let mut s = TcpStream::connect(a6).unwrap();
+        s.write_all(NOT_FOUND).unwrap();
+        assert_eq!(answered(&mut s), 404);
     }
-    drop(quiet);
-    // The slots come back once the threads see the close.
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // The parked connection takes the thread its peer gives up.
+    quiet[0].shutdown(Shutdown::Both).unwrap();
+    assert_eq!(answered(&mut parked), 404);
+}
+
+#[test]
+fn a_kept_alive_connection_gives_its_thread_up_when_all_are_busy() {
+    let d = drive();
+    let addr = start(
+        d.path(),
+        Limits {
+            conns: 1,
+            per_peer: 1,
+            head: Duration::from_millis(200),
+            idle: Duration::from_secs(60),
+            ..Limits::DEFAULT
+        },
+    );
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut head = [0u8; 12];
+    s.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"HTTP/1.1 404");
+    // The only thread is taken, so the next request gets `head`, not a minute of idle.
+    let t = Instant::now();
+    let mut rest = Vec::new();
+    let _ = s.read_to_end(&mut rest);
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+}
+
+#[test]
+fn a_reader_slower_than_the_minimum_rate_is_cut_off() {
+    let d = drive();
+    let size = 16 << 20;
+    put(d.path(), &format!("{TREE}/os/big.rpm"), &vec![7u8; size]);
+    live(d.path(), &[("os/big.rpm", size)]);
+    let addr = start(
+        d.path(),
+        Limits {
+            idle: Duration::from_secs(2),
+            min_rate: 100 << 20,
+            ..Limits::DEFAULT
+        },
+    );
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(
+        b"GET /public/repo-fedora/fedora/os/big.rpm HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
+    )
+    .unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    // About 1.3 MB/s: never 2 s without progress, so only a deadline for the whole body
+    // ends it, after 2 s plus 0.16 s at the minimum rate, long before the 12 s it would take.
+    let t = Instant::now();
+    let mut got = 0;
+    let mut buf = vec![0u8; 64 << 10];
     loop {
-        let mut s = TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        s.write_all(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n")
-            .unwrap();
-        let mut all = Vec::new();
-        let _ = s.read_to_end(&mut all);
-        if !all.is_empty() {
-            assert_eq!(split(&all).status, 404);
-            break;
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => got += n,
         }
-        assert!(Instant::now() < deadline, "slots never came back");
-        std::thread::yield_now();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        got < size,
+        "the whole body came through in {:?}",
+        t.elapsed()
+    );
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+}
+
+#[test]
+fn linger_ends_however_the_peer_paces_its_bytes() {
+    let d = drive();
+    let addr = start(d.path(), Limits::DEFAULT);
+    let mut s = TcpStream::connect(addr).unwrap();
+    // No Host: a 400, then linger reads what follows.
+    s.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    let t = Instant::now();
+    while s.write_all(b"x").is_ok() {
+        assert!(t.elapsed() < Duration::from_secs(8), "still lingering");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn stop_ends_serving_and_every_connection() {
+    let d = drive();
+    let srv = Arc::new(Server::new(
+        d.path().to_path_buf(),
+        &[("repo-fedora".into(), "fedora".into())],
+        Limits {
+            conns: 2,
+            per_peer: 1,
+            ..Limits::DEFAULT
+        },
+    ));
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let s2 = Arc::clone(&srv);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(s2.serve(&l).is_ok()).unwrap());
+    let mut running = TcpStream::connect(addr).unwrap();
+    let mut parked = TcpStream::connect(addr).unwrap();
+    unanswered(&mut running, Duration::from_millis(300));
+    srv.stop();
+    assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
+    let closed = |s: &mut TcpStream| {
+        let _ = s.write_all(NOT_FOUND);
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut buf = [0u8; 64];
+        assert!(matches!(s.read(&mut buf), Ok(0) | Err(_)));
+    };
+    closed(&mut running);
+    closed(&mut parked);
+    // The listener goes once `serve` returns; a connection that still gets in is not answered.
+    if let Ok(mut s) = TcpStream::connect(addr) {
+        closed(&mut s);
     }
 }
 
@@ -329,10 +489,17 @@ fn bind_addresses() {
         "[::1]:80",
         "fd00::1",
         "[fe80::1%2]:80",
+        "fe80::1%2",
+        "[fe80::1%2]",
     ] {
         assert!(bind_addr(ok).is_ok(), "{ok}");
     }
     assert_eq!(bind_addr("192.168.1.5").unwrap().port(), 0);
+    let scoped = bind_addr("fe80::1%2").unwrap();
+    assert_eq!(
+        (scoped.port(), scoped.to_string()),
+        (0, "[fe80::1%2]:0".into())
+    );
     for bad in [
         "0.0.0.0",
         "0.0.0.0:80",
@@ -347,6 +514,8 @@ fn bind_addresses() {
         "",
         "[::1",
         "192.168.1.5:99999",
+        "fe80::1",
+        "[fe80::1]:80",
     ] {
         assert!(bind_addr(bad).is_err(), "{bad}");
     }
@@ -364,7 +533,8 @@ fn repo_lines_per_repodata() {
     .map(|p| ((*p).to_string(), 1))
     .collect();
     let base = base_url("192.168.1.5:8080".parse().unwrap());
-    let out = repo_sections(&base, "public/repo-fedora/fedora", &files, true);
+    // The key is the client's own file, never a URL on this server (the kit's key exists here).
+    let out = repo_sections(&base, "public/repo-fedora/fedora", &files);
     assert_eq!(
         out,
         "[preserver-lan-repo-fedora-fedora-f-releases-43-everything-x86_64-os]
@@ -373,7 +543,7 @@ baseurl=http://192.168.1.5:8080/public/repo-fedora/fedora/f/releases/43/Everythi
 enabled=1
 gpgcheck=1
 repo_gpgcheck=0
-gpgkey=http://192.168.1.5:8080/kit/offline/keys/fedora.gpg
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch
 skip_if_unavailable=1
 
 [preserver-lan-repo-fedora-fedora-updates-43-everything-x86_64]
@@ -382,11 +552,23 @@ baseurl=http://192.168.1.5:8080/public/repo-fedora/fedora/updates/43/Everything/
 enabled=1
 gpgcheck=1
 repo_gpgcheck=0
-gpgkey=http://192.168.1.5:8080/kit/offline/keys/fedora.gpg
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-fedora-$releasever-$basearch
 skip_if_unavailable=1
 
 "
     );
+    let d = drive();
+    let srv = Server::new(
+        d.path().to_path_buf(),
+        &[("repo-fedora".into(), "fedora".into())],
+        Limits::DEFAULT,
+    );
+    let banner = srv.banner("192.168.1.5:8080".parse().unwrap());
+    assert!(
+        banner.contains("gpgkey=file:///etc/pki/rpm-gpg/"),
+        "{banner}"
+    );
+    assert!(!banner.contains("gpgkey=http"), "{banner}");
     assert_eq!(
         base_url("[fe80::1%3]:80".parse().unwrap()),
         "http://[fe80::1%253]:80/"
