@@ -1562,6 +1562,38 @@ fn prepare_finds_reuse_candidates_in_order() {
     );
 }
 
+#[test]
+fn a_version_missing_a_file_of_its_plan_is_not_unchanged() {
+    let tmp = TempDir::new();
+    let dir = tmp.path().join("public/demo");
+    let vd = visible(&dir, &[("s/a.bin", b"aaa")], "");
+    let src = Source {
+        name: "s".into(),
+        ..Source::default()
+    };
+    let items = vec![hash_item("a.bin", b"aaa")];
+    let by = [(&src, items.clone())];
+    let sf = versioned::SetFile {
+        set: "demo".into(),
+        version: "2026-01-01".into(),
+        plan: versioned::plan_hash(&by),
+        entries: vec![versioned::PlanEntry {
+            source: "s".into(),
+            name: "a.bin".into(),
+            ..versioned::PlanEntry::default()
+        }],
+        ..versioned::SetFile::default()
+    };
+    std::fs::write(vd.join("SET.toml"), toml::to_string(&sf).unwrap()).unwrap();
+    let cat = catalog(1, Vec::new());
+    let prepare = || versioned::prepare(&cat.sets[0], &dir, &by, u64::MAX).unwrap();
+    assert!(matches!(prepare(), Prepared::Unchanged(_)));
+    // The kit deleted an input that stopped matching its sums: the same plan fetches it again.
+    std::fs::remove_file(vd.join("s/a.bin")).unwrap();
+    let fetches = prepared(&cat.sets[0], &dir, &src, items);
+    assert_eq!(fetch_of(&fetches, "a.bin").url, "https://e.example/a.bin");
+}
+
 /// A part and a sidecar in an old stage; an empty `expect` writes a sidecar without the field.
 fn old_partial(stage: &Path, rel: &str, expect: &str, offset: u64) {
     let part = stage.join(format!("{rel}.part"));

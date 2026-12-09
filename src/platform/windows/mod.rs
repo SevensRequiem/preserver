@@ -167,15 +167,34 @@ pub(crate) fn drop_cache(_f: &File) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn open_nofollow(path: &Path) -> io::Result<File> {
-    if std::fs::symlink_metadata(path)?.is_symlink() {
-        return Err(io::Error::other("refusing a symlink"));
+/// Removes `rel` under `base`, a file or with `dir` an empty directory, after checking that
+/// `base` and every directory on the way is a plain directory (no symlink, no junction).
+pub(crate) fn remove_beneath(base: &Path, rel: &str, dir: bool) -> io::Result<()> {
+    let plain = |p: &Path| match std::fs::symlink_metadata(p) {
+        Ok(m) if m.is_dir() && !m.is_symlink() => Ok(()),
+        Ok(_) => Err(io::Error::other("not a plain directory")),
+        Err(e) => Err(e),
+    };
+    let mut p = base.to_path_buf();
+    plain(&p)?;
+    let (parent, leaf) = rel.rsplit_once('/').unwrap_or(("", rel));
+    for c in parent.split('/').filter(|c| !c.is_empty()) {
+        p.push(c);
+        plain(&p)?;
     }
-    File::open(path)
+    p.push(leaf);
+    if dir {
+        std::fs::remove_dir(&p)
+    } else {
+        std::fs::remove_file(&p)
+    }
 }
 
 pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
-    let f = open_nofollow(path)?;
+    if std::fs::symlink_metadata(path)?.is_symlink() {
+        return Err(io::Error::other("refusing a symlink"));
+    }
+    let f = File::open(path)?;
     if !f.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
     }

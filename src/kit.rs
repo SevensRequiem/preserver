@@ -1,29 +1,33 @@
-//! The recovery kit, `<archive>/kit/`. Each assembly builds `.state/kit-new/` from the newest
-//! verified `.state/kit/<version>/` (links, each file checked against that version's
-//! `SHA256SUMS`), the embedded scripts and README, and the running binary, then swaps it in
-//! whole. `KIT.toml` is written last, so a tree with it is complete; a `kit/` without it was made
-//! by hand and its contents move to `extra/`, which every new kit carries over. So does any file
-//! a person adds to a generated tree outside `extra/`: whatever its `SHA256SUMS` does not list.
+//! The recovery kit, `<archive>/kit/`, wholly generated: a person's own files belong in the
+//! sibling `kit-extra/`, which assembly never reads, writes or deletes. Each assembly builds
+//! `.state/kit-new/` from the newest verified `.state/kit/<version>/` (copies, each checked
+//! against that version's `SHA256SUMS`), the embedded scripts and README, and the running binary.
+//! The build's `SHA256SUMS` goes in first and `KIT.toml` last, so a build holds only names its
+//! sums list and a tree with `KIT.toml` is complete. Under the kit lock, which the copy lane
+//! takes too, the old tree is renamed to `.state/kit-old/` and the new one into place. The old
+//! tree is deleted name by name only while it holds nothing but what its own sums list;
+//! anything else is renamed whole to `kit-kept-<time>/` beside it.
 
 use crate::catalog::Set;
-use crate::copy::exec::{plain_file, safe_rel};
+use crate::copy::exec::{ensure_dir, plain_file, safe_rel};
 use crate::keys;
 use crate::mirror::generation::valid_path;
 use crate::platform;
-use crate::public::versioned::{SetFile, link_or_copy, plain_dirs, read_meta, version_dirs};
+use crate::public::versioned::{SetFile, plain_dirs, read_meta, version_dirs};
 use crate::resolve::hex;
+use crate::status;
 use anyhow::{Context, Result, anyhow, bail};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Bumped when the layout changes, so every kit is rebuilt once.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 
 /// Embedded text, by its path under `kit/`.
 const EMBEDDED: &[(&str, &str)] = &[
@@ -50,7 +54,6 @@ const RESERVED: &[&str] = &[
     "KIT.toml",
     "SHA256SUMS",
     "scripts",
-    "extra",
     "preserver/host",
 ];
 
@@ -169,7 +172,13 @@ fn sha256_hex(b: &[u8]) -> String {
     hex(&Sha256::digest(b))
 }
 
-/// Hashes a file in the kit tree, never through a link.
+fn is_sha256(h: &str) -> bool {
+    h.len() == 64
+        && h.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Hashes a file on the drive: never through a link, never waiting on a FIFO.
 fn sha256_regular(path: &Path) -> Result<String> {
     hash_into(
         platform::open_regular(path).with_context(|| path.display().to_string())?,
@@ -208,10 +217,7 @@ fn newest(dir: &Path) -> Result<Option<Version>> {
         let Some((h, rel)) = line.split_once("  ") else {
             bail!("{}:{}: malformed line", sums_path.display(), i + 1);
         };
-        let hex_ok = h.len() == 64
-            && h.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if !hex_ok || !valid_path(rel) {
+        if !is_sha256(h) || !valid_path(rel) {
             bail!("{}:{}: malformed line", sums_path.display(), i + 1);
         }
         if rel == "SET.toml" {
@@ -319,53 +325,148 @@ fn inputs_hash(
     hex(&h.finalize())
 }
 
-/// What `kit/` holds now.
-enum Live {
-    Absent,
-    /// No `KIT.toml` the assembler wrote: a person's tree, which becomes `extra/`.
-    HandMade,
-    /// The inputs hash its `KIT.toml` records, and every file its `SHA256SUMS` lists with its
-    /// hash: anything else in the tree outside `extra/` was put there by a person.
-    Complete {
-        inputs: String,
-        listed: BTreeMap<String, String>,
-    },
+/// What a kit tree's own `SHA256SUMS` lists, read by `listed`.
+struct Listed {
+    /// The inputs hash of a `KIT.toml` the assembler wrote; empty when there is none.
+    inputs: String,
+    files: BTreeMap<String, String>,
 }
 
-/// Only a `KIT.toml` that reads as the assembler's, next to a `SHA256SUMS` that reads, marks
-/// the tree as generated. Anything else (missing, a link, unreadable, not ours) counts as
-/// hand-made: the whole tree is then carried into `extra/`, which costs links, where taking it
-/// for generated would delete a person's files.
-fn live(kit: &Path) -> Live {
-    if std::fs::symlink_metadata(kit).is_err() {
-        return Live::Absent;
+/// Reads `tree` as the assembler leaves it: a `SHA256SUMS` of `<sha256>  <path>` lines and,
+/// besides it, only regular files it lists (`KIT.toml` among them) and the directories leading
+/// to them. Anything else (an unlisted file, another directory, a link, a FIFO, a name that is
+/// not UTF-8, an unreadable entry) is None: the tree holds something a person put there.
+fn listed(tree: &Path) -> Option<Listed> {
+    if !std::fs::symlink_metadata(tree).ok()?.is_dir() {
+        return None;
     }
-    let text = |name: &str| {
-        read_meta(&kit.join(name))
-            .ok()
-            .and_then(|b| String::from_utf8(b).ok())
+    let sums = match read_meta(&tree.join("SHA256SUMS")) {
+        Ok(b) => String::from_utf8(b).ok()?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(_) => return None,
     };
-    let kf = text("KIT.toml").and_then(|t| toml::from_str::<KitFile>(&t).ok());
-    let listed = text("SHA256SUMS").and_then(|t| {
-        t.lines()
-            .map(|l| {
-                l.split_once("  ")
-                    .map(|(h, rel)| (rel.to_string(), h.to_string()))
-            })
-            .collect::<Option<BTreeMap<_, _>>>()
-    });
-    match (kf, listed) {
-        (Some(kf), Some(listed)) if kf.format > 0 && !kf.inputs.is_empty() => Live::Complete {
-            inputs: kf.inputs,
-            listed,
-        },
-        _ => Live::HandMade,
+    let mut files = BTreeMap::new();
+    for line in sums.lines() {
+        let (h, rel) = line.split_once("  ")?;
+        if !is_sha256(h) || !safe_rel(rel) || rel == "SHA256SUMS" {
+            return None;
+        }
+        files.insert(rel.to_string(), h.to_string());
     }
+    only_listed(tree, "", &files, &parents(&files))?;
+    let inputs = read_meta(&tree.join("KIT.toml"))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| toml::from_str::<KitFile>(&t).ok())
+        .filter(|k| k.format > 0 && !k.inputs.is_empty())
+        .map(|k| k.inputs)
+        .unwrap_or_default();
+    Some(Listed { inputs, files })
 }
 
-/// Finishes or undoes a swap a crash interrupted, then removes what is left of a build. Only
-/// the rename path leaves `kit/` missing, and only once `kit-new` was complete.
-fn recover(archive: &Path, kit: &Path, new: &Path, old: &Path) -> Result<()> {
+/// Every directory a listed name sits in.
+fn parents(files: &BTreeMap<String, String>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for rel in files.keys() {
+        let mut r = rel.as_str();
+        while let Some((d, _)) = r.rsplit_once('/') {
+            out.insert(d.to_string());
+            r = d;
+        }
+    }
+    out
+}
+
+fn only_listed(
+    tree: &Path,
+    rel: &str,
+    files: &BTreeMap<String, String>,
+    dirs: &BTreeSet<String>,
+) -> Option<()> {
+    for e in std::fs::read_dir(tree.join(rel)).ok()? {
+        let e = e.ok()?;
+        let name = e.file_name().into_string().ok()?;
+        let r = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        let t = e.file_type().ok()?;
+        if t.is_dir() && dirs.contains(&r) {
+            only_listed(tree, &r, files, dirs)?;
+        } else if !(t.is_file() && (files.contains_key(&r) || r == "SHA256SUMS" || r == "KIT.toml"))
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+/// Deletes a tree `listed` accepted: each listed file, the directories they leave empty
+/// (deepest first), then `SHA256SUMS`, `KIT.toml` and the tree itself, never through a link.
+/// Only names the tree lists are unlinked, so anything put there since `listed` read it keeps
+/// its directory, and the error leaves what is left to `dispose`.
+fn remove_listed(tree: &Path, l: &Listed) -> io::Result<()> {
+    let gone = |r: io::Result<()>| match r {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    };
+    for rel in l.files.keys().filter(|r| *r != "KIT.toml") {
+        gone(platform::remove_beneath(tree, rel, false))?;
+    }
+    let mut dirs: Vec<String> = parents(&l.files).into_iter().collect();
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+    for d in &dirs {
+        gone(platform::remove_beneath(tree, d, true))?;
+    }
+    gone(platform::remove_beneath(tree, "SHA256SUMS", false))?;
+    gone(platform::remove_beneath(tree, "KIT.toml", false))?;
+    std::fs::remove_dir(tree)
+}
+
+/// Removes a tree that holds only what the assembler wrote, and for a tree that was `kit/`
+/// (`ours`) a `KIT.toml` it wrote too. Anything else is renamed whole, one rename, to
+/// `kit-kept-<UTC time>` beside `kit/`, and that path comes back.
+fn dispose(archive: &Path, tree: &Path, ours: bool) -> Result<Option<PathBuf>> {
+    if std::fs::symlink_metadata(tree).is_err() {
+        return Ok(None);
+    }
+    if let Some(l) = listed(tree).filter(|l| !ours || !l.inputs.is_empty()) {
+        match remove_listed(tree, &l) {
+            Ok(()) => return Ok(None),
+            Err(e) => tracing::warn!("kit: deleting {}: {e}; keeping the rest", tree.display()),
+        }
+    }
+    let stamp = Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string();
+    let mut to = archive.join(format!("kit-kept-{stamp}"));
+    let mut n = 1;
+    while std::fs::symlink_metadata(&to).is_ok() {
+        n += 1;
+        to = archive.join(format!("kit-kept-{stamp}-{n}"));
+    }
+    std::fs::rename(tree, &to)
+        .with_context(|| format!("keeping {} as {}", tree.display(), to.display()))?;
+    platform::sync_dir(archive)?;
+    tracing::warn!(
+        "kit: {} held files the assembler did not write; kept whole as {}",
+        tree.display(),
+        to.display()
+    );
+    Ok(Some(to))
+}
+
+/// The note a job gives when an assembly kept trees.
+pub(crate) fn kept_note(kept: &[PathBuf]) -> String {
+    let names: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
+    format!(
+        "kept {} whole: kit/ is generated, move your own files into kit-extra/",
+        names.join(", ")
+    )
+}
+
+/// Finishes or undoes a swap a crash interrupted, then disposes of what is left of a build and
+/// of an old tree. Only the swap leaves `kit/` missing, and only once `kit-new` was complete.
+fn recover(archive: &Path, kit: &Path, new: &Path, old: &Path) -> Result<Vec<PathBuf>> {
     let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
     if !there(kit) && there(old) {
         let back = if plain_file(new, "KIT.toml") {
@@ -377,217 +478,70 @@ fn recover(archive: &Path, kit: &Path, new: &Path, old: &Path) -> Result<()> {
         platform::sync_dir(archive)?;
         tracing::info!("kit: finished an interrupted swap from {}", back.display());
     }
-    for d in [new, old] {
-        if there(d) {
-            std::fs::remove_dir_all(d).with_context(|| d.display().to_string())?;
-        }
-    }
-    Ok(())
+    // kit-new only ever holds a build, which writes its sums before any file they list.
+    let built = dispose(archive, new, false)?;
+    let former = dispose(archive, old, true)?;
+    Ok(built.into_iter().chain(former).collect())
 }
 
-/// Carries a person's tree into the new kit: hard links (or copies), directories recreated,
-/// links copied as links. Anything else is refused, since the old tree is deleted after the
-/// swap and nothing hand-placed may go with it.
-fn carry(from: &Path, to: &Path) -> Result<()> {
-    std::fs::create_dir_all(to).with_context(|| to.display().to_string())?;
-    for e in std::fs::read_dir(from).with_context(|| from.display().to_string())? {
-        let e = e?;
-        carry_entry(&e.path(), &to.join(e.file_name()), e.file_type()?)?;
-    }
-    Ok(())
-}
-
-fn carry_entry(src: &Path, dst: &Path, t: std::fs::FileType) -> Result<()> {
-    if t.is_dir() {
-        carry(src, dst)
-    } else if t.is_file() {
-        if !link_or_copy(src, dst) {
-            bail!("could not carry {} into the new kit", src.display());
-        }
-        Ok(())
-    } else if t.is_symlink() {
-        copy_link(src, dst)
-    } else {
-        bail!(
-            "{} is not a file, directory or link; move it out of the kit",
-            src.display()
-        )
-    }
-}
-
-/// Carries what a person added to a generated tree into the new kit's `extra/`, under the same
-/// path: every file or link outside `extra/` that the tree's `SHA256SUMS` does not list.
-fn carry_strays(kit: &Path, listed: &BTreeMap<String, String>, extra: &Path) -> Result<()> {
-    strays(kit, Path::new(""), listed, &mut |src, r, t| {
-        let dst = extra.join(r);
-        if std::fs::symlink_metadata(&dst).is_ok() {
-            bail!(
-                "kit/{0} and kit/extra/{0} both exist; move one of them out of the kit",
-                r.display()
-            );
-        }
-        if let Some(d) = dst.parent() {
-            std::fs::create_dir_all(d).with_context(|| d.display().to_string())?;
-        }
-        tracing::info!(
-            "kit: {} is not the assembler's, moved to extra/",
-            r.display()
-        );
-        carry_entry(src, &dst, t)
-    })
-}
-
-/// Calls `each` with the path, kit-relative path and type of every file or link of a generated
-/// tree outside `extra/` that its `SHA256SUMS` does not list.
-fn strays(
-    kit: &Path,
-    rel: &Path,
-    listed: &BTreeMap<String, String>,
-    each: &mut dyn FnMut(&Path, &Path, std::fs::FileType) -> Result<()>,
-) -> Result<()> {
-    let dir = kit.join(rel);
-    for e in std::fs::read_dir(&dir).with_context(|| dir.display().to_string())? {
-        let e = e?;
-        let (r, t) = (rel.join(e.file_name()), e.file_type()?);
-        let top = rel.as_os_str().is_empty();
-        if top && ((t.is_dir() && r == Path::new("extra")) || r == Path::new("SHA256SUMS")) {
-            continue;
-        }
-        if t.is_dir() {
-            strays(kit, &r, listed, each)?;
-            continue;
-        }
-        if r.to_str()
-            .is_some_and(|s| listed.contains_key(&s.replace('\\', "/")))
-        {
-            continue;
-        }
-        each(&e.path(), &r, t)?;
-    }
-    Ok(())
-}
-
-/// Moves into the new kit's `extra/` (`to`) what a person put in the old tree after `carry` read
-/// it, which deleting the old tree would take with it: a new name moves as is, a name the new
-/// tree holds with other bytes or another link target lands beside it as `<name>.kept`.
-fn rescue(from: &Path, to: &Path, t: std::fs::FileType) -> Result<()> {
-    let have = match std::fs::symlink_metadata(to) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if let Some(d) = to.parent() {
-                std::fs::create_dir_all(d).with_context(|| d.display().to_string())?;
-            }
-            std::fs::rename(from, to).with_context(|| to.display().to_string())?;
-            tracing::info!(
-                "kit: kept {}, added while the kit was assembled",
-                to.display()
-            );
-            return Ok(());
-        }
-        r => r.with_context(|| to.display().to_string())?,
-    };
-    if t.is_dir() && have.is_dir() {
-        return rescue_all(from, to);
-    }
-    if same(from, to, t, &have)? {
-        return Ok(());
-    }
-    let mut kept = to.as_os_str().to_owned();
-    kept.push(".kept");
-    let mut kept = PathBuf::from(kept);
-    for n in 2.. {
-        if std::fs::symlink_metadata(&kept).is_err() {
-            break;
-        }
-        kept.set_extension(format!("kept{n}"));
-    }
-    std::fs::rename(from, &kept).with_context(|| kept.display().to_string())?;
-    tracing::warn!(
-        "kit: {} changed while the kit was assembled; the other copy is {}",
-        to.display(),
-        kept.display()
-    );
-    Ok(())
-}
-
-fn rescue_all(from: &Path, to: &Path) -> Result<()> {
-    for e in std::fs::read_dir(from).with_context(|| from.display().to_string())? {
-        let e = e?;
-        rescue(&e.path(), &to.join(e.file_name()), e.file_type()?)?;
-    }
-    Ok(())
-}
-
-/// Whether the old tree's entry is what `carry` already put in the new tree: the same file (a
-/// hard link), equal bytes (a copy), or a link with the same target.
-fn same(from: &Path, to: &Path, t: std::fs::FileType, have: &std::fs::Metadata) -> Result<bool> {
-    if t.is_symlink() && have.file_type().is_symlink() {
-        return Ok(std::fs::read_link(from)? == std::fs::read_link(to)?);
-    }
-    if !(t.is_file() && have.is_file()) {
-        return Ok(false);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let m = std::fs::symlink_metadata(from)?;
-        if (m.dev(), m.ino()) == (have.dev(), have.ino()) {
-            return Ok(true);
-        }
-    }
-    Ok(sha256_regular(from)? == sha256_regular(to)?)
-}
-
-#[cfg(unix)]
-fn copy_link(from: &Path, to: &Path) -> Result<()> {
-    let target = std::fs::read_link(from)?;
-    std::os::unix::fs::symlink(target, to).with_context(|| to.display().to_string())
-}
-
-#[cfg(windows)]
-fn copy_link(from: &Path, _to: &Path) -> Result<()> {
-    bail!(
-        "{} is a link, which the kit cannot carry here; move it out of the kit",
-        from.display()
-    )
-}
-
-pub(crate) enum Outcome {
-    Unchanged,
-    Assembled,
+/// What an assembly did.
+pub(crate) struct Done {
+    /// A new tree went in.
+    pub changed: bool,
+    /// Trees that held a person's files, renamed whole beside `kit/`.
+    pub kept: Vec<PathBuf>,
 }
 
 type Tick<'a> = &'a mut dyn FnMut() -> io::Result<()>;
 
 /// Brings `<archive>/kit/` up to date with the newest verified inputs, this binary and `bins`.
-pub(crate) fn assemble(archive: &Path, set: &Set, bins: &[Bin], now: Timestamp) -> Result<Outcome> {
-    assemble_with(archive, set, bins, now, true, &mut || Ok(()))
+/// `lock` is the kit lock the copy lane takes while it reads `kit/`.
+pub(crate) fn assemble(
+    archive: &Path,
+    set: &Set,
+    bins: &[Bin],
+    lock: &Path,
+    now: Timestamp,
+) -> Result<Done> {
+    assemble_with(archive, set, bins, lock, now, &mut || Ok(()))
 }
 
 fn assemble_with(
     archive: &Path,
     set: &Set,
     bins: &[Bin],
+    lock: &Path,
     now: Timestamp,
-    exch: bool,
     tick: Tick,
-) -> Result<Outcome> {
+) -> Result<Done> {
+    let mut kept = Vec::new();
+    match run(archive, set, bins, lock, now, tick, &mut kept) {
+        Ok(changed) => Ok(Done { changed, kept }),
+        Err(e) if kept.is_empty() => Err(e),
+        Err(e) => Err(e.context(kept_note(&kept))),
+    }
+}
+
+fn run(
+    archive: &Path,
+    set: &Set,
+    bins: &[Bin],
+    lock: &Path,
+    now: Timestamp,
+    tick: Tick,
+    kept: &mut Vec<PathBuf>,
+) -> Result<bool> {
     let state = archive.join(".state");
     let (kit, new, old) = (
         archive.join("kit"),
         state.join("kit-new"),
         state.join("kit-old"),
     );
-    let extra = kit.join("extra");
-    plain_dirs(&[
-        archive,
-        &state,
-        &state.join("kit"),
-        &kit,
-        &extra,
-        &new,
-        &old,
-    ])?;
-    recover(archive, &kit, &new, &old)?;
+    plain_dirs(&[archive, &state, &state.join("kit"), &kit, &new, &old])?;
+    {
+        let _lock = status::lock(lock)?;
+        kept.extend(recover(archive, &kit, &new, &old)?);
+    }
     let version = newest(&state.join("kit"))?;
     let has = |src: &str| {
         version.as_ref().is_some_and(|v| {
@@ -604,103 +558,84 @@ fn assemble_with(
         bin_sums.push((b.name.clone(), hash_into(f, io::sink())?));
     }
     let inputs = inputs_hash(version.as_ref(), &texts, &bin_sums);
-    let live = live(&kit);
     // Equal inputs say nothing of the bytes on the drive: an edited README or a rotted binary
-    // keeps the same inputs hash, and copies would refuse that kit until it is assembled again.
-    if let Live::Complete { inputs: i, listed } = &live
-        && *i == inputs
-    {
-        let bad = listed.iter().find(|(rel, h)| {
-            !safe_rel(rel) || sha256_regular(&kit.join(rel)).ok().as_ref() != Some(*h)
-        });
+    // keeps the same inputs hash, and the build copies it again from the verified input.
+    if let Some(l) = listed(&kit).filter(|l| l.inputs == inputs) {
+        let bad = l
+            .files
+            .iter()
+            .find(|(rel, h)| sha256_regular(&kit.join(rel)).ok().as_ref() != Some(*h));
         let Some((rel, _)) = bad else {
-            return Ok(Outcome::Unchanged);
+            return Ok(false);
         };
         tracing::warn!("kit: kit/{rel} does not match its SHA256SUMS, assembling the kit again");
     }
+    let plan = Plan::new(set, version.as_ref(), &texts, bins, &bin_sums, missing)?;
     std::fs::create_dir_all(&state).with_context(|| state.display().to_string())?;
     std::fs::create_dir(&new).with_context(|| new.display().to_string())?;
-    let built = (|| {
-        match &live {
-            Live::HandMade => carry(&kit, &new.join("extra"))?,
-            Live::Complete { listed, .. } => {
-                if extra.is_dir() {
-                    carry(&extra, &new.join("extra"))?;
-                }
-                carry_strays(&kit, listed, &new.join("extra"))?;
+    let built = plan
+        .write(&new, version.as_ref(), &inputs, now)
+        .and_then(|()| platform::sync_fs(&new).with_context(|| new.display().to_string()))
+        .and_then(|()| Ok(tick()?));
+    if let Err(e) = built {
+        kept.extend(dispose(archive, &new, false)?);
+        return Err(e);
+    }
+    let _lock = status::lock(lock)?;
+    let swapped = swap(archive, &kit, &new, &old, tick, kept);
+    // With `kit/` renamed aside and not put back, `recover` needs the new tree.
+    if swapped.is_err() && std::fs::symlink_metadata(&kit).is_ok() {
+        kept.extend(dispose(archive, &new, false)?);
+    }
+    swapped.map(|()| true)
+}
+
+/// Where a file of the new tree comes from.
+enum Origin<'a> {
+    /// A verified input, by its path in the version directory.
+    Input(&'a str),
+    Text(&'a [u8]),
+    Bin(&'a Path),
+}
+
+/// Every file of a new tree with the hash it must have, so `SHA256SUMS` can be written first.
+struct Plan<'a> {
+    files: BTreeMap<String, (Origin<'a>, String)>,
+    parts: Vec<Part>,
+    missing: Vec<String>,
+}
+
+impl<'a> Plan<'a> {
+    fn new(
+        set: &Set,
+        version: Option<&'a Version>,
+        texts: &'a [(String, Vec<u8>)],
+        bins: &'a [Bin],
+        bin_sums: &[(String, String)],
+        mut missing: Vec<String>,
+    ) -> Result<Self> {
+        let mut files = BTreeMap::new();
+        let mut add = |krel: String, origin: Origin<'a>, sum: String| {
+            if files.contains_key(&krel) {
+                bail!("kit/{krel} is both a fetched file and one the assembler writes");
             }
-            Live::Absent => {}
-        }
-        tick()?;
-        let ctx = Build {
-            new: &new,
-            set,
-            version: version.as_ref(),
-            texts: &texts,
-            bins,
-            bin_sums: &bin_sums,
+            files.insert(krel, (origin, sum));
+            Ok(())
         };
-        ctx.fill(&inputs, missing, now)?;
-        platform::sync_fs(&new).with_context(|| new.display().to_string())?;
-        tick()?;
-        swap(archive, &kit, &new, &old, exch, &live, tick)
-    })();
-    // With `kit/` renamed aside mid-swap, `recover` needs the new tree; otherwise it is a
-    // partial build or, after an exchange, the old tree.
-    let mid_swap =
-        std::fs::symlink_metadata(&kit).is_err() && std::fs::symlink_metadata(&old).is_ok();
-    if built.is_err() && !mid_swap {
-        let _ = std::fs::remove_dir_all(&new);
-    }
-    built.map(|()| Outcome::Assembled)
-}
-
-struct Build<'a> {
-    new: &'a Path,
-    set: &'a Set,
-    version: Option<&'a Version>,
-    texts: &'a [(String, Vec<u8>)],
-    bins: &'a [Bin],
-    bin_sums: &'a [(String, String)],
-}
-
-impl Build<'_> {
-    fn path(&self, rel: &str) -> Result<PathBuf> {
-        let p = self.new.join(rel);
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).with_context(|| d.display().to_string())?;
-        }
-        Ok(p)
-    }
-
-    /// Fills the new tree; `KIT.toml` last, once `SHA256SUMS` (which lists it) is down.
-    fn fill(&self, inputs: &str, mut missing: Vec<String>, now: Timestamp) -> Result<()> {
-        let mut sums = BTreeMap::new();
         let mut parts = Vec::new();
-        if let Some(v) = self.version {
-            let mut brought = std::collections::BTreeSet::new();
+        if let Some(v) = version {
+            let mut brought = BTreeSet::new();
             for (rel, want) in &v.files {
                 let (src, rest) = rel.split_once('/').unwrap_or(("", rel));
-                if !self.set.sources.iter().any(|s| s.name == src) {
+                if !set.sources.iter().any(|s| s.name == src) {
                     tracing::warn!("kit: {rel} is from no current kit source, left out");
                     continue;
                 }
-                if !plain_file(&v.dir, rel) {
-                    bail!("{} is not a plain file", v.dir.join(rel).display());
-                }
-                let krel = format!("{}/{rest}", dest(src)?);
-                let to = self.path(&krel)?;
-                if !link_or_copy(&v.dir.join(rel), &to) {
-                    bail!("could not link {} into the kit", v.dir.join(rel).display());
-                }
-                let got = sha256_regular(&to)?;
-                if got != *want {
-                    bail!(
-                        "{} does not match its SHA256SUMS; the kit keeps its old tree",
-                        v.dir.join(rel).display()
-                    );
-                }
-                sums.insert(krel, got);
+                add(
+                    format!("{}/{rest}", dest(src)?),
+                    Origin::Input(rel),
+                    want.clone(),
+                )?;
                 brought.insert(src);
             }
             for s in v
@@ -720,26 +655,18 @@ impl Build<'_> {
                 });
             }
         } else {
-            missing.push("no verified inputs yet: only the host binary, scripts and extra/".into());
+            missing.push("no verified inputs yet: only the host binary and scripts".into());
         }
-        for s in self.set.sources.iter().filter(|s| s.on()) {
-            if self.version.is_some() && !parts.iter().any(|p| p.name == s.name) {
+        for s in set.sources.iter().filter(|s| s.on()) {
+            if version.is_some() && !parts.iter().any(|p| p.name == s.name) {
                 missing.push(format!("{}: not fetched yet", s.name));
             }
         }
-        for (rel, bytes) in self.texts {
-            write_new(&self.path(rel)?, bytes)?;
-            sums.insert(rel.clone(), sha256_hex(bytes));
+        for (rel, bytes) in texts {
+            add(rel.clone(), Origin::Text(bytes), sha256_hex(bytes))?;
         }
-        for (b, (name, want)) in self.bins.iter().zip(self.bin_sums) {
+        for (b, (name, sum)) in bins.iter().zip(bin_sums) {
             let krel = format!("preserver/host/{name}");
-            let src = File::open(&b.path).with_context(|| b.path.display().to_string())?;
-            let mut dst = create_new(&self.path(&krel)?)?;
-            let got = hash_into(src, &mut dst)?;
-            dst.sync_all()?;
-            if got != *want {
-                bail!("{} changed while the kit was built", b.path.display());
-            }
             parts.push(Part {
                 name: (if name.starts_with("preserver-gui") {
                     "host-gui"
@@ -750,33 +677,101 @@ impl Build<'_> {
                 path: krel.clone(),
                 version: env!("CARGO_PKG_VERSION").into(),
                 verify: HOST_VERIFY.into(),
-                sha256: got.clone(),
+                sha256: sum.clone(),
                 ..Part::default()
             });
-            sums.insert(krel, got);
+            add(krel, Origin::Bin(&b.path), sum.clone())?;
         }
+        Ok(Self {
+            files,
+            parts,
+            missing,
+        })
+    }
+
+    /// Fills the empty `new`: `SHA256SUMS` first, then every file it lists, `KIT.toml` last.
+    /// Every file is created exclusively in directories the build made, so nothing planted is
+    /// followed, and each one's bytes are hashed as they are written.
+    fn write(
+        self,
+        new: &Path,
+        version: Option<&Version>,
+        inputs: &str,
+        now: Timestamp,
+    ) -> Result<()> {
         let kf = KitFile {
             format: FORMAT,
             created: now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
             preserver: env!("CARGO_PKG_VERSION").into(),
             inputs: inputs.into(),
-            fetched: self.version.map(|v| v.name.clone()).unwrap_or_default(),
-            missing,
-            parts,
+            fetched: version.map(|v| v.name.clone()).unwrap_or_default(),
+            missing: self.missing,
+            parts: self.parts,
         };
         let kit_toml = toml::to_string(&kf)?;
-        sums.insert("KIT.toml".into(), sha256_hex(kit_toml.as_bytes()));
+        let mut sums: BTreeMap<&str, &str> = self
+            .files
+            .iter()
+            .map(|(rel, (_, h))| (rel.as_str(), h.as_str()))
+            .collect();
+        let kit_hash = sha256_hex(kit_toml.as_bytes());
+        sums.insert("KIT.toml", &kit_hash);
         let mut lines = String::new();
         for (rel, h) in &sums {
             let _ = writeln!(lines, "{h}  {rel}");
         }
-        write_new(&self.new.join("SHA256SUMS"), lines.as_bytes())?;
-        write_new(&self.new.join("KIT.toml"), kit_toml.as_bytes())
+        write_new(&new.join("SHA256SUMS"), lines.as_bytes())?;
+        for (krel, (origin, want)) in &self.files {
+            let (parent, leaf) = krel.rsplit_once('/').unwrap_or(("", krel));
+            let to = ensure_dir(new, parent)?.join(leaf);
+            let mut dst = create_new(&to)?;
+            let got = match origin {
+                Origin::Text(bytes) => {
+                    dst.write_all(bytes)?;
+                    sha256_hex(bytes)
+                }
+                Origin::Bin(path) => {
+                    let src = File::open(path).with_context(|| path.display().to_string())?;
+                    hash_into(src, &mut dst)?
+                }
+                Origin::Input(rel) => {
+                    let v = version.ok_or_else(|| anyhow!("an input without a version"))?;
+                    copy_input(v, rel, &mut dst, want)?
+                }
+            };
+            dst.sync_all()?;
+            if got != *want {
+                bail!("{} changed while the kit was built", to.display());
+            }
+        }
+        write_new(&new.join("KIT.toml"), kit_toml.as_bytes())
     }
 }
 
-/// A file the build adds to the new tree. Never an existing name: that would be a fetched file,
-/// a hard link to the verified input, which truncating would destroy.
+/// Copies a verified input into the new tree. One whose bytes no longer match its version's
+/// `SHA256SUMS` rotted or was edited in place: it is deleted, so the next fetch sees it missing
+/// and downloads it again, and this assembly fails with the old kit left in place.
+fn copy_input(v: &Version, rel: &str, dst: &mut File, want: &str) -> Result<String> {
+    let path = v.dir.join(rel);
+    if !plain_file(&v.dir, rel) {
+        bail!("{} is not a plain file", path.display());
+    }
+    let src = platform::open_regular(&path).with_context(|| path.display().to_string())?;
+    let got = hash_into(src, dst).with_context(|| path.display().to_string())?;
+    if got == want {
+        return Ok(got);
+    }
+    let removed = match std::fs::remove_file(&path) {
+        Ok(()) => "deleted it, so the next fetch downloads it again".to_string(),
+        Err(e) => format!("deleting it failed too: {e}"),
+    };
+    bail!(
+        "{} does not match its SHA256SUMS ({removed}); the kit keeps its old tree",
+        path.display()
+    )
+}
+
+/// A file the build adds to the new tree; never an existing name, so never through a link.
 fn create_new(path: &Path) -> Result<File> {
     File::options()
         .write(true)
@@ -792,84 +787,48 @@ fn write_new(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Puts the complete `new` tree at `kit`: one exchange where the filesystem has it, else the
-/// old tree renamed aside first. The old tree is deleted only once the swap is on the disk, and
-/// only after what a person put in it since `carry` read it is moved into the new tree.
+/// Puts the complete `new` tree at `kit`, under the kit lock. A `kit/` there now, whether the
+/// one the build began with or one that appeared since, is renamed to `old` first and disposed
+/// of only once the new tree is on the disk.
 fn swap(
     archive: &Path,
     kit: &Path,
     new: &Path,
     old: &Path,
-    exch: bool,
-    live: &Live,
     tick: Tick,
+    kept: &mut Vec<PathBuf>,
 ) -> Result<()> {
-    let state = new.parent().unwrap_or(archive);
-    if std::fs::symlink_metadata(kit).is_err() {
-        std::fs::rename(new, kit).with_context(|| kit.display().to_string())?;
-        platform::sync_dir(archive)?;
-        return Ok(());
-    }
-    let aside =
-        if exch && platform::exchange(new, kit).with_context(|| kit.display().to_string())? {
-            new
-        } else {
-            std::fs::rename(kit, old).with_context(|| kit.display().to_string())?;
-            tick()?;
-            if let Err(e) = std::fs::rename(new, kit) {
-                // Put the old tree back rather than leave no kit until the next assembly's
-                // `recover`, which would retry this same rename (Windows refuses a directory
-                // rename while anything, a virus scanner say, holds a file in it open).
-                let back = std::fs::rename(old, kit).and_then(|()| platform::sync_dir(archive));
-                let e = anyhow::Error::new(e).context(kit.display().to_string());
-                return Err(match back {
-                    Ok(()) => e,
-                    Err(b) => anyhow!(
-                        "{e:#}; putting the old kit back from {} failed too: {b}",
-                        old.display()
-                    ),
-                });
-            }
-            old
-        };
-    platform::sync_dir(archive)?;
-    platform::sync_dir(state)?;
-    platform::sync_fs(kit).with_context(|| kit.display().to_string())?;
-    tick()?;
-    let extra = kit.join("extra");
-    let rescued = match live {
-        Live::Absent => Ok(()),
-        Live::HandMade => rescue_all(aside, &extra),
-        Live::Complete { listed, .. } => {
-            let old_extra = aside.join("extra");
-            match std::fs::symlink_metadata(&old_extra) {
-                Ok(m) if m.is_dir() => rescue_all(&old_extra, &extra),
-                _ => Ok(()),
-            }
-            .and_then(|()| {
-                strays(aside, Path::new(""), listed, &mut |src, r, t| {
-                    rescue(src, &extra.join(r), t)
-                })
-            })
+    match std::fs::symlink_metadata(kit) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::rename(new, kit).with_context(|| kit.display().to_string())?;
+            platform::sync_dir(archive)?;
+            return Ok(());
         }
-    };
-    if let Err(e) = rescued {
-        // `recover` deletes whatever is left at kit-new and kit-old, so the old tree goes
-        // where nothing deletes it.
-        let kept = state.join(format!("kit-kept-{}", Timestamp::now().as_second()));
-        return Err(match std::fs::rename(aside, &kept) {
-            Ok(()) => e.context(format!(
-                "the old kit is kept at {}; move your files out of it",
-                kept.display()
-            )),
-            Err(r) => e.context(format!(
-                "keeping the old kit at {} failed too ({r}); move your files out of {} before the next assembly",
-                kept.display(),
-                aside.display()
-            )),
+        Err(e) => return Err(e).with_context(|| kit.display().to_string()),
+        Ok(_) => {}
+    }
+    std::fs::rename(kit, old).with_context(|| kit.display().to_string())?;
+    tick()?;
+    if let Err(e) = std::fs::rename(new, kit) {
+        // Put the old tree back rather than leave no kit until the next assembly's `recover`,
+        // which would retry this same rename (Windows refuses a directory rename while
+        // anything, a virus scanner say, holds a file in it open).
+        let back = std::fs::rename(old, kit).and_then(|()| platform::sync_dir(archive));
+        let e = anyhow::Error::new(e).context(kit.display().to_string());
+        return Err(match back {
+            Ok(()) => e,
+            Err(b) => anyhow!(
+                "{e:#}; putting the old kit back from {} failed too: {b}",
+                old.display()
+            ),
         });
     }
-    std::fs::remove_dir_all(aside).with_context(|| aside.display().to_string())
+    platform::sync_dir(archive)?;
+    platform::sync_dir(&archive.join(".state"))?;
+    platform::sync_fs(kit).with_context(|| kit.display().to_string())?;
+    tick()?;
+    kept.extend(dispose(archive, old, true)?);
+    Ok(())
 }
 
 /// The files an assembly from `fetched` (source and file name) would hold, for `kit --dry-run`.
@@ -887,7 +846,6 @@ pub(crate) fn layout(set: &Set, fetched: &[(String, String)], bins: &[Bin]) -> R
     out.extend(["SHA256SUMS".to_string(), "KIT.toml".to_string()]);
     out.sort();
     out.dedup();
-    out.push("extra/ (carried over from the current kit)".into());
     out.extend(missing);
     Ok(out)
 }

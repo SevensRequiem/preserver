@@ -11,7 +11,6 @@ use crate::actions;
 use crate::catalog::Catalog;
 use crate::config::{Config, DriveId};
 use crate::paths::Paths;
-use crate::personal::local::escapes;
 use crate::platform::{self, DriveAt, FsInfo};
 use crate::public::index;
 use crate::public::versioned::{plain_dirs, read_meta, read_set_file, read_sums, version_dirs};
@@ -34,7 +33,14 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, UNIX_EPOCH};
 
 const STATE: &str = ".state/copy.json";
-const PERSONAL: [&str; 2] = ["github-repos-personal", "local-personal"];
+/// Trees that are only added to and replaced on the target, never deleted from it, each with
+/// the set that selects it: the personal backups, and `kit-extra/`, a person's own files beside
+/// the generated kit.
+const PERSONAL: [(&str, &str); 3] = [
+    ("github-repos-personal", "personal"),
+    ("local-personal", "personal"),
+    ("kit-extra", "kit"),
+];
 /// One-off copies go before the ones a rule makes.
 const ONE_OFF_PRIORITY: u32 = 10;
 pub(crate) const RULE_PRIORITY: u32 = 20;
@@ -64,6 +70,9 @@ pub(crate) struct Env<'a> {
     pub free: &'a (dyn Fn(&Path) -> io::Result<(u64, u64)> + Sync),
     pub cluster: &'a (dyn Fn(&Path) -> u64 + Sync),
     pub say: &'a (dyn Fn(&str) + Sync),
+    /// The kit lock, held while the primary's `kit/` is scanned and while it is copied, so
+    /// assembly never swaps it mid-read.
+    pub kit_lock: &'a Path,
 }
 
 fn real_fstype(target: &Target, root: &Path) -> String {
@@ -80,13 +89,14 @@ fn real_fstype(target: &Target, root: &Path) -> String {
     platform::fs_type(root).unwrap_or_else(|_| "other".into())
 }
 
-fn with_real_env<T>(say: &(dyn Fn(&str) + Sync), f: impl FnOnce(&Env) -> T) -> T {
+fn with_real_env<T>(paths: &Paths, say: &(dyn Fn(&str) + Sync), f: impl FnOnce(&Env) -> T) -> T {
     f(&Env {
         drive: &platform::locate,
         fstype: &real_fstype,
         free: &platform::disk_free,
         cluster: &|p| platform::block_size(p).unwrap_or(4096),
         say,
+        kit_lock: &paths.lock_file("kit"),
     })
 }
 
@@ -178,7 +188,8 @@ fn tree_bytes(dir: &Path, lim: &Limits) -> Result<u64> {
     Ok(files.iter().map(|(_, len, _)| lim.fp(*len)).sum())
 }
 
-/// The kit on the primary, in order, links that would leave it left out.
+/// The kit on the primary, in order. Assembly writes no links, FIFOs or devices, so any there
+/// were put by hand and are left out.
 fn scan_kit(dir: &Path, rel: &str, out: &mut Vec<(String, KitKind)>) -> Result<()> {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .with_context(|| dir.display().to_string())?
@@ -199,22 +210,45 @@ fn scan_kit(dir: &Path, rel: &str, out: &mut Vec<(String, KitKind)>) -> Result<(
             scan_kit(&e.path(), &rel, out)?;
         } else if t.is_file() {
             out.push((rel, KitKind::File(e.metadata()?.len())));
-        } else if t.is_symlink() {
-            let target = std::fs::read_link(e.path())?;
-            if escapes(Path::new(&rel), &target) {
-                tracing::warn!("kit: leaving out {rel}, a link out of the kit");
-            } else {
-                out.push((rel, KitKind::Link(target)));
-            }
+        } else {
+            tracing::warn!("kit: leaving out {rel}, not a file or a directory");
         }
     }
     Ok(())
 }
 
+type KitEntries = Vec<(String, KitKind)>;
+
+/// The primary's kit as the copy takes it: its entries, the mark `State.kit` keeps of them,
+/// and what they take on the target.
+fn kit_scan(dir: &Path, limits: &Limits) -> Result<(KitEntries, String, u64)> {
+    let mut entries = Vec::new();
+    scan_kit(dir, "", &mut entries)?;
+    let mut h = Sha256::new();
+    let mut bytes = 1024;
+    for (rel, kind) in &entries {
+        let (len, mtime) = match kind {
+            KitKind::File(len) => (
+                *len,
+                std::fs::symlink_metadata(dir.join(rel)).map_or(0, |m| mtime_ns(&m)),
+            ),
+            KitKind::Dir => (0, 0),
+        };
+        h.update(format!("{rel}\t{kind:?}\t{len}\t{mtime}\n"));
+        bytes += if limits.kit_tar() {
+            512 + len.div_ceil(512) * 512
+        } else {
+            limits.fp(len)
+        };
+    }
+    let mode = if limits.kit_tar() { "tar" } else { "tree" };
+    let mark = format!("{}:{mode}", crate::resolve::hex(&h.finalize()));
+    Ok((entries, mark, bytes))
+}
+
 /// What a run needs beyond the planner's inputs.
 struct Scan {
-    kit: Vec<(String, KitKind)>,
-    kit_mark: String,
+    kit_files: usize,
     personal_meta: HashMap<String, (u64, u64)>,
     haves: HashMap<String, Have>,
     /// Personal files the target cannot hold, with the reason.
@@ -249,7 +283,7 @@ fn scan(
     let mut personal = Vec::new();
     let mut personal_kept = 0;
     let mut personal_meta = HashMap::new();
-    for tree in PERSONAL {
+    for (tree, set) in PERSONAL {
         plain_dirs(&[&src.join(tree)])?;
         let mut files = Vec::new();
         walk(&src.join(tree), tree, &mut files)?;
@@ -260,7 +294,7 @@ fn scan(
             walk(&d.join(tree), tree, &mut t)?;
             on_target = t.into_iter().map(|(r, len, _)| (r, len)).collect();
         }
-        let want = sets.iter().any(|s| s == "personal");
+        let want = sets.iter().any(|s| s == set);
         let ents: Vec<FileEnt> = files
             .iter()
             .map(|(rel, len, _)| FileEnt {
@@ -294,8 +328,7 @@ fn scan(
 
     let kit_dir = src.join("kit");
     plain_dirs(&[&kit_dir])?;
-    let mut kit_entries = Vec::new();
-    let mut kit_mark = String::new();
+    let mut kit_files = 0;
     let kit_have = match dst {
         Some(d) => {
             plain_dirs(&[&d.join("kit")])?;
@@ -313,26 +346,8 @@ fn scan(
     } else if !kit_dir.is_dir() {
         Some(Err("not on the primary yet".to_string()))
     } else {
-        scan_kit(&kit_dir, "", &mut kit_entries)?;
-        let mut h = Sha256::new();
-        let mut bytes = 1024;
-        for (rel, kind) in &kit_entries {
-            let (len, mtime) = match kind {
-                KitKind::File(len) => (
-                    *len,
-                    std::fs::symlink_metadata(kit_dir.join(rel)).map_or(0, |m| mtime_ns(&m)),
-                ),
-                _ => (0, 0),
-            };
-            h.update(format!("{rel}\t{kind:?}\t{len}\t{mtime}\n"));
-            bytes += if limits.kit_tar() {
-                512 + len.div_ceil(512) * 512
-            } else {
-                limits.fp(len)
-            };
-        }
-        let mode = if limits.kit_tar() { "tar" } else { "tree" };
-        kit_mark = format!("{}:{mode}", crate::resolve::hex(&h.finalize()));
+        let (entries, kit_mark, bytes) = kit_scan(&kit_dir, &limits)?;
+        kit_files = entries.len();
         let present = dst.is_some_and(|d| {
             if limits.kit_tar() {
                 d.join("kit.tar").is_file()
@@ -479,8 +494,7 @@ fn scan(
             limits,
         },
         Scan {
-            kit: kit_entries,
-            kit_mark,
+            kit_files,
             personal_meta,
             haves,
             skipped,
@@ -534,7 +548,10 @@ fn execute(
     let limits = Limits::of(&(env.fstype)(target, &root), (env.cluster)(&root));
     let cat = Catalog::embedded()?;
     let free = (env.free)(&root)?.0;
-    let (inputs, scanned) = scan(&cat, &src, Some(&dst), sets, free, *size, limits.clone())?;
+    let (inputs, scanned) = {
+        let _kit = status::lock(env.kit_lock)?;
+        scan(&cat, &src, Some(&dst), sets, free, *size, limits.clone())?
+    };
     let mut plan: Plan = plan::plan(&inputs)?;
     plan.skipped.splice(0..0, scanned.skipped.iter().cloned());
     (env.say)(&plan::render(&plan, &target.name(), &limits));
@@ -550,7 +567,7 @@ fn execute(
             .kit
             .as_ref()
             .filter(|k| k.action != plan::Action::Unchanged)
-            .map_or(0, |_| scanned.kit.len());
+            .map_or(0, |_| scanned.kit_files);
     prog.files_total
         .store(files_total as u64, Ordering::Relaxed);
     let ctx = Ctx {
@@ -587,12 +604,16 @@ fn execute(
     {
         let in_place = matches!(k.action, plan::Action::Replace { in_place: true });
         let kit_src = src.join("kit");
+        // An assembly may have swapped the kit since the scan; under the lock it cannot, so
+        // what is copied and marked is one kit.
+        let _kit = status::lock(env.kit_lock)?;
+        let (entries, mark, _) = kit_scan(&kit_src, &limits)?;
         if k.tar {
-            exec::copy_kit_tar(&ctx, &kit_src, &dst, &scanned.kit, in_place)?;
+            exec::copy_kit_tar(&ctx, &kit_src, &dst, &entries, in_place)?;
         } else {
-            exec::copy_kit_tree(&ctx, &kit_src, &dst, &scanned.kit, in_place)?;
+            exec::copy_kit_tree(&ctx, &kit_src, &dst, &entries, in_place)?;
         }
-        state.kit.clone_from(&scanned.kit_mark);
+        state.kit = mark;
         write_state(&state_file, &state)?;
     }
     for step in &plan.sets {
@@ -847,7 +868,9 @@ pub(crate) fn daemon_pass(paths: &Paths, pass: Pass) -> Result<()> {
     }
     let start = Timestamp::now();
     status::job(&mut paths.clone(), "copy", |paths| {
-        with_real_env(&|s| tracing::info!("{s}"), |env| work(&store, env, pass))?;
+        with_real_env(paths, &|s| tracing::info!("{s}"), |env| {
+            work(&store, env, pass)
+        })?;
         let errs = record(&store, &paths.status_file("copy"), start)?;
         if errs.is_empty() {
             return Ok(());
@@ -1127,7 +1150,7 @@ pub(crate) fn plan_text(
     sets: &[String],
     size: Option<u64>,
 ) -> Result<String> {
-    with_real_env(&|s| print!("{s}"), |e| {
+    with_real_env(&Paths::from_env()?, &|s| print!("{s}"), |e| {
         dry_run(e, &cfg.primary_uuid, target, sets, size)
     })
 }
@@ -1250,7 +1273,7 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, a: Args) -> Result<()> {
 fn run_here(paths: &mut Paths, store: &Store, id: &str) -> Result<()> {
     let start = Timestamp::now();
     status::job(paths, "copy", |paths| {
-        with_real_env(&|s| print!("{s}"), |e| work(store, e, Pass::FRESH))?;
+        with_real_env(paths, &|s| print!("{s}"), |e| work(store, e, Pass::FRESH))?;
         let job = store.job(id).ok();
         record(store, &paths.status_file("copy"), start)?;
         match job.map(|j| (j.state, j.error)) {

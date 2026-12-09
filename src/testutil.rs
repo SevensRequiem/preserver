@@ -27,6 +27,19 @@ impl Drop for TempDir {
     }
 }
 
+/// A FIFO at `path`, which a blocking open would wait on forever.
+#[cfg(unix)]
+pub(crate) fn fifo(path: &Path) {
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    )
+    .unwrap();
+}
+
 /// The whole layout under `root`, with the drive "mounted" at `root/mnt`.
 pub(crate) fn paths(root: &Path) -> Paths {
     let home = root.join("home").display().to_string();

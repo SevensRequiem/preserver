@@ -47,11 +47,13 @@ impl Fake {
             ("local-personal/docs/2026-11/L0.tar.zst.age", "level 0"),
             ("kit/README", "read me"),
             ("kit/bin/tool", "#!/bin/sh\n"),
+            ("kit-extra/notes.txt", "mine"),
         ] {
             write(&src.join(rel), data.as_bytes());
         }
         std::os::unix::fs::symlink("README", src.join("kit/LINK")).unwrap();
         std::os::unix::fs::symlink("/etc/passwd", src.join("kit/out")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", src.join("kit-extra/out")).unwrap();
         std::fs::create_dir_all(tmp.path().join("target")).unwrap();
         std::fs::create_dir_all(tmp.path().join("queue")).unwrap();
         let f = Self {
@@ -135,7 +137,12 @@ impl Fake {
             free: &free,
             cluster: &|_| if cap.is_some() { 1 } else { 4096 },
             say: &say,
+            kit_lock: &self.kit_lock(),
         })
+    }
+
+    fn kit_lock(&self) -> PathBuf {
+        self.tmp.path().join("run/preserver-kit.lock")
     }
 
     fn job(&self, target: Target, sets: &[&str]) -> Job {
@@ -203,14 +210,12 @@ fn copies_everything_and_a_rerun_writes_nothing() {
         read(&d.join("local-personal/docs/2026-11/L0.tar.zst.age")),
         "level 0"
     );
-    assert_eq!(
-        std::fs::read_link(d.join("kit/LINK")).unwrap(),
-        Path::new("README")
-    );
-    assert!(
-        std::fs::symlink_metadata(d.join("kit/out")).is_err(),
-        "a link out of the kit"
-    );
+    // Assembly writes no links: one in the kit was put there by hand and stays behind.
+    for link in ["kit/LINK", "kit/out", "kit-extra/out"] {
+        assert!(std::fs::symlink_metadata(d.join(link)).is_err(), "{link}");
+    }
+    assert_eq!(read(&d.join("kit/README")), "read me");
+    assert_eq!(read(&d.join("kit-extra/notes.txt")), "mine");
     assert!(!d.join("kit.tar").exists());
     assert!(d.join("INDEX.html").is_file());
     assert!(d.join(STATE).is_file());
@@ -248,18 +253,20 @@ fn kit_goes_as_a_tar_on_exfat() {
             std::io::Read::read_to_string(&mut e, &mut s).unwrap();
             assert_eq!(s, "read me");
         }
-        if path == "kit/LINK" {
-            assert_eq!(e.link_name().unwrap().unwrap(), Path::new("README"));
-        }
         seen.push(path);
     }
-    for want in ["kit/README", "kit/bin/tool", "kit/LINK"] {
+    for want in ["kit/README", "kit/bin/tool"] {
         assert!(
             seen.iter().any(|p| p.trim_end_matches('/') == want),
             "{want}: {seen:?}"
         );
     }
-    assert!(!seen.iter().any(|p| p.contains("out")), "{seen:?}");
+    assert!(
+        !seen.iter().any(|p| p.contains("out") || p.contains("LINK")),
+        "{seen:?}"
+    );
+    // kit-extra/ is a person's files: a plain tree beside the tar, like personal files.
+    assert_eq!(read(&f.dst().join("kit-extra/notes.txt")), "mine");
     // Personal comes along by default; nothing else was asked for.
     assert!(
         f.dst()
@@ -283,22 +290,16 @@ fn an_assembled_kit_copies_whole_as_a_tree_and_as_a_tar() {
         name: "preserver-test".into(),
         path: host,
     }];
-    crate::kit::assemble(&archive, &set, &bins, jiff::Timestamp::now()).unwrap();
-    write(&archive.join("kit/extra/notes.txt"), b"mine");
-    let want: Vec<(String, Vec<u8>)> = [
-        "KIT.toml",
-        "SHA256SUMS",
-        "extra/notes.txt",
-        "scripts/restore.sh",
-    ]
-    .iter()
-    .map(|r| {
-        (
-            (*r).to_string(),
-            std::fs::read(archive.join("kit").join(r)).unwrap(),
-        )
-    })
-    .collect();
+    crate::kit::assemble(&archive, &set, &bins, &f.kit_lock(), jiff::Timestamp::now()).unwrap();
+    let want: Vec<(String, Vec<u8>)> = ["KIT.toml", "SHA256SUMS", "scripts/restore.sh"]
+        .iter()
+        .map(|r| {
+            (
+                (*r).to_string(),
+                std::fs::read(archive.join("kit").join(r)).unwrap(),
+            )
+        })
+        .collect();
 
     let job = f.copy(&["kit"]);
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);
@@ -309,12 +310,12 @@ fn an_assembled_kit_copies_whole_as_a_tree_and_as_a_tar() {
             "{rel}"
         );
     }
+    assert_eq!(read(&f.dst().join("kit-extra/notes.txt")), "mine");
 
     let f = Fake::new();
     let archive = f.primary().join("preserver");
     std::fs::remove_dir_all(archive.join("kit")).unwrap();
-    crate::kit::assemble(&archive, &set, &bins, jiff::Timestamp::now()).unwrap();
-    write(&archive.join("kit/extra/notes.txt"), b"mine");
+    crate::kit::assemble(&archive, &set, &bins, &f.kit_lock(), jiff::Timestamp::now()).unwrap();
     *f.fstype.lock().unwrap() = "exfat".into();
     let job = f.copy(&["kit"]);
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);
@@ -323,16 +324,75 @@ fn an_assembled_kit_copies_whole_as_a_tree_and_as_a_tar() {
     for e in tar.entries().unwrap() {
         let mut e = e.unwrap();
         let path = e.path().unwrap().display().to_string();
-        if path == "kit/extra/notes.txt" {
-            let mut s = Vec::new();
-            std::io::Read::read_to_end(&mut e, &mut s).unwrap();
-            assert_eq!(s, b"mine");
-        }
-        seen.push(path);
+        let mut s = Vec::new();
+        std::io::Read::read_to_end(&mut e, &mut s).unwrap();
+        seen.push((path, s));
     }
-    for (rel, _) in &want {
-        assert!(seen.contains(&format!("kit/{rel}")), "{rel}: {seen:?}");
+    for (rel, bytes) in &want {
+        let name = format!("kit/{rel}");
+        assert!(seen.contains(&(name, bytes.clone())), "{rel}");
     }
+    assert_eq!(read(&f.dst().join("kit-extra/notes.txt")), "mine");
+}
+
+#[test]
+fn copy_and_assembly_serialize_on_the_kit_lock() {
+    let f = Fake::new();
+    let held = crate::status::lock(&f.kit_lock()).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let copy = s.spawn(|| {
+            let job = f.copy(&["kit"]);
+            done.store(true, Ordering::SeqCst);
+            job
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "the copy waits while assembly holds the kit"
+        );
+        drop(held);
+        let job = copy.join().unwrap();
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    });
+    assert_eq!(read(&f.dst().join("kit/README")), "read me");
+}
+
+#[test]
+fn fifos_in_the_kit_and_kit_extra_never_hang_the_copy() {
+    let f = Fake::new();
+    let src = f.primary().join("preserver");
+    crate::testutil::fifo(&src.join("kit/pipe"));
+    crate::testutil::fifo(&src.join("kit-extra/pipe"));
+    let job = f.copy(&["kit"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert!(std::fs::symlink_metadata(f.dst().join("kit/pipe")).is_err());
+    assert!(std::fs::symlink_metadata(f.dst().join("kit-extra/pipe")).is_err());
+    assert_eq!(read(&f.dst().join("kit-extra/notes.txt")), "mine");
+}
+
+#[test]
+fn a_kit_extra_file_the_target_cannot_hold_fails_the_job() {
+    let f = Fake::new();
+    write(&f.primary().join("preserver/kit-extra/a:b.txt"), b"colon");
+    *f.fstype.lock().unwrap() = "exfat".into();
+    let job = f.copy(&["kit"]);
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.error.unwrap_or_default();
+    assert!(err.contains("kit-extra/a:b.txt"), "{err}");
+    assert_eq!(read(&f.dst().join("kit-extra/notes.txt")), "mine");
+}
+
+#[test]
+fn kit_extra_is_never_deleted_from_the_target() {
+    let f = Fake::new();
+    assert_eq!(f.copy(&["kit"]).state, JobState::Done);
+    std::fs::remove_file(f.primary().join("preserver/kit-extra/notes.txt")).unwrap();
+    assert_eq!(f.copy(&["kit"]).state, JobState::Done);
+    assert_eq!(read(&f.dst().join("kit-extra/notes.txt")), "mine");
+    // Not asked for, it stays put too.
+    assert_eq!(f.copy(&["keys"]).state, JobState::Done);
+    assert_eq!(read(&f.dst().join("kit-extra/notes.txt")), "mine");
 }
 
 #[test]
@@ -713,14 +773,7 @@ fn metadata_on_the_target_is_read_without_links_or_fifos_or_without_end() {
     std::os::unix::fs::symlink(d.join("ok"), d.join("link")).unwrap();
     assert!(read_meta(&d.join("link")).is_err());
     let fifo = d.join("fifo");
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &fifo,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        0,
-    )
-    .unwrap();
+    crate::testutil::fifo(&fifo);
     assert!(read_meta(&fifo).is_err());
     let sparse = std::fs::File::create(d.join("sparse")).unwrap();
     sparse.set_len(64 << 20).unwrap();

@@ -7,6 +7,7 @@ const KEY: &str =
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIM1WpnEswJLPzvXJDiswowy48U+G+G1kmgwUE2eaRHZG";
 const AGE: &str = "age/age-v1.4.0-linux-amd64.tar.gz";
 const MUSL: &str = "preserver/preserver-x86_64-unknown-linux-musl";
+const HOST: &str = "preserver/host/preserver-x86_64-unknown-linux-gnu";
 
 fn set() -> Set {
     Set {
@@ -55,6 +56,10 @@ impl Fx {
 
     fn kit(&self) -> PathBuf {
         self.archive().join("kit")
+    }
+
+    fn lock(&self) -> PathBuf {
+        self.tmp.path().join("run/preserver-kit.lock")
     }
 
     fn host(&self, data: &[u8]) {
@@ -118,26 +123,29 @@ impl Fx {
         )
     }
 
-    fn assemble(&self) -> Result<Outcome> {
-        assemble(&self.archive(), &set(), &self.bins(), Timestamp::now())
+    fn assemble(&self) -> Result<Done> {
+        assemble(
+            &self.archive(),
+            &set(),
+            &self.bins(),
+            &self.lock(),
+            Timestamp::now(),
+        )
     }
 
-    /// An assembly that fails at its `n`th step, as a crash there would leave it.
-    fn crash(&self, n: usize, exch: bool) -> Result<Outcome> {
+    /// An assembly that runs `f` on its `at`th tick: the first comes once the new tree is
+    /// built, the second between the swap's two renames, the third before the old tree goes.
+    fn ticking(&self, at: usize, f: &mut dyn FnMut() -> io::Result<()>) -> Result<Done> {
         let mut calls = 0;
         assemble_with(
             &self.archive(),
             &set(),
             &self.bins(),
+            &self.lock(),
             Timestamp::now(),
-            exch,
             &mut || {
                 calls += 1;
-                if calls > n {
-                    Err(io::Error::other("crash"))
-                } else {
-                    Ok(())
-                }
+                if calls == at { f() } else { Ok(()) }
             },
         )
     }
@@ -149,6 +157,18 @@ impl Fx {
     fn leftovers(&self) -> bool {
         let state = self.archive().join(".state");
         state.join("kit-new").exists() || state.join("kit-old").exists()
+    }
+
+    /// The trees assembly kept whole beside `kit/`.
+    fn kept(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = std::fs::read_dir(self.archive())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("kit-kept-"))
+            .map(|e| e.path())
+            .collect();
+        out.sort();
+        out
     }
 }
 
@@ -170,7 +190,7 @@ fn files(dir: &Path) -> Vec<String> {
     out
 }
 
-/// Every file of the kit but `SHA256SUMS` and `extra/` is listed, with the hash of its bytes.
+/// The kit is exactly what its `SHA256SUMS` lists, every file with the hash of its bytes.
 fn assert_sums(kit: &Path) {
     let text = std::fs::read_to_string(kit.join("SHA256SUMS")).unwrap();
     let mut listed = Vec::new();
@@ -185,7 +205,7 @@ fn assert_sums(kit: &Path) {
     }
     let want: Vec<String> = files(kit)
         .into_iter()
-        .filter(|f| f != "SHA256SUMS" && !f.starts_with("extra/"))
+        .filter(|f| f != "SHA256SUMS")
         .collect();
     assert_eq!(listed, want);
 }
@@ -194,7 +214,7 @@ fn assert_sums(kit: &Path) {
 fn assembles_the_layout_with_sums_and_kit_toml_last() {
     let fx = Fx::new();
     fx.full_version();
-    assert!(matches!(fx.assemble().unwrap(), Outcome::Assembled));
+    assert!(fx.assemble().unwrap().changed);
     let kit = fx.kit();
     assert_eq!(
         files(&kit),
@@ -206,7 +226,7 @@ fn assembles_the_layout_with_sums_and_kit_toml_last() {
             "age/age-v1.4.0-linux-amd64.tar.gz.proof",
             "age/sigsum/age-sigsum-key.pub",
             "age/sigsum/trust-policy",
-            "preserver/host/preserver-x86_64-unknown-linux-gnu",
+            HOST,
             "preserver/release/SHA256SUMS",
             "preserver/release/SHA256SUMS.mldsa65",
             "preserver/release/preserver-x86_64-unknown-linux-musl",
@@ -219,10 +239,7 @@ fn assembles_the_layout_with_sums_and_kit_toml_last() {
     );
     assert_sums(&kit);
     assert_eq!(std::fs::read(kit.join(AGE)).unwrap(), b"age tarball");
-    assert_eq!(
-        std::fs::read(kit.join("preserver/host/preserver-x86_64-unknown-linux-gnu")).unwrap(),
-        b"host v1"
-    );
+    assert_eq!(std::fs::read(kit.join(HOST)).unwrap(), b"host v1");
     assert_eq!(
         std::fs::read_to_string(kit.join("age/sigsum/trust-policy")).unwrap(),
         keys::SIGSUM_POLICIES[0].1
@@ -242,7 +259,11 @@ fn assembles_the_layout_with_sums_and_kit_toml_last() {
         use std::os::unix::fs::MetadataExt;
         let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
         let input = fx.archive().join(".state/kit/2026-12-01").join(AGE);
-        assert_eq!(ino(&kit.join(AGE)), ino(&input), "a hard link");
+        assert_ne!(
+            ino(&kit.join(AGE)),
+            ino(&input),
+            "a copy: an edit in kit/ never reaches the verified input"
+        );
     }
     let kf = fx.kit_file();
     assert_eq!(kf.format, FORMAT);
@@ -261,6 +282,7 @@ fn assembles_the_layout_with_sums_and_kit_toml_last() {
         assert!(mtime(&kit.join(&f)) <= last, "{f} written after KIT.toml");
     }
     assert!(!fx.leftovers());
+    assert_eq!(fx.kept(), Vec::<PathBuf>::new());
 }
 
 #[test]
@@ -269,19 +291,13 @@ fn equal_inputs_skip_and_a_new_host_binary_reassembles() {
     fx.full_version();
     fx.assemble().unwrap();
     let before = std::fs::read(fx.kit().join("KIT.toml")).unwrap();
-    assert!(matches!(fx.assemble().unwrap(), Outcome::Unchanged));
+    assert!(!fx.assemble().unwrap().changed);
     assert_eq!(std::fs::read(fx.kit().join("KIT.toml")).unwrap(), before);
 
     fx.host(b"host v2");
-    assert!(matches!(fx.assemble().unwrap(), Outcome::Assembled));
-    assert_eq!(
-        std::fs::read(
-            fx.kit()
-                .join("preserver/host/preserver-x86_64-unknown-linux-gnu")
-        )
-        .unwrap(),
-        b"host v2"
-    );
+    let done = fx.assemble().unwrap();
+    assert!(done.changed && done.kept.is_empty());
+    assert_eq!(std::fs::read(fx.kit().join(HOST)).unwrap(), b"host v2");
     assert_ne!(
         fx.kit_file().inputs,
         toml::from_str::<KitFile>(std::str::from_utf8(&before).unwrap())
@@ -292,202 +308,202 @@ fn equal_inputs_skip_and_a_new_host_binary_reassembles() {
 
     // A new fetched version re-assembles too.
     fx.version("2026-12-02", &[(AGE, b"age tarball 2")]);
-    assert!(matches!(fx.assemble().unwrap(), Outcome::Assembled));
+    assert!(fx.assemble().unwrap().changed);
     assert_eq!(fx.kit_file().fetched, "2026-12-02");
     assert_eq!(fx.kit_file().missing, ["preserver: not fetched yet"]);
     assert!(!fx.kit().join("preserver/release").exists());
+    assert_eq!(fx.kept(), Vec::<PathBuf>::new());
 }
 
 #[test]
-fn extra_survives_every_assembly() {
+fn kit_extra_is_never_read_written_or_deleted() {
     let fx = Fx::new();
     fx.full_version();
-    fx.assemble().unwrap();
-    let extra = fx.kit().join("extra");
+    let extra = fx.archive().join("kit-extra");
     std::fs::create_dir_all(extra.join("notes")).unwrap();
     std::fs::write(extra.join("notes/howto.txt"), b"hand placed").unwrap();
-    std::fs::write(extra.join("top.bin"), b"top").unwrap();
+    let outside = fx.tmp.path().join("outside.txt");
+    std::fs::write(&outside, b"outside").unwrap();
     #[cfg(unix)]
-    std::os::unix::fs::symlink("top.bin", extra.join("link")).unwrap();
+    {
+        std::os::unix::fs::symlink(&outside, extra.join("out")).unwrap();
+        crate::testutil::fifo(&extra.join("pipe"));
+    }
+    let before = files(&extra);
     for host in [b"host v2", b"host v3"] {
         fx.host(host);
-        assert!(matches!(fx.assemble().unwrap(), Outcome::Assembled));
+        assert!(fx.assemble().unwrap().changed);
+        assert_eq!(files(&extra), before);
         assert_eq!(
             std::fs::read(extra.join("notes/howto.txt")).unwrap(),
             b"hand placed"
         );
-        assert_eq!(std::fs::read(extra.join("top.bin")).unwrap(), b"top");
-        #[cfg(unix)]
-        assert_eq!(
-            std::fs::read_link(extra.join("link")).unwrap(),
-            Path::new("top.bin")
-        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
         assert_sums(&fx.kit());
     }
 }
 
 #[test]
-fn a_kit_that_disagrees_with_its_sums_is_assembled_again_with_equal_inputs() {
+fn a_listed_file_edited_or_rotted_in_kit_heals_on_the_next_run() {
     let fx = Fx::new();
     fx.full_version();
     fx.assemble().unwrap();
-    let readme = fx.kit().join("README.txt");
-    let want = std::fs::read(&readme).unwrap();
-    std::fs::write(&readme, b"edited by hand").unwrap();
-    assert!(matches!(fx.assemble().unwrap(), Outcome::Assembled));
-    assert_eq!(std::fs::read(&readme).unwrap(), want);
-    assert_sums(&fx.kit());
-    assert!(matches!(fx.assemble().unwrap(), Outcome::Unchanged));
-}
-
-/// An assembly that runs `at` on its `n`th tick: the first is after `carry` read the old tree,
-/// the last (the third with an exchange, the fourth without) right before the old tree goes.
-fn assemble_ticking(fx: &Fx, exch: bool, at: usize, f: &dyn Fn()) -> Result<Outcome> {
-    let mut calls = 0;
-    assemble_with(
-        &fx.archive(),
-        &set(),
-        &fx.bins(),
-        Timestamp::now(),
-        exch,
-        &mut || {
-            calls += 1;
-            if calls == at {
-                f();
-            }
-            Ok(())
-        },
-    )
-}
-
-#[test]
-fn files_added_while_the_kit_is_assembled_are_kept() {
-    for exch in [true, false] {
-        let fx = Fx::new();
-        fx.full_version();
-        fx.assemble().unwrap();
-        let kit = fx.kit();
-        std::fs::create_dir_all(kit.join("extra")).unwrap();
-        std::fs::write(kit.join("extra/x.txt"), b"x v1").unwrap();
-        fx.host(b"host v2");
-        assemble_ticking(&fx, exch, 1, &|| {
-            std::fs::create_dir_all(kit.join("extra/late")).unwrap();
-            std::fs::write(kit.join("extra/late/notes.tar"), b"moved in").unwrap();
-            std::fs::write(kit.join("stray.txt"), b"stray").unwrap();
-            // Saved by an editor that writes a new file and renames it over the old one.
-            std::fs::write(kit.join("extra/x.new"), b"x v2").unwrap();
-            std::fs::rename(kit.join("extra/x.new"), kit.join("extra/x.txt")).unwrap();
-        })
-        .unwrap();
-        for (rel, data) in [
-            ("late/notes.tar", &b"moved in"[..]),
-            ("stray.txt", b"stray"),
-            ("x.txt", b"x v1"),
-            ("x.txt.kept", b"x v2"),
-        ] {
-            assert_eq!(
-                std::fs::read(kit.join("extra").join(rel)).unwrap(),
-                data,
-                "exch {exch}: {rel}"
-            );
-        }
-        assert!(!kit.join("stray.txt").exists());
-        assert_sums(&kit);
-        assert!(!fx.leftovers(), "exch {exch}");
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn an_old_kit_whose_files_cannot_be_moved_is_kept_whole() {
-    use std::os::unix::fs::PermissionsExt;
-    for exch in [true, false] {
-        let fx = Fx::new();
-        fx.full_version();
-        fx.assemble().unwrap();
-        let (kit, state) = (fx.kit(), fx.archive().join(".state"));
-        std::fs::create_dir_all(kit.join("extra")).unwrap();
-        fx.host(b"host v2");
-        let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
-        let (last, aside) = if exch {
-            (3, state.join("kit-new"))
-        } else {
-            (4, state.join("kit-old"))
-        };
-        // A shell still inside the old extra/ writes there; the new one refuses the move.
-        let r = assemble_ticking(&fx, exch, last, &|| {
-            std::fs::write(aside.join("extra/late.txt"), b"late").unwrap();
-            mode(&kit.join("extra"), 0o555).unwrap();
-        });
-        let refused = File::create_new(kit.join("extra/probe")).is_err();
-        mode(&kit.join("extra"), 0o755).unwrap();
-        if !refused {
-            continue; // root ignores the mode
-        }
-        let err = format!("{:#}", r.err().unwrap());
-        assert!(err.contains("the old kit is kept at"), "{err}");
-        let kept: Vec<_> = std::fs::read_dir(&state)
+    for rel in ["README.txt", AGE, HOST] {
+        let path = fx.kit().join(rel);
+        let want = std::fs::read(&path).unwrap();
+        // Rewritten in place, inode kept: what an editor that truncates, or bit rot, does.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
             .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("kit-kept-"))
-            .collect();
-        assert_eq!(kept.len(), 1, "exch {exch}");
-        assert_eq!(
-            std::fs::read(kept[0].path().join("extra/late.txt")).unwrap(),
-            b"late"
-        );
-        assert!(!fx.leftovers(), "exch {exch}");
-        assert_sums(&kit);
+            .write_all(b"X")
+            .unwrap();
+        let done = fx.assemble().unwrap();
+        assert!(done.changed && done.kept.is_empty(), "{rel}");
+        assert_eq!(std::fs::read(&path).unwrap(), want, "{rel}");
+        assert_sums(&fx.kit());
+        assert!(!fx.assemble().unwrap().changed, "{rel}");
     }
+    // The verified inputs never saw the edits.
+    let input = fx.archive().join(".state/kit/2026-12-01").join(AGE);
+    assert_eq!(std::fs::read(input).unwrap(), b"age tarball");
 }
 
 #[test]
-fn files_a_person_adds_to_a_generated_kit_move_to_extra() {
+fn a_rotted_input_is_deleted_fails_the_run_and_a_new_version_heals_it() {
+    let fx = Fx::new();
+    let v = fx.full_version();
+    fx.assemble().unwrap();
+    let before = files(&fx.kit());
+    let kit_toml = std::fs::read(fx.kit().join("KIT.toml")).unwrap();
+
+    std::fs::write(v.join(MUSL), b"release binarY").unwrap();
+    fx.host(b"host v2");
+    let err = format!("{:#}", fx.assemble().err().unwrap());
+    assert!(err.contains("does not match its SHA256SUMS"), "{err}");
+    assert!(err.contains("deleted it"), "{err}");
+    assert!(!v.join(MUSL).exists(), "the next fetch downloads it again");
+    assert_eq!(files(&fx.kit()), before);
+    assert_eq!(std::fs::read(fx.kit().join("KIT.toml")).unwrap(), kit_toml);
+    assert!(!fx.leftovers());
+
+    // The fetch that sees the file missing publishes a new version.
+    fx.version(
+        "2026-12-02",
+        &[(AGE, b"age tarball"), (MUSL, b"release binary")],
+    );
+    std::fs::remove_dir_all(&v).unwrap();
+    assert!(fx.assemble().unwrap().changed);
+    assert_eq!(
+        std::fs::read(
+            fx.kit()
+                .join("preserver/release/preserver-x86_64-unknown-linux-musl")
+        )
+        .unwrap(),
+        b"release binary"
+    );
+    assert_sums(&fx.kit());
+}
+
+#[test]
+fn a_kit_with_a_stray_file_is_kept_whole() {
     let fx = Fx::new();
     fx.full_version();
     fx.assemble().unwrap();
     let kit = fx.kit();
+    let generated = files(&kit);
     std::fs::write(kit.join("notes.txt"), b"mine").unwrap();
-    std::fs::write(kit.join("age/age-v1.3.0-linux-amd64.tar.gz"), b"older age").unwrap();
     std::fs::create_dir_all(kit.join("tools/sub")).unwrap();
     std::fs::write(kit.join("tools/sub/x.sh"), b"echo x").unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink("notes.txt", kit.join("notes.link")).unwrap();
-    for host in [b"host v2", b"host v3"] {
-        fx.host(host);
-        assert!(matches!(fx.assemble().unwrap(), Outcome::Assembled));
-        for (rel, data) in [
-            ("notes.txt", &b"mine"[..]),
-            ("age/age-v1.3.0-linux-amd64.tar.gz", b"older age"),
-            ("tools/sub/x.sh", b"echo x"),
-        ] {
-            assert_eq!(std::fs::read(kit.join("extra").join(rel)).unwrap(), data);
-            assert!(!kit.join(rel).exists(), "{rel} left outside extra/");
-        }
-        #[cfg(unix)]
-        assert_eq!(
-            std::fs::read_link(kit.join("extra/notes.link")).unwrap(),
-            Path::new("notes.txt")
-        );
-        assert_sums(&kit);
-        assert!(!fx.leftovers());
-    }
-
-    // A stray whose extra/ name is taken fails the assembly; nothing is overwritten or lost.
-    let before = files(&kit);
-    std::fs::write(kit.join("notes.txt"), b"newer notes").unwrap();
-    fx.host(b"host v4");
-    let err = format!("{:#}", fx.assemble().err().unwrap());
-    assert!(err.contains("both exist"), "{err}");
+    fx.host(b"host v2");
+    let done = fx.assemble().unwrap();
+    assert!(done.changed);
+    assert_eq!(done.kept, fx.kept());
+    assert_eq!(done.kept.len(), 1);
+    let kept = &done.kept[0];
+    assert_eq!(std::fs::read(kept.join("notes.txt")).unwrap(), b"mine");
     assert_eq!(
-        std::fs::read(kit.join("notes.txt")).unwrap(),
-        b"newer notes"
+        std::fs::read(kept.join("tools/sub/x.sh")).unwrap(),
+        b"echo x"
     );
-    assert_eq!(std::fs::read(kit.join("extra/notes.txt")).unwrap(), b"mine");
-    let mut want = before;
-    want.push("notes.txt".into());
-    want.sort();
-    assert_eq!(files(&kit), want);
+    for f in &generated {
+        assert!(kept.join(f).is_file(), "{f}: the old tree is kept whole");
+    }
+    assert!(kept_note(&done.kept).contains("kit-extra/"));
+    assert_eq!(files(&kit), generated);
+    assert_eq!(std::fs::read(kit.join(HOST)).unwrap(), b"host v2");
+    assert_sums(&kit);
+    assert!(!fx.leftovers());
+    // Equal inputs never touch a pristine kit; a second keep gets its own name.
+    assert!(!fx.assemble().unwrap().changed);
+    std::fs::write(kit.join("more.txt"), b"more").unwrap();
+    fx.host(b"host v3");
+    assert_eq!(fx.assemble().unwrap().kept.len(), 1);
+    assert_eq!(fx.kept().len(), 2);
+}
+
+#[test]
+fn a_hand_made_kit_is_kept_whole() {
+    let fx = Fx::new();
+    fx.full_version();
+    let kit = fx.kit();
+    std::fs::create_dir_all(kit.join("tools")).unwrap();
+    std::fs::write(kit.join("tools/rescue.sh"), b"echo hi").unwrap();
+    std::fs::write(kit.join("README.txt"), b"my own readme").unwrap();
+    let done = fx.assemble().unwrap();
+    assert!(done.changed);
+    assert_eq!(done.kept.len(), 1);
+    assert_eq!(
+        std::fs::read(done.kept[0].join("tools/rescue.sh")).unwrap(),
+        b"echo hi"
+    );
+    assert_eq!(
+        std::fs::read(done.kept[0].join("README.txt")).unwrap(),
+        b"my own readme"
+    );
+    assert!(!kit.join("tools").exists());
+    assert_sums(&kit);
+    assert!(!fx.leftovers());
+}
+
+#[test]
+fn a_kit_whose_kit_toml_is_not_the_assemblers_is_kept_whole() {
+    for text in [
+        &b"my notes, not toml {"[..],
+        b"format = 0\ninputs = \"x\"\n",
+        b"",
+    ] {
+        let fx = Fx::new();
+        fx.full_version();
+        fx.assemble().unwrap();
+        let kit = fx.kit();
+        std::fs::write(kit.join("KIT.toml"), text).unwrap();
+        fx.host(b"host v2");
+        let done = fx.assemble().unwrap();
+        assert_eq!(done.kept.len(), 1);
+        assert_eq!(std::fs::read(done.kept[0].join("KIT.toml")).unwrap(), text);
+        assert_eq!(fx.kit_file().fetched, "2026-12-01");
+        assert_sums(&kit);
+    }
+}
+
+#[test]
+fn a_kit_that_appears_while_the_first_one_is_built_is_kept_whole() {
+    let fx = Fx::new();
+    fx.full_version();
+    let kit = fx.kit();
+    let done = fx
+        .ticking(1, &mut || {
+            std::fs::create_dir_all(&kit)?;
+            std::fs::write(kit.join("mine.txt"), b"mine")
+        })
+        .unwrap();
+    assert_eq!(done.kept.len(), 1);
+    assert_eq!(
+        std::fs::read(done.kept[0].join("mine.txt")).unwrap(),
+        b"mine"
+    );
+    assert_sums(&kit);
     assert!(!fx.leftovers());
 }
 
@@ -500,30 +516,217 @@ fn a_failed_rename_into_place_puts_the_old_kit_back() {
     let kit_toml = std::fs::read(fx.kit().join("KIT.toml")).unwrap();
     fx.host(b"host v2");
     let (state, gone) = (fx.archive().join(".state"), fx.tmp.path().join("gone"));
-    let mut calls = 0;
-    // The third tick is the one between the rename path's two renames: taking kit-new away
-    // there makes the second rename fail, as a held file does on Windows.
-    let r = assemble_with(
-        &fx.archive(),
-        &set(),
-        &fx.bins(),
-        Timestamp::now(),
-        false,
-        &mut || {
-            calls += 1;
-            if calls == 3 {
-                std::fs::rename(state.join("kit-new"), &gone)?;
-            }
-            Ok(())
-        },
-    );
+    // Taking kit-new away between the swap's renames makes the second fail, as a held file
+    // does on Windows.
+    let r = fx.ticking(2, &mut || std::fs::rename(state.join("kit-new"), &gone));
     assert!(r.is_err());
     assert_eq!(files(&fx.kit()), before);
     assert_eq!(std::fs::read(fx.kit().join("KIT.toml")).unwrap(), kit_toml);
     assert!(!fx.leftovers());
     std::fs::remove_dir_all(&gone).unwrap();
-    assert!(matches!(fx.assemble().unwrap(), Outcome::Assembled));
+    assert!(fx.assemble().unwrap().changed);
     assert_sums(&fx.kit());
+}
+
+/// What was in `kit/` before a run: a generated kit, one with a stray file, or one made by hand.
+#[derive(Clone, Copy, Debug)]
+enum Old {
+    Generated,
+    Stray,
+    HandMade,
+}
+
+#[test]
+fn a_crash_at_any_step_leaves_a_whole_kit_and_never_loses_a_file() {
+    for old in [Old::Generated, Old::Stray, Old::HandMade] {
+        for n in 0..4 {
+            let fx = Fx::new();
+            fx.full_version();
+            let (kit, state) = (fx.kit(), fx.archive().join(".state"));
+            let extra = fx.archive().join("kit-extra/mine.txt");
+            std::fs::create_dir_all(extra.parent().unwrap()).unwrap();
+            std::fs::write(&extra, b"extra").unwrap();
+            match old {
+                Old::Generated | Old::Stray => {
+                    fx.assemble().unwrap();
+                }
+                Old::HandMade => std::fs::create_dir_all(&kit).unwrap(),
+            }
+            if !matches!(old, Old::Generated) {
+                std::fs::write(kit.join("mine.txt"), b"mine").unwrap();
+            }
+            fx.host(b"host v2");
+            let old_files = files(&kit);
+            let case = format!("{old:?}, crash at tick {}", n + 1);
+
+            // A crash: the run stops at the tick, none of its error paths run, the lock goes.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                fx.ticking(n + 1, &mut || panic!("crash"))
+            }));
+            assert_eq!(r.is_err(), n < 3, "{case}");
+
+            // Either the old or the new tree is whole: in place, or aside for `recover`.
+            let new_whole = |p: &Path| p.join("KIT.toml").is_file() && listed(p).is_some();
+            if kit.exists() {
+                let f = files(&kit);
+                assert!(f == old_files || new_whole(&kit), "{case}: {f:?}");
+            } else {
+                assert_eq!(files(&state.join("kit-old")), old_files, "{case}");
+                assert!(new_whole(&state.join("kit-new")), "{case}");
+            }
+
+            // The next run finishes: a generated kit, every file a person put anywhere kept.
+            fx.assemble().unwrap();
+            assert_sums(&kit);
+            assert_eq!(std::fs::read(kit.join(HOST)).unwrap(), b"host v2", "{case}");
+            assert_eq!(std::fs::read(&extra).unwrap(), b"extra", "{case}");
+            let kept = fx.kept();
+            if matches!(old, Old::Generated) {
+                assert!(kept.is_empty(), "{case}");
+            } else {
+                assert_eq!(kept.len(), 1, "{case}");
+                assert_eq!(std::fs::read(kept[0].join("mine.txt")).unwrap(), b"mine");
+            }
+            assert!(!fx.leftovers(), "{case}");
+            assert!(!fx.assemble().unwrap().changed, "{case}");
+        }
+    }
+}
+
+#[test]
+fn leftovers_of_a_crash_are_cleaned_or_kept_even_when_nothing_changed() {
+    let fx = Fx::new();
+    fx.full_version();
+    fx.assemble().unwrap();
+    let state = fx.archive().join(".state");
+    // A build cut short lists what it wrote; kit-new holds nothing else.
+    std::fs::create_dir_all(state.join("kit-new/sub")).unwrap();
+    std::fs::write(
+        state.join("kit-new/SHA256SUMS"),
+        format!("{}  sub/junk\n", sha256_hex(b"junk")),
+    )
+    .unwrap();
+    std::fs::write(state.join("kit-new/sub/junk"), b"junk").unwrap();
+    let done = fx.assemble().unwrap();
+    assert!(!done.changed && done.kept.is_empty());
+    assert!(!fx.leftovers());
+
+    // kit/ gone mid-swap with an incomplete new tree: the old one comes back.
+    std::fs::rename(fx.kit(), state.join("kit-old")).unwrap();
+    std::fs::create_dir_all(state.join("kit-new")).unwrap();
+    assert!(!fx.assemble().unwrap().changed);
+    assert!(fx.kit().join("KIT.toml").is_file());
+    assert!(!fx.leftovers());
+
+    // Anything else in kit-old or kit-new is no build and no kit of ours: kept, not deleted.
+    std::fs::create_dir_all(state.join("kit-old")).unwrap();
+    std::fs::write(state.join("kit-old/mine.txt"), b"mine").unwrap();
+    std::fs::create_dir_all(state.join("kit-new")).unwrap();
+    std::fs::write(state.join("kit-new/other.txt"), b"other").unwrap();
+    let done = fx.assemble().unwrap();
+    assert_eq!(done.kept.len(), 2);
+    assert!(!fx.leftovers());
+    let all: Vec<String> = done.kept.iter().flat_map(|k| files(k)).collect();
+    assert!(all.contains(&"mine.txt".to_string()) && all.contains(&"other.txt".to_string()));
+}
+
+#[test]
+fn copy_and_assembly_serialize_on_the_kit_lock() {
+    let fx = Fx::new();
+    fx.full_version();
+    fx.assemble().unwrap();
+    let kit_toml = std::fs::read(fx.kit().join("KIT.toml")).unwrap();
+    fx.host(b"host v2");
+    let held = status::lock(&fx.lock()).unwrap();
+    std::thread::scope(|s| {
+        let run = s.spawn(|| fx.assemble().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(
+            std::fs::read(fx.kit().join("KIT.toml")).unwrap(),
+            kit_toml,
+            "no swap while the copy lane holds the kit"
+        );
+        drop(held);
+        assert!(run.join().unwrap().changed);
+    });
+    assert_eq!(std::fs::read(fx.kit().join(HOST)).unwrap(), b"host v2");
+}
+
+#[cfg(unix)]
+#[test]
+fn links_and_fifos_in_kit_are_kept_whole_and_never_followed_or_waited_on() {
+    fn outside(fx: &Fx) -> PathBuf {
+        fx.tmp.path().join("outside")
+    }
+    type Plant = (&'static str, fn(&Fx));
+    let plants: [Plant; 4] = [
+        ("a link for a listed file", |fx| {
+            std::fs::remove_file(fx.kit().join("README.txt")).unwrap();
+            std::os::unix::fs::symlink(outside(fx).join("f"), fx.kit().join("README.txt")).unwrap();
+        }),
+        ("a link for a listed directory", |fx| {
+            std::fs::remove_dir_all(fx.kit().join("scripts")).unwrap();
+            std::os::unix::fs::symlink(outside(fx), fx.kit().join("scripts")).unwrap();
+        }),
+        ("a FIFO for a listed file", |fx| {
+            std::fs::remove_file(fx.kit().join("README.txt")).unwrap();
+            crate::testutil::fifo(&fx.kit().join("README.txt"));
+        }),
+        ("a FIFO beside them", |fx| {
+            crate::testutil::fifo(&fx.kit().join("pipe"));
+        }),
+    ];
+    for (what, plant) in plants {
+        let fx = Fx::new();
+        fx.full_version();
+        fx.assemble().unwrap();
+        std::fs::create_dir_all(outside(&fx)).unwrap();
+        std::fs::write(outside(&fx).join("f"), b"outside").unwrap();
+        std::fs::write(outside(&fx).join("restore.sh"), b"outside").unwrap();
+        plant(&fx);
+        // Equal inputs: the check reads every listed file, and must not wait on a FIFO.
+        let done = fx.assemble().unwrap();
+        assert!(done.changed, "{what}");
+        assert_eq!(done.kept.len(), 1, "{what}");
+        assert_sums(&fx.kit());
+        assert_eq!(files(&outside(&fx)), ["f", "restore.sh"], "{what}");
+        for f in ["f", "restore.sh"] {
+            assert_eq!(std::fs::read(outside(&fx).join(f)).unwrap(), b"outside");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn removal_never_follows_a_link_put_in_for_a_directory() {
+    let tmp = TempDir::new();
+    let (tree, outside) = (tmp.path().join("tree"), tmp.path().join("outside"));
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("f"), b"outside").unwrap();
+    std::os::unix::fs::symlink(&outside, tree.join("d")).unwrap();
+    assert!(platform::remove_beneath(&tree, "d/f", false).is_err());
+    assert_eq!(std::fs::read(outside.join("f")).unwrap(), b"outside");
+    std::os::unix::fs::symlink(&tree, tmp.path().join("via")).unwrap();
+    assert!(platform::remove_beneath(&tmp.path().join("via"), "d", false).is_err());
+    assert!(std::fs::symlink_metadata(tree.join("d")).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_or_link_for_an_input_is_refused_without_waiting() {
+    let fx = Fx::new();
+    let v = fx.full_version();
+    std::fs::remove_file(v.join(MUSL)).unwrap();
+    crate::testutil::fifo(&v.join(MUSL));
+    let err = fx.assemble().err().unwrap().to_string();
+    assert!(err.contains("not a plain file"), "{err}");
+    std::fs::remove_file(v.join(MUSL)).unwrap();
+    std::os::unix::fs::symlink(fx.tmp.path().join("host"), v.join(MUSL)).unwrap();
+    let err = fx.assemble().err().unwrap().to_string();
+    assert!(err.contains("not a plain file"), "{err}");
+    assert!(!fx.kit().exists());
+    assert!(!fx.leftovers());
 }
 
 #[test]
@@ -557,53 +760,6 @@ fn restore_bat_never_takes_the_gui_for_the_cli() {
             "{pats:?}"
         );
     }
-}
-
-#[test]
-fn a_hand_made_kit_becomes_extra() {
-    let fx = Fx::new();
-    fx.full_version();
-    let kit = fx.kit();
-    std::fs::create_dir_all(kit.join("tools")).unwrap();
-    std::fs::write(kit.join("tools/rescue.sh"), b"echo hi").unwrap();
-    std::fs::write(kit.join("README.txt"), b"my own readme").unwrap();
-    assert!(matches!(fx.assemble().unwrap(), Outcome::Assembled));
-    assert_eq!(
-        std::fs::read(kit.join("extra/tools/rescue.sh")).unwrap(),
-        b"echo hi"
-    );
-    assert_eq!(
-        std::fs::read(kit.join("extra/README.txt")).unwrap(),
-        b"my own readme"
-    );
-    assert_ne!(
-        std::fs::read(kit.join("README.txt")).unwrap(),
-        b"my own readme"
-    );
-    assert!(!kit.join("tools").exists());
-    assert_sums(&kit);
-    assert!(!fx.leftovers());
-}
-
-#[test]
-fn a_kit_toml_that_is_not_the_assemblers_keeps_the_tree_as_extra() {
-    let fx = Fx::new();
-    fx.full_version();
-    let kit = fx.kit();
-    std::fs::create_dir_all(kit.join("tools")).unwrap();
-    std::fs::write(kit.join("tools/rescue.sh"), b"echo hi").unwrap();
-    std::fs::write(kit.join("KIT.toml"), b"my notes, not toml {").unwrap();
-    assert!(matches!(fx.assemble().unwrap(), Outcome::Assembled));
-    assert_eq!(
-        std::fs::read(kit.join("extra/tools/rescue.sh")).unwrap(),
-        b"echo hi"
-    );
-    assert_eq!(
-        std::fs::read(kit.join("extra/KIT.toml")).unwrap(),
-        b"my notes, not toml {"
-    );
-    assert_eq!(fx.kit_file().fetched, "2026-12-01");
-    assert_sums(&kit);
 }
 
 #[test]
@@ -642,11 +798,11 @@ fn the_running_binary_is_readable_and_named_for_this_target() {
 }
 
 #[test]
-fn without_a_version_the_kit_has_the_host_binary_scripts_and_extra() {
+fn without_a_version_the_kit_has_the_host_binary_and_scripts() {
     let fx = Fx::new();
-    assert!(matches!(fx.assemble().unwrap(), Outcome::Assembled));
+    assert!(fx.assemble().unwrap().changed);
     let f = files(&fx.kit());
-    assert!(f.contains(&"preserver/host/preserver-x86_64-unknown-linux-gnu".to_string()));
+    assert!(f.contains(&HOST.to_string()));
     assert!(f.contains(&"scripts/restore.sh".to_string()));
     assert!(!f.iter().any(|x| x.starts_with("age/")), "{f:?}");
     let kf = fx.kit_file();
@@ -657,134 +813,18 @@ fn without_a_version_the_kit_has_the_host_binary_scripts_and_extra() {
 }
 
 #[test]
-fn a_corrupt_input_is_refused_and_the_old_kit_stays() {
-    let fx = Fx::new();
-    let v = fx.full_version();
-    fx.assemble().unwrap();
-    let before = files(&fx.kit());
-    let kit_toml = std::fs::read(fx.kit().join("KIT.toml")).unwrap();
-
-    // Bit rot in the newest version, a day later: a new version name makes new inputs.
-    let v2 = fx.version(
-        "2026-12-02",
-        &[(AGE, b"age tarball"), (MUSL, b"release binary")],
-    );
-    std::fs::remove_dir_all(&v).unwrap();
-    std::fs::write(v2.join(MUSL), b"release binarY").unwrap();
-    let err = fx.assemble().err().unwrap().to_string();
-    assert!(err.contains("does not match its SHA256SUMS"), "{err}");
-    assert_eq!(files(&fx.kit()), before);
-    assert_eq!(std::fs::read(fx.kit().join("KIT.toml")).unwrap(), kit_toml);
-    assert!(!fx.leftovers());
-
-    // A link in place of a file is refused too, never followed.
-    #[cfg(unix)]
-    {
-        std::fs::remove_file(v2.join(MUSL)).unwrap();
-        std::os::unix::fs::symlink(fx.tmp.path().join("host"), v2.join(MUSL)).unwrap();
-        let err = fx.assemble().err().unwrap().to_string();
-        assert!(err.contains("not a plain file"), "{err}");
-        assert_eq!(files(&fx.kit()), before);
-    }
-
-    // So is a SET.toml that its sums do not list as it is.
-    let v3 = fx.version("2026-12-03", &[(AGE, b"age tarball")]);
-    std::fs::write(v3.join("SET.toml"), b"set = \"other\"\n").unwrap();
-    let err = fx.assemble().err().unwrap().to_string();
-    assert!(err.contains("SET.toml does not match"), "{err}");
-    assert_eq!(files(&fx.kit()), before);
-}
-
-#[test]
-fn a_crash_at_any_step_leaves_a_whole_kit_and_the_next_run_finishes() {
-    for exch in [true, false] {
-        for hand_made in [false, true] {
-            for n in 0..6 {
-                let fx = Fx::new();
-                fx.full_version();
-                let kit = fx.kit();
-                if hand_made {
-                    std::fs::create_dir_all(&kit).unwrap();
-                    std::fs::write(kit.join("mine.txt"), b"mine").unwrap();
-                } else {
-                    fx.assemble().unwrap();
-                    std::fs::create_dir_all(kit.join("extra")).unwrap();
-                    std::fs::write(kit.join("extra/mine.txt"), b"mine").unwrap();
-                    fx.host(b"host v2");
-                }
-                let case = format!("exch {exch} hand_made {hand_made} n {n}");
-                if fx.crash(n, exch).is_ok() {
-                    assert!(n >= 3, "{case}: no crash");
-                } else {
-                    // What a reader finds after the crash and recovery: a whole old or new tree.
-                    let state = fx.archive().join(".state");
-                    recover(
-                        &fx.archive(),
-                        &kit,
-                        &state.join("kit-new"),
-                        &state.join("kit-old"),
-                    )
-                    .unwrap();
-                    let old_hand_made = hand_made && kit.join("mine.txt").is_file();
-                    assert!(
-                        old_hand_made || kit.join("KIT.toml").is_file(),
-                        "{case}: {:?}",
-                        files(&kit)
-                    );
-                    if !old_hand_made {
-                        assert_eq!(
-                            std::fs::read(kit.join("extra/mine.txt")).unwrap(),
-                            b"mine",
-                            "{case}"
-                        );
-                        assert_sums(&kit);
-                    }
-                    assert!(!fx.leftovers(), "{case}");
-                }
-                fx.assemble().unwrap();
-                assert_eq!(
-                    std::fs::read(kit.join("extra/mine.txt")).unwrap(),
-                    b"mine",
-                    "{case}"
-                );
-                assert_eq!(
-                    std::fs::read(kit.join("preserver/host/preserver-x86_64-unknown-linux-gnu"))
-                        .unwrap(),
-                    if hand_made {
-                        &b"host v1"[..]
-                    } else {
-                        b"host v2"
-                    },
-                    "{case}"
-                );
-                assert!(
-                    matches!(fx.assemble().unwrap(), Outcome::Unchanged),
-                    "{case}"
-                );
-                assert!(!fx.leftovers(), "{case}");
-            }
-        }
-    }
-}
-
-#[test]
-fn leftovers_of_a_crash_are_cleaned_even_when_nothing_changed() {
+fn a_corrupt_version_is_refused_and_the_old_kit_stays() {
     let fx = Fx::new();
     fx.full_version();
     fx.assemble().unwrap();
-    let state = fx.archive().join(".state");
-    for d in ["kit-new", "kit-old"] {
-        std::fs::create_dir_all(state.join(d).join("sub")).unwrap();
-        std::fs::write(state.join(d).join("sub/junk"), b"junk").unwrap();
-    }
-    assert!(matches!(fx.assemble().unwrap(), Outcome::Unchanged));
-    assert!(!fx.leftovers());
+    let before = files(&fx.kit());
 
-    // kit/ gone mid-swap with an incomplete new tree: the old one comes back.
-    std::fs::rename(fx.kit(), state.join("kit-old")).unwrap();
-    std::fs::create_dir_all(state.join("kit-new")).unwrap();
-    assert!(matches!(fx.assemble().unwrap(), Outcome::Unchanged));
-    assert!(fx.kit().join("KIT.toml").is_file());
+    // A SET.toml that its sums do not list as it is.
+    let v = fx.version("2026-12-03", &[(AGE, b"age tarball")]);
+    std::fs::write(v.join("SET.toml"), b"set = \"other\"\n").unwrap();
+    let err = fx.assemble().err().unwrap().to_string();
+    assert!(err.contains("SET.toml does not match"), "{err}");
+    assert_eq!(files(&fx.kit()), before);
     assert!(!fx.leftovers());
 }
 
@@ -806,7 +846,6 @@ fn sources_never_land_on_reserved_names() {
     assert_eq!(dest("age").unwrap(), "age");
     for bad in [
         "scripts",
-        "extra",
         "KIT.toml",
         "README.txt",
         "SHA256SUMS",

@@ -217,6 +217,24 @@ impl Public<'_> {
         }
     }
 
+    /// Adds `text` to the detail of the set's line in `status/public.json`.
+    fn note(&self, set: &str, text: &str) {
+        tracing::warn!("set {set}: {text}");
+        let file = self.paths.status_file("public");
+        let mut st = status::Status::read(&file);
+        let Some(x) = st.sets.iter_mut().find(|x| x["name"] == set) else {
+            return;
+        };
+        let detail = match x["detail"].as_str() {
+            Some(d) if !d.is_empty() => format!("{d}; {text}"),
+            _ => text.to_string(),
+        };
+        x["detail"] = trunc(&detail, 600).into();
+        if let Err(e) = st.write(&file) {
+            tracing::warn!("status write failed: {e:#}");
+        }
+    }
+
     /// Resolves the set's versioned sources into `by`, once per job. An `unreleased_ok` source
     /// whose repo answers `NoRelease` is left out (cached as no items, see `notes`) while the
     /// newest version in `dir` has nothing from it; once it has, the 404 is a failure, so a
@@ -683,12 +701,26 @@ impl Public<'_> {
         let Some(set) = self.cat.kit.as_ref() else {
             return;
         };
+        let lock = self.paths.lock_file("kit");
         let res = (self.host)()
             .context("find the running binary")
-            .and_then(|bins| kit::assemble(&root.join("preserver"), set, &bins, Timestamp::now()));
+            .and_then(|bins| {
+                kit::assemble(&root.join("preserver"), set, &bins, &lock, Timestamp::now())
+            });
         let e = match res {
-            Ok(kit::Outcome::Assembled) => return tracing::info!("kit: assembled"),
-            Ok(kit::Outcome::Unchanged) => return,
+            Ok(done) => {
+                if done.changed {
+                    tracing::info!("kit: assembled");
+                }
+                if !done.kept.is_empty() {
+                    let note = kit::kept_note(&done.kept);
+                    self.note("kit", &note);
+                    if let Some(e) = job.error.as_mut() {
+                        *e = trunc(&format!("{e}; {note}"), 600);
+                    }
+                }
+                return;
+            }
             Err(e) => e,
         };
         let msg = format!("kit assembly: {e:#}");

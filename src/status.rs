@@ -44,6 +44,16 @@ pub(crate) fn try_lock(file: &Path) -> Result<Option<File>> {
     }
 }
 
+/// Waits for `file`'s exclusive lock; it is held until the returned file is dropped.
+pub(crate) fn lock(file: &Path) -> Result<File> {
+    if let Some(dir) = file.parent() {
+        platform::private_dir_all(dir).with_context(|| dir.display().to_string())?;
+    }
+    platform::private_file(file)
+        .and_then(|f| f.lock().map(|()| f))
+        .with_context(|| file.display().to_string())
+}
+
 /// Whether a running job holds the lock right now.
 #[cfg_attr(
     windows,

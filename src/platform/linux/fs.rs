@@ -135,12 +135,23 @@ pub(crate) fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
     }
 }
 
-/// Opens a file for reading, refusing a symlink as the last component.
-pub(crate) fn open_nofollow(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
-        .open(path)
+/// Removes `rel` under `base`, a file or with `dir` an empty directory. `base` and every
+/// directory on the way are opened with `O_NOFOLLOW`, so a link put in place of one fails
+/// the call instead of sending it elsewhere.
+pub(crate) fn remove_beneath(base: &Path, rel: &str, dir: bool) -> io::Result<()> {
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, openat, unlinkat};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut fd = openat(CWD, base, flags, Mode::empty())?;
+    let (parent, leaf) = rel.rsplit_once('/').unwrap_or(("", rel));
+    for c in parent.split('/').filter(|c| !c.is_empty()) {
+        fd = openat(&fd, c, flags, Mode::empty())?;
+    }
+    let at = if dir {
+        AtFlags::REMOVEDIR
+    } else {
+        AtFlags::empty()
+    };
+    Ok(unlinkat(&fd, leaf, at)?)
 }
 
 /// Opens a regular file for reading: no link as the last component, and a FIFO or device is

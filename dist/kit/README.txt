@@ -22,7 +22,7 @@ What is in the kit
 
   README.txt       this file
   KIT.toml         when the kit was built, from what, and how each part was checked
-  SHA256SUMS       the SHA-256 of every file below, extra/ excepted
+  SHA256SUMS       the SHA-256 of every other file in the kit
   age/             age, the encryption tool the backups use: Linux (amd64, arm64) and Windows
                    (amd64) builds and the source, each with its Sigsum proof (.proof)
   age/sigsum/      trust-policy (the Sigsum logs and witnesses trusted) and the age release
@@ -33,8 +33,11 @@ What is in the kit
                    SHA256SUMS and its ML-DSA-65 signature SHA256SUMS.mldsa65
   preserver/host/  the preserver that built this kit, compiled on that machine
   scripts/         the scripts above; common.sh holds what they share
-  extra/           files someone put here by hand; every new kit keeps them, and moves here
-                   any file found elsewhere in the kit that SHA256SUMS does not list
+
+The kit is rebuilt from scratch whenever its inputs change. Put your own files in kit-extra/,
+next to this kit folder: preserver never changes it and copies it along with the kit. A kit
+folder that holds anything preserver did not write is moved aside whole, as kit-kept-<time>,
+the next time the kit is rebuilt.
 
 A folder preserver/release is missing when no preserver release existed yet; KIT.toml says so
 under "missing".

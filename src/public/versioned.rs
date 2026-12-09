@@ -345,7 +345,15 @@ pub(crate) fn prepare(
         prior_dir = dir.join(newest);
         prior = read_set_file(&prior_dir.join("SET.toml"));
         prior_sums = read_sums(&prior_dir.join("SHA256SUMS"));
-        if prior.plan == plan {
+        // A file deleted from the version (the kit drops an input that no longer matches its
+        // SHA256SUMS) makes the same plan fetch it again.
+        let whole = || {
+            prior
+                .entries
+                .iter()
+                .all(|e| plain_file(&prior_dir, &format!("{}/{}", e.source, e.name)))
+        };
+        if prior.plan == plan && whole() {
             return Ok(Prepared::Unchanged(newest.clone()));
         }
     }
