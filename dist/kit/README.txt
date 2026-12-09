@@ -1,0 +1,117 @@
+preserver recovery kit
+======================
+
+Run the scripts with sh, never directly: the drive may not allow running programs.
+
+  sh kit/scripts/restore.sh FILE DEST           restore one backup (Linux)
+  sh kit/scripts/restore-github.sh DIR DEST     restore every GitHub repo (Linux)
+  sh kit/scripts/install-preserver.sh           install preserver (Linux)
+  kit\scripts\restore.bat FILE DEST             restore one backup (Windows)
+
+Run them from the drive's preserver/ directory, or give the full path to the script. On a copy
+made to a FAT or exFAT drive the kit is one file, kit.tar: extract it first with
+"tar -xf kit.tar" (Linux, or Windows 10 and later) and use the kit/ directory it makes.
+
+Every program the scripts use is first copied into a private directory under
+~/.cache/preserver (Windows: %LOCALAPPDATA%\preserver), checked against SHA256SUMS there, and
+run from that copy. The directory is removed when the script ends.
+
+
+What is in the kit
+------------------
+
+  README.txt       this file
+  KIT.toml         when the kit was built, from what, and how each part was checked
+  SHA256SUMS       the SHA-256 of every file below, extra/ excepted
+  age/             age, the encryption tool the backups use: Linux (amd64, arm64) and Windows
+                   (amd64) builds and the source, each with its Sigsum proof (.proof)
+  age/sigsum/      trust-policy (the Sigsum logs and witnesses trusted) and the age release
+                   signing keys (age-sigsum-key.pub)
+  preserver/release/
+                   preserver release binaries for Linux and Windows, the desktop window
+                   (preserver-gui-*), preserver-install.tar.gz (the installer), the release's
+                   SHA256SUMS and its ML-DSA-65 signature SHA256SUMS.mldsa65
+  preserver/host/  the preserver that built this kit, compiled on that machine
+  scripts/         the scripts above; common.sh holds what they share
+  extra/           files someone put here by hand; every new kit keeps them
+
+A folder preserver/release is missing when no preserver release existed yet; KIT.toml says so
+under "missing".
+
+
+Restoring on Linux
+------------------
+
+Backups are encrypted to a key kept in identity.age, which is locked with the restore password.
+preserver/github-repos-personal/identity.age is that file; the scripts find it from the
+backup you name, the way preserver does.
+
+One backup, a repository snapshot (.bundle.age) or a folder archive (.tar.zst.age):
+
+  sh kit/scripts/restore.sh preserver/local-personal/FOLDER/2026-11/L0.tar.zst.age ~/restored
+
+restore.sh uses the kit's preserver (the release build for this machine, else the host build)
+and runs "preserver restore FILE DEST". A differential archive (D01.tar.zst.age and so on) is
+applied over the L0.tar.zst.age next to it. Repository bundles need git.
+
+If no preserver in the kit runs on the machine, restore.sh falls back to age (one on PATH, else
+the kit's own) and unpacks the backup itself: git for a bundle, zstd and GNU tar for a folder
+archive. Without preserver, files deleted since the month's full archive are not removed.
+
+All GitHub repositories at once, newest snapshot of each, with age and git:
+
+  sh kit/scripts/restore-github.sh preserver/github-repos-personal ~/repos
+
+To install preserver itself (into ~/.local/bin, with its user services):
+
+  sh kit/scripts/install-preserver.sh
+
+Once preserver is installed, "preserver restore FILE DEST" does the same as restore.sh.
+
+
+Restoring on Windows
+--------------------
+
+  kit\scripts\restore.bat D:\preserver\local-personal\FOLDER\2026-11\L0.tar.zst.age C:\restored
+
+restore.bat runs the kit's preserver-x86_64-pc-windows-msvc.exe (else a host build) with
+"restore FILE DEST". If none runs, it unpacks the kit's age for Windows with PowerShell and
+decrypts FILE into DEST; then use "git clone" on a .bundle, or a tar with zstd support on a
+.tar.zst. To install preserver on Windows, extract preserver-install.tar.gz from
+preserver\release next to the binaries and run install.bat there.
+
+
+How the kit is trusted
+----------------------
+
+Nothing enters the kit until preserver has verified it:
+
+  age          the GitHub release digest, and a Sigsum proof: the release file's hash is logged
+               in a public transparency log, signed by the age developers' keys
+               (age-sigsum-key.pub), and cosigned by witnesses under the policy in
+               trust-policy. Both the policy and the keys are compiled into preserver.
+  preserver    the release's SHA256SUMS must carry a valid ML-DSA-65 signature
+  releases     (SHA256SUMS.mldsa65) under the release key compiled into preserver, and each
+               file must match it.
+  host build   compiled on the machine that built the kit; it is not a release and carries no
+               signature.
+
+KIT.toml lists, per part, the version and how it was checked. SHA256SUMS protects the kit at
+rest: the scripts check every program against it before running it, and you can check the whole
+kit with
+
+  cd kit && sha256sum -c SHA256SUMS
+
+The Sigsum proofs can also be checked offline, without preserver, by sigsum-verify (from the
+Sigsum project) with age/sigsum/age-sigsum-key.pub as the submitter keys, age/sigsum/trust-policy
+as the policy, and each .proof next to its file; see sigsum-verify --help for its options.
+
+
+Building age from source
+------------------------
+
+age/age-v*-source.tar.gz includes its dependencies (vendor/), so it builds without a network.
+It needs Go 1.25 or newer; the archive's public/toolchains set may hold one. Extract it, change
+into the directory it makes, and run
+
+  GOTOOLCHAIN=local go build -mod=vendor -trimpath -o . ./cmd/...

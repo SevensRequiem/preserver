@@ -29,6 +29,8 @@ pub(super) struct Env {
     pub(super) rsa: Option<(String, String)>,
     pub(super) metalink: String,
     sigsum: Vec<(&'static str, crate::verify::sigsum::Policy)>,
+    /// The file the kit carries as this host's binary.
+    pub(super) host_bin: PathBuf,
 }
 
 pub(super) const GB: u64 = 1_000_000_000;
@@ -37,6 +39,8 @@ impl Env {
     pub(super) fn new() -> Self {
         let tmp = TempDir::new();
         let paths = paths(tmp.path());
+        let host_bin = tmp.path().join("host-bin");
+        std::fs::write(&host_bin, b"host binary v1\n").unwrap();
         Self {
             store: Store::new(paths.queue.clone()),
             paths,
@@ -50,6 +54,7 @@ impl Env {
             rsa: None,
             metalink: String::new(),
             sigsum: Vec::new(),
+            host_bin,
         }
     }
 
@@ -83,6 +88,12 @@ impl Env {
         let free = move |_: &Path| Ok(free);
         let gh_api = self.srv.url("gh/");
         let release_key = crate::verify::release::tests::public();
+        let host = || {
+            Ok(vec![kit::Bin {
+                name: "preserver-test".into(),
+                path: self.host_bin.clone(),
+            }])
+        };
         f(&Public {
             cat,
             paths: &self.paths,
@@ -107,6 +118,7 @@ impl Env {
             gens: Mutex::new(HashMap::new()),
             walkers: self.walkers,
             metalink: &self.metalink,
+            host: &host,
         })
     }
 
@@ -2097,12 +2109,14 @@ fn the_kit_stays_out_of_select_index_and_list() {
     let index = std::fs::read_to_string(env.paths.mnt.join("preserver/INDEX.html")).unwrap();
     assert!(index.contains("<h2 id=\"demo\">demo</h2>"), "{index}");
     assert!(
-        !index.contains("kit") && !index.contains("Kit inputs"),
+        !index.contains(".state")
+            && !index.contains("Kit inputs")
+            && index.contains("href=\"kit/README.txt\""),
         "{index}"
     );
     index::write(&cat, &env.paths.mnt.join("preserver")).unwrap();
     let index = std::fs::read_to_string(env.paths.mnt.join("preserver/INDEX.html")).unwrap();
-    assert!(!index.contains("kit"), "{index}");
+    assert!(!index.contains("<h2 id=\"kit\">"), "{index}");
     let st = status::Status::read(&env.paths.status_file("public"));
     assert!(st.sets.iter().any(|s| s["name"] == "kit"));
     let list = list_text(&cat, Some(&env.paths.mnt), &st).unwrap();
@@ -2196,4 +2210,53 @@ fn there_is_one_unfinished_kit_job() {
     let jobs = env.store.jobs().unwrap();
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].kind, JobKind::Kit);
+}
+
+#[test]
+fn a_kit_job_assembles_the_kit_and_still_does_when_the_fetch_fails() {
+    let (env, log) = kit_env();
+    let cat = kit_catalog(&env, &log);
+    serve_kit(&env, &log, true, true);
+    let job = sync_kit(&env, &cat);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    let kit = env.paths.mnt.join("preserver/kit");
+    let host = kit.join("preserver/host/preserver-test");
+    assert_eq!(std::fs::read(kit.join("tool/tool-1.tar.gz")).unwrap(), TOOL);
+    assert_eq!(std::fs::read(kit.join("app/app-1.bin")).unwrap(), APP);
+    assert!(kit.join("app/SHA256SUMS.mldsa65").is_file());
+    assert_eq!(std::fs::read(&host).unwrap(), b"host binary v1\n");
+    let kit_toml = std::fs::read_to_string(kit.join("KIT.toml")).unwrap();
+    assert!(kit_toml.contains("hash+sigsum:test"), "{kit_toml}");
+
+    // Unchanged inputs, a new host binary: the fetch half is unchanged, the kit refreshes.
+    std::fs::write(&env.host_bin, b"host binary v2\n").unwrap();
+    let job = sync_kit(&env, &cat);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert_eq!(kit_status(&env)["state"].as_str(), Some("unchanged"));
+    assert_eq!(std::fs::read(&host).unwrap(), b"host binary v2\n");
+
+    // Offline: the job fails with the fetch error, the kit still takes the new host binary
+    // and keeps the fetched files of the last version.
+    env.routes(&[]);
+    std::fs::write(&env.host_bin, b"host binary v3\n").unwrap();
+    let job = sync_kit(&env, &cat);
+    assert_eq!(job.state, JobState::Failed);
+    assert!(!job.error.unwrap().contains("kit assembly"));
+    assert_eq!(std::fs::read(&host).unwrap(), b"host binary v3\n");
+    assert_eq!(std::fs::read(kit.join("tool/tool-1.tar.gz")).unwrap(), TOOL);
+}
+
+#[test]
+fn a_kit_assembly_failure_fails_the_job() {
+    let (env, log) = kit_env();
+    let cat = kit_catalog(&env, &log);
+    serve_kit(&env, &log, true, true);
+    std::fs::remove_file(&env.host_bin).unwrap();
+    let job = sync_kit(&env, &cat);
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.error.unwrap();
+    assert!(err.starts_with("kit assembly: "), "{err}");
+    assert_eq!(kit_status(&env)["state"].as_str(), Some("failed"));
+    // The fetch half published all the same.
+    assert_eq!(version_dirs(&kit_dir(&env)).len(), 1);
 }

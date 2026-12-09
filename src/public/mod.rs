@@ -18,9 +18,9 @@ use crate::net::throttle::Throttle;
 use crate::paths::Paths;
 use crate::queue::bad::{self, Bad};
 use crate::queue::{Job, JobKind, JobState, Lane, Pass, Planned, Store, Work, Worker, runnable};
-use crate::resolve::{GH_API, HF_BASE, Item, NoRelease, Resolver};
+use crate::resolve::{GH_API, HF_BASE, Item, NoRelease, Resolver, url_base};
 use crate::verify::Verifier;
-use crate::{actions, platform, status};
+use crate::{actions, kit, platform, status};
 use anyhow::{Context, Result, bail};
 use gix::protocol::transport::client::blocking_io::http::Http;
 use jiff::{Timestamp, Zoned};
@@ -52,6 +52,8 @@ pub(crate) struct Public<'a> {
     walkers: Walkers,
     /// The Fedora metalink service: the constant in production, a loopback server in tests.
     metalink: &'a str,
+    /// The host binaries the kit carries: the running ones in production.
+    host: &'a (dyn Fn() -> std::io::Result<Vec<kit::Bin>> + Sync),
 }
 
 #[expect(clippy::cast_precision_loss, reason = "a size shown to two decimals")]
@@ -626,6 +628,8 @@ impl Public<'_> {
             self.resolved().remove(&job.id);
         }
         match job.state {
+            // Unchanged, or nothing to fetch: the kit still assembles.
+            JobState::Done if staged.is_none() => {}
             JobState::Done => {
                 let Some(staged) = staged else { return };
                 let mut refused = Vec::new();
@@ -656,18 +660,46 @@ impl Public<'_> {
                     }
                 }
                 bad::record(&base.join(set), refused);
-                if kind == JobKind::Kit {
-                    return;
-                }
-                if let Err(e) = index::write(self.cat, &root.join("preserver")) {
+                if kind != JobKind::Kit
+                    && let Err(e) = index::write(self.cat, &root.join("preserver"))
+                {
                     tracing::warn!("index: {e:#}");
                 }
             }
             JobState::Failed => {
                 self.record(set, "failed", "", job.error.as_deref().unwrap_or_default());
             }
-            _ => {}
+            _ => return,
         }
+        if kind == JobKind::Kit {
+            self.assemble_kit(job, root);
+        }
+    }
+
+    /// Rebuilds `kit/` after the fetch half, from the newest verified inputs. A failed fetch
+    /// (offline, rate limit, a refused file) still assembles, so new scripts and a new host
+    /// binary land; the job keeps the fetch error.
+    fn assemble_kit(&self, job: &mut Job, root: &Path) {
+        let Some(set) = self.cat.kit.as_ref() else {
+            return;
+        };
+        let res = (self.host)()
+            .context("find the running binary")
+            .and_then(|bins| kit::assemble(&root.join("preserver"), set, &bins, Timestamp::now()));
+        let e = match res {
+            Ok(kit::Outcome::Assembled) => return tracing::info!("kit: assembled"),
+            Ok(kit::Outcome::Unchanged) => return,
+            Err(e) => e,
+        };
+        let msg = format!("kit assembly: {e:#}");
+        tracing::warn!("{msg}");
+        let msg = match job.error.take() {
+            Some(fetch) if job.state == JobState::Failed => format!("{fetch}; {msg}"),
+            _ => msg,
+        };
+        self.record("kit", "failed", "", &msg);
+        job.state = JobState::Failed;
+        job.error = Some(trunc(&msg, 600));
     }
 
     /// Settles a Mirror job. A repo mirror whose files all landed is committed; in every
@@ -798,6 +830,7 @@ impl Public<'_> {
             writeln!(w, "   would skip: {e:#}")?;
         }
         let mut total = 0;
+        let mut fetched = Vec::new();
         for src in &set.sources {
             if !src.on() {
                 writeln!(w, "   {:<22} disabled: {}", src.name, src.todo)?;
@@ -848,6 +881,17 @@ impl Public<'_> {
                 }
             };
             for it in items {
+                for u in [
+                    Some(&it.url),
+                    it.sig_url.as_ref(),
+                    it.sums_url.as_ref(),
+                    it.sums_sig_url.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    fetched.push((src.name.clone(), url_base(u).to_string()));
+                }
                 let size = it.size.or_else(|| self.resolver.head_size(&it.url));
                 total += size.unwrap_or(0);
                 writeln!(
@@ -861,6 +905,29 @@ impl Public<'_> {
             }
         }
         writeln!(w, "   measured total {}", gb(total))?;
+        if kit {
+            self.dry_layout(set, root, &fetched, w)?;
+        }
+        Ok(())
+    }
+
+    /// The kit tree an assembly from the resolved files would build.
+    fn dry_layout(
+        &self,
+        set: &Set,
+        root: Option<&Path>,
+        fetched: &[(String, String)],
+        w: &mut dyn Write,
+    ) -> Result<()> {
+        let at = root.map_or_else(
+            || "<archive>/kit/".to_string(),
+            |r| format!("{}/", r.join("preserver/kit").display()),
+        );
+        writeln!(w, "   would assemble {at}")?;
+        let bins = (self.host)().context("find the running binary")?;
+        for line in kit::layout(set, fetched, &bins)? {
+            writeln!(w, "     {line}")?;
+        }
         Ok(())
     }
 }
@@ -1023,6 +1090,7 @@ fn public<'a>(cat: &'a Catalog, paths: &'a Paths, cfg: &Config, dl: &'a Download
         gens: Mutex::new(HashMap::new()),
         walkers: WALKERS,
         metalink: mirror::FEDORA_METALINK,
+        host: &kit::running,
     }
 }
 
@@ -1269,7 +1337,7 @@ fn foreground_work(
 }
 
 /// `preserver kit [--dry-run] [--foreground]`: fetches the recovery kit's inputs into
-/// `<archive>/.state/kit/<version>/`.
+/// `<archive>/.state/kit/<version>/` and assembles `<archive>/kit/` from them.
 pub(crate) fn run_kit(paths: &mut Paths, cfg: &Config, dry: bool, foreground: bool) -> Result<()> {
     let cat = Catalog::embedded()?;
     let kit = cat.kit.as_ref().context("the catalog has no [kit]")?;

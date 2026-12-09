@@ -270,6 +270,72 @@ fn kit_goes_as_a_tar_on_exfat() {
 }
 
 #[test]
+fn an_assembled_kit_copies_whole_as_a_tree_and_as_a_tar() {
+    let f = Fake::new();
+    let archive = f.primary().join("preserver");
+    std::fs::remove_dir_all(archive.join("kit")).unwrap();
+    let host = f.tmp.path().join("host");
+    write(&host, b"host binary");
+    let set: crate::catalog::Set =
+        toml::from_str("name = \"kit\"\ntitle = \"Kit\"\npriority = 0\nestimate = 0.1\nkeep = 1\n")
+            .unwrap();
+    let bins = [crate::kit::Bin {
+        name: "preserver-test".into(),
+        path: host,
+    }];
+    crate::kit::assemble(&archive, &set, &bins, jiff::Timestamp::now()).unwrap();
+    write(&archive.join("kit/extra/notes.txt"), b"mine");
+    let want: Vec<(String, Vec<u8>)> = [
+        "KIT.toml",
+        "SHA256SUMS",
+        "extra/notes.txt",
+        "scripts/restore.sh",
+    ]
+    .iter()
+    .map(|r| {
+        (
+            (*r).to_string(),
+            std::fs::read(archive.join("kit").join(r)).unwrap(),
+        )
+    })
+    .collect();
+
+    let job = f.copy(&["kit"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    for (rel, bytes) in &want {
+        assert_eq!(
+            &std::fs::read(f.dst().join("kit").join(rel)).unwrap(),
+            bytes,
+            "{rel}"
+        );
+    }
+
+    let f = Fake::new();
+    let archive = f.primary().join("preserver");
+    std::fs::remove_dir_all(archive.join("kit")).unwrap();
+    crate::kit::assemble(&archive, &set, &bins, jiff::Timestamp::now()).unwrap();
+    write(&archive.join("kit/extra/notes.txt"), b"mine");
+    *f.fstype.lock().unwrap() = "exfat".into();
+    let job = f.copy(&["kit"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    let mut tar = tar::Archive::new(std::fs::File::open(f.dst().join("kit.tar")).unwrap());
+    let mut seen = Vec::new();
+    for e in tar.entries().unwrap() {
+        let mut e = e.unwrap();
+        let path = e.path().unwrap().display().to_string();
+        if path == "kit/extra/notes.txt" {
+            let mut s = Vec::new();
+            std::io::Read::read_to_end(&mut e, &mut s).unwrap();
+            assert_eq!(s, b"mine");
+        }
+        seen.push(path);
+    }
+    for (rel, _) in &want {
+        assert!(seen.contains(&format!("kit/{rel}")), "{rel}: {seen:?}");
+    }
+}
+
+#[test]
 fn fat32_skips_files_over_4_gib_and_says_so() {
     let f = Fake::new();
     *f.fstype.lock().unwrap() = "vfat".into();

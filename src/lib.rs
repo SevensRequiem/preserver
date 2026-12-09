@@ -10,6 +10,7 @@ mod git;
 #[cfg(feature = "gui")]
 pub mod gui;
 mod keys;
+mod kit;
 #[expect(
     dead_code,
     reason = "the generation state machine and the walkers use it, later phase 3 steps"

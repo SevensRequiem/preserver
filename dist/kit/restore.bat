@@ -1,0 +1,129 @@
+@echo off
+rem Restores one preserver backup on Windows without preserver installed. Uses the kit's
+rem preserver.exe (the release build, else this host's build), copied into a private run
+rem directory and checked against the kit's SHA256SUMS there; without one, the kit's age.exe
+rem decrypts the file, which then needs git (a .bundle) or tar with zstd (a .tar.zst).
+rem Run it as: kit\scripts\restore.bat FILE DEST
+setlocal EnableExtensions DisableDelayedExpansion
+if "%~2"=="" (
+  echo usage: restore.bat FILE DEST
+  echo   FILE is a .bundle.age or .tar.zst.age on the drive; identity.age is found above it
+  exit /b 2
+)
+set "FILE=%~f1"
+set "DEST=%~f2"
+for %%k in ("%~dp0..") do set "KIT=%%~fk"
+if not exist "%FILE%" (
+  echo "%FILE%": no such file
+  exit /b 1
+)
+if not defined LOCALAPPDATA (
+  echo LOCALAPPDATA is not set
+  exit /b 1
+)
+if not exist "%LOCALAPPDATA%\preserver" mkdir "%LOCALAPPDATA%\preserver" || exit /b 1
+:mkrun
+set "RUN=%LOCALAPPDATA%\preserver\kit-run.%RANDOM%%RANDOM%"
+if exist "%RUN%" goto mkrun
+mkdir "%RUN%" || exit /b 1
+
+set "BIN="
+call :try "preserver/release/preserver-x86_64-pc-windows-msvc.exe"
+if not defined BIN for %%h in ("%KIT%\preserver\host\preserver-*-pc-windows-*.exe") do (
+  if not defined BIN call :try "preserver/host/%%~nxh"
+)
+if defined BIN (
+  echo using the kit's %BIN%
+  "%RUN%\preserver.exe" restore -- "%FILE%" "%DEST%"
+  goto done
+)
+
+echo no preserver in the kit runs here; falling back to age
+set "AGE="
+for %%z in ("%KIT%\age\age-v*-windows-amd64.zip") do set "AGE=%%~nxz"
+if not defined AGE (
+  echo the kit has no age for Windows
+  set "RC=1"
+  goto cleanup
+)
+call :fetch "age/%AGE%" "%RUN%\age.zip" || (
+  set "RC=1"
+  goto cleanup
+)
+set "PS_ZIP=%RUN%\age.zip"
+set "PS_OUT=%RUN%"
+powershell -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath $env:PS_ZIP -DestinationPath $env:PS_OUT -Force" || (
+  set "RC=1"
+  goto cleanup
+)
+set "ID="
+for %%d in ("%FILE%\..") do call :findid "%%~fd"
+if not defined ID (
+  echo no identity.age found above "%FILE%"
+  set "RC=1"
+  goto cleanup
+)
+if not exist "%DEST%" mkdir "%DEST%" || (
+  set "RC=1"
+  goto cleanup
+)
+for %%n in ("%FILE%") do set "OUT=%DEST%\%%~nn"
+echo age asks for the restore password of "%ID%"
+"%RUN%\age\age.exe" -d -i "%ID%" -o "%OUT%" -- "%FILE%" || (
+  set "RC=1"
+  goto cleanup
+)
+echo decrypted to "%OUT%"
+echo   a .bundle: git clone "%OUT%" DIR
+echo   a .tar.zst: tar -xf "%OUT%" -C DIR  (needs a tar with zstd; a Dnn goes over its month's L0)
+
+:done
+set "RC=%ERRORLEVEL%"
+:cleanup
+rd /s /q "%RUN%" 2>nul
+exit /b %RC%
+
+rem try REL: copies kit\REL into the run dir as preserver.exe, checks it, and runs --version.
+:try
+set "R=%~1"
+if not exist "%KIT%\%R:/=\%" exit /b 1
+call :fetch "%~1" "%RUN%\preserver.exe" || exit /b 1
+"%RUN%\preserver.exe" --version >nul 2>&1 || (
+  echo %~1: cannot run here, trying the next
+  del /q "%RUN%\preserver.exe"
+  exit /b 1
+)
+set "BIN=%~1"
+exit /b 0
+
+rem fetch REL OUT: copies kit\REL to OUT and checks the copy against the kit's SHA256SUMS.
+:fetch
+set "WANT="
+set "GOT="
+set "R=%~1"
+for /f "tokens=1,2" %%a in ('findstr /l /c:"  %~1" "%KIT%\SHA256SUMS"') do if "%%b"=="%~1" if not defined WANT set "WANT=%%a"
+if not defined WANT (
+  echo %~1: not listed in the kit's SHA256SUMS
+  exit /b 1
+)
+copy /y /b "%KIT%\%R:/=\%" "%~2" >nul || exit /b 1
+for /f "skip=1 delims=" %%h in ('certutil -hashfile "%~2" SHA256') do if not defined GOT set "GOT=%%h"
+set "GOT=%GOT: =%"
+if /i not "%GOT%"=="%WANT%" (
+  echo %~1: does not match the kit's SHA256SUMS, refused ^(damaged or altered drive^)
+  del /q "%~2"
+  exit /b 1
+)
+exit /b 0
+
+rem findid DIR: the identity.age stored with a backup, up to four levels above it.
+:findid
+set "D=%~f1"
+for /l %%i in (1,1,4) do call :findid1
+exit /b 0
+:findid1
+if defined ID exit /b 0
+if exist "%D%\identity.age" set "ID=%D%\identity.age"
+if not defined ID if exist "%D%\github-repos-personal\identity.age" set "ID=%D%\github-repos-personal\identity.age"
+for %%p in ("%D%\..") do set "D=%%~fp"
+exit /b 0

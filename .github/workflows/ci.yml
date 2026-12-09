@@ -30,7 +30,10 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --features gui
       - run: bash tests/install-sh.sh
-      - run: shellcheck install.sh tests/install-sh.sh
+      - run: shellcheck install.sh tests/install-sh.sh tests/kit-scripts.sh
+      - run: shellcheck -s sh -P SCRIPTDIR -x dist/kit/common.sh dist/kit/restore.sh dist/kit/restore-github.sh dist/kit/install-preserver.sh
+      - run: sudo apt-get install -y --no-install-recommends age zstd
+      - run: bash tests/kit-scripts.sh
 
   deny:
     runs-on: ubuntu-24.04
