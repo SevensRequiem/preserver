@@ -1,5 +1,13 @@
 //! Decides whether a downloaded file may become visible, and says how it was trusted.
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "tools/sign-sums builds this file too and is the only caller of sign outside tests"
+    )
+)]
+mod mldsa;
 pub(crate) mod pgp;
 pub(crate) mod release;
 pub(crate) mod sigsum;

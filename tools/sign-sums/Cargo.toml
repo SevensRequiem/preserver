@@ -1,0 +1,15 @@
+[package]
+name = "sign-sums"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# The release seed passes through this binary, so its tree runs no code at build time but
+# num-traits' build script (an autocfg probe of rustc); release.yml checks that before it lets
+# the binary near the secret.
+[dependencies]
+base64ct = "=1.8.3"
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["zeroize"] }
+zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }

@@ -1,14 +1,14 @@
-//! preserver's own releases: CI signs each release's `SHA256SUMS` with ML-DSA-65 and a source
-//! with `sums_sig = "mldsa65"` trusts those sums only under the compiled-in key
-//! (`keys::RELEASE`). The secret is the 32-byte FIPS 204 seed, base64 (padded).
+//! preserver's own releases: CI signs each release's `SHA256SUMS` with ML-DSA-65
+//! (`tools/sign-sums`) and a source with `sums_sig = "mldsa65"` trusts those sums only under the
+//! compiled-in key (`keys::RELEASE`). The secret is the 32-byte FIPS 204 seed, base64 (padded).
 
+use super::mldsa;
 use crate::catalog::Catalog;
 use crate::paths::Paths;
 use crate::resolve::hex;
-use crate::{crypt, keys, platform};
+use crate::{crypt, platform};
 use anyhow::{Context, Result, anyhow, bail};
 use base64ct::{Base64, Encoding};
-use ml_dsa::{EncodedVerifyingKey, ExpandedSigningKey, MlDsa65, Seed, Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Write;
@@ -16,8 +16,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use zeroize::Zeroizing;
 
-/// FIPS 204 context string: no signature made for another purpose verifies as a release's.
-const CONTEXT: &[u8] = b"preserver-release-v1";
 /// The GitHub Actions secret release.yml signs with.
 const SECRET: &str = "PRESERVER_RELEASE_KEY";
 const PUB_FILE: &str = "preserver-release.mldsa65.pub";
@@ -25,48 +23,7 @@ const PUB_FILE: &str = "preserver-release.mldsa65.pub";
 /// Checks `sig` over the exact bytes of `sums` under `key`, an encoded public key. An empty
 /// key is a build without one, and fails closed.
 pub(crate) fn verify(key: &[u8], sums: &[u8], sig: &[u8]) -> Result<()> {
-    if key.is_empty() {
-        bail!("no release key compiled in");
-    }
-    let key = EncodedVerifyingKey::<MlDsa65>::try_from(key)
-        .map_err(|_| anyhow!("the compiled-in release key is not an ML-DSA-65 public key"))?;
-    let sig = Signature::<MlDsa65>::try_from(sig)
-        .map_err(|_| anyhow!("bad signature: not an ML-DSA-65 signature"))?;
-    if !VerifyingKey::<MlDsa65>::decode(&key).verify_with_context(sums, CONTEXT, &sig) {
-        bail!("bad signature: not made by the release key");
-    }
-    Ok(())
-}
-
-fn signing_key(secret: &str) -> Result<ExpandedSigningKey<MlDsa65>> {
-    let mut seed = Zeroizing::new(Seed::default());
-    let n = Base64::decode(secret.trim(), seed.as_mut_slice())
-        .map_err(|_| anyhow!("{SECRET} is not a base64 32-byte seed"))?
-        .len();
-    if n != seed.len() {
-        bail!("{SECRET} is not a base64 32-byte seed");
-    }
-    Ok(ExpandedSigningKey::from_seed(&seed))
-}
-
-/// The signature over `sums`, refused unless it verifies under `key`, since a release no
-/// kit trusts is a failed release.
-fn sign(key: &[u8], secret: &str, sums: &[u8]) -> Result<Vec<u8>> {
-    let sig = signing_key(secret)?
-        .sign_deterministic(sums, CONTEXT)
-        .map_err(|_| anyhow!("ML-DSA-65 signing failed"))?
-        .encode()
-        .to_vec();
-    verify(key, sums, &sig).context("the signature does not verify under keys/release")?;
-    Ok(sig)
-}
-
-/// For `examples/sign-sums.rs`: the signature over `sums` under the compiled-in key.
-///
-/// # Errors
-/// A malformed secret, or one that does not belong to `keys/release/`.
-pub fn sign_sums(secret: &str, sums: &[u8]) -> Result<Vec<u8>> {
-    sign(keys::RELEASE, secret, sums)
+    mldsa::verify(key, sums, sig).map_err(|e| anyhow!(e))
 }
 
 /// For `examples/release-key.rs`: makes the release key from `seed`, backs the secret up to
@@ -103,7 +60,10 @@ fn setup(keys_dir: &Path, cfg: &Path, gh: &Path, repo: &str, seed: &[u8; 32]) ->
     }
     let recipients = crypt::read_recipients(&cfg.join("personal/recipient.txt"))?;
     let secret = Zeroizing::new(Base64::encode_string(seed));
-    let public = signing_key(&secret)?.verifying_key().encode();
+    let public = mldsa::signing_key(&secret)
+        .map_err(|e| anyhow!(e))?
+        .verifying_key()
+        .encode();
 
     let mut w = crypt::encrypt(&recipients, Vec::new())?;
     w.write_all(secret.as_bytes())?;
@@ -155,7 +115,10 @@ fn gh_secret_set(gh: &Path, repo: &str, secret: &[u8]) -> Result<()> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::keys;
     use crate::testutil::TempDir;
+    use ml_dsa::{EncodedVerifyingKey, MlDsa65};
+    use mldsa::{sign, signing_key};
 
     pub(crate) const SEED: [u8; 32] = [7; 32];
 
@@ -171,7 +134,7 @@ pub(crate) mod tests {
             .to_vec()
     }
 
-    /// A signature by the test key, made the way `sign_sums` makes release.yml's.
+    /// A signature by the test key, made the way `tools/sign-sums` makes release.yml's.
     pub(crate) fn signed(sums: &[u8]) -> Vec<u8> {
         sign(&public(), &secret(), sums).unwrap()
     }
@@ -207,7 +170,7 @@ pub(crate) mod tests {
         assert!(verify(&other, SUMS, &sig).is_err(), "another key");
         let e = sign(&other, &secret(), SUMS).unwrap_err();
         assert_eq!(
-            format!("{e:#}"),
+            e,
             "the signature does not verify under keys/release: bad signature: not made by the release key",
             "a CI secret that does not match keys/release fails the release"
         );
@@ -227,9 +190,9 @@ pub(crate) mod tests {
         let e = verify(&[], SUMS, &signed(SUMS)).unwrap_err();
         assert_eq!(e.to_string(), "no release key compiled in");
         if keys::RELEASE.is_empty() {
-            let e = sign_sums(&secret(), SUMS).unwrap_err();
+            let e = sign(keys::RELEASE, &secret(), SUMS).unwrap_err();
             assert_eq!(
-                format!("{e:#}"),
+                e,
                 "the signature does not verify under keys/release: no release key compiled in"
             );
         }

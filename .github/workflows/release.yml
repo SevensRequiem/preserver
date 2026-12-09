@@ -93,12 +93,40 @@ jobs:
           path: dist-out/*
           if-no-files-found: error
 
-  publish:
-    needs: build
+  # The release seed never shares a runner with compiled third-party code, and never with the
+  # token that can publish: the signer is built here from a tree that runs no code at build time
+  # but num-traits' autocfg probe, the sign job only runs that binary, and publish holds the
+  # write token but no secret.
+  signer:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    permissions:
-      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install --profile minimal
+      - run: cargo build --release --locked -p sign-sums
+      - name: Nothing else ran at build time
+        run: |
+          scripts=$(find target/release/build -mindepth 1 -maxdepth 1 ! -name 'num-traits-*' 2>/dev/null)
+          macros=$(find target/release/deps -name '*.so')
+          if [ -n "$scripts$macros" ]; then
+            printf 'sign-sums pulled in a build script or proc-macro:\n%s\n%s\n' "$scripts" "$macros" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sign-sums
+          path: target/release/sign-sums
+          if-no-files-found: error
+
+  sign:
+    needs: [build, signer]
+    runs-on: ubuntu-24.04
+    # Keep PRESERVER_RELEASE_KEY in this environment, limited to v* tags with a required
+    # reviewer, so no other job or ref can read it.
+    environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,29 +134,45 @@ jobs:
           path: src
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: preserver-*
           path: dist-out
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sign-sums
+          path: signer
       - name: Installer bundle
         run: tar -C src -czf dist-out/preserver-install.tar.gz install.sh install.bat dist
       - name: Checksums
         working-directory: dist-out
         run: sha256sum preserver-* > SHA256SUMS
-      - name: Toolchain from rust-toolchain.toml
-        working-directory: src
-        run: rustup toolchain install --profile minimal
-      - name: Build the signer
-        working-directory: src
-        run: cargo build --locked --example sign-sums
-      # The secret reaches this step only, not the build; sign-sums fails unless the
-      # signature verifies under the key compiled in from keys/release.
+      # The seed goes to the signer on stdin and stays out of its environment. It fails unless
+      # the signature verifies under the key compiled in from keys/release.
       - name: Sign the checksums
         working-directory: dist-out
         env:
           PRESERVER_RELEASE_KEY: ${{ secrets.PRESERVER_RELEASE_KEY }}
         run: |
           [ -n "$PRESERVER_RELEASE_KEY" ] || { echo "the PRESERVER_RELEASE_KEY secret is not set" >&2; exit 1; }
-          ../src/target/debug/examples/sign-sums
+          chmod 700 ../signer/sign-sums
+          printf '%s' "$PRESERVER_RELEASE_KEY" | env -u PRESERVER_RELEASE_KEY ../signer/sign-sums
           test -s SHA256SUMS.mldsa65
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist-out/*
+          if-no-files-found: error
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist-out
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
