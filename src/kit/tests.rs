@@ -327,6 +327,121 @@ fn extra_survives_every_assembly() {
 }
 
 #[test]
+fn a_kit_that_disagrees_with_its_sums_is_assembled_again_with_equal_inputs() {
+    let fx = Fx::new();
+    fx.full_version();
+    fx.assemble().unwrap();
+    let readme = fx.kit().join("README.txt");
+    let want = std::fs::read(&readme).unwrap();
+    std::fs::write(&readme, b"edited by hand").unwrap();
+    assert!(matches!(fx.assemble().unwrap(), Outcome::Assembled));
+    assert_eq!(std::fs::read(&readme).unwrap(), want);
+    assert_sums(&fx.kit());
+    assert!(matches!(fx.assemble().unwrap(), Outcome::Unchanged));
+}
+
+/// An assembly that runs `at` on its `n`th tick: the first is after `carry` read the old tree,
+/// the last (the third with an exchange, the fourth without) right before the old tree goes.
+fn assemble_ticking(fx: &Fx, exch: bool, at: usize, f: &dyn Fn()) -> Result<Outcome> {
+    let mut calls = 0;
+    assemble_with(
+        &fx.archive(),
+        &set(),
+        &fx.bins(),
+        Timestamp::now(),
+        exch,
+        &mut || {
+            calls += 1;
+            if calls == at {
+                f();
+            }
+            Ok(())
+        },
+    )
+}
+
+#[test]
+fn files_added_while_the_kit_is_assembled_are_kept() {
+    for exch in [true, false] {
+        let fx = Fx::new();
+        fx.full_version();
+        fx.assemble().unwrap();
+        let kit = fx.kit();
+        std::fs::create_dir_all(kit.join("extra")).unwrap();
+        std::fs::write(kit.join("extra/x.txt"), b"x v1").unwrap();
+        fx.host(b"host v2");
+        assemble_ticking(&fx, exch, 1, &|| {
+            std::fs::create_dir_all(kit.join("extra/late")).unwrap();
+            std::fs::write(kit.join("extra/late/notes.tar"), b"moved in").unwrap();
+            std::fs::write(kit.join("stray.txt"), b"stray").unwrap();
+            // Saved by an editor that writes a new file and renames it over the old one.
+            std::fs::write(kit.join("extra/x.new"), b"x v2").unwrap();
+            std::fs::rename(kit.join("extra/x.new"), kit.join("extra/x.txt")).unwrap();
+        })
+        .unwrap();
+        for (rel, data) in [
+            ("late/notes.tar", &b"moved in"[..]),
+            ("stray.txt", b"stray"),
+            ("x.txt", b"x v1"),
+            ("x.txt.kept", b"x v2"),
+        ] {
+            assert_eq!(
+                std::fs::read(kit.join("extra").join(rel)).unwrap(),
+                data,
+                "exch {exch}: {rel}"
+            );
+        }
+        assert!(!kit.join("stray.txt").exists());
+        assert_sums(&kit);
+        assert!(!fx.leftovers(), "exch {exch}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_old_kit_whose_files_cannot_be_moved_is_kept_whole() {
+    use std::os::unix::fs::PermissionsExt;
+    for exch in [true, false] {
+        let fx = Fx::new();
+        fx.full_version();
+        fx.assemble().unwrap();
+        let (kit, state) = (fx.kit(), fx.archive().join(".state"));
+        std::fs::create_dir_all(kit.join("extra")).unwrap();
+        fx.host(b"host v2");
+        let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+        let (last, aside) = if exch {
+            (3, state.join("kit-new"))
+        } else {
+            (4, state.join("kit-old"))
+        };
+        // A shell still inside the old extra/ writes there; the new one refuses the move.
+        let r = assemble_ticking(&fx, exch, last, &|| {
+            std::fs::write(aside.join("extra/late.txt"), b"late").unwrap();
+            mode(&kit.join("extra"), 0o555).unwrap();
+        });
+        let refused = File::create_new(kit.join("extra/probe")).is_err();
+        mode(&kit.join("extra"), 0o755).unwrap();
+        if !refused {
+            continue; // root ignores the mode
+        }
+        let err = format!("{:#}", r.err().unwrap());
+        assert!(err.contains("the old kit is kept at"), "{err}");
+        let kept: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("kit-kept-"))
+            .collect();
+        assert_eq!(kept.len(), 1, "exch {exch}");
+        assert_eq!(
+            std::fs::read(kept[0].path().join("extra/late.txt")).unwrap(),
+            b"late"
+        );
+        assert!(!fx.leftovers(), "exch {exch}");
+        assert_sums(&kit);
+    }
+}
+
+#[test]
 fn files_a_person_adds_to_a_generated_kit_move_to_extra() {
     let fx = Fx::new();
     fx.full_version();

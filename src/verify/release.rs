@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 
 /// The GitHub Actions secret release.yml signs with.
 const SECRET: &str = "PRESERVER_RELEASE_KEY";
+const ENVIRONMENT: &str = "release";
 const PUB_FILE: &str = "preserver-release.mldsa65.pub";
 
 /// Checks `sig` over the exact bytes of `sums` under `key`, an encoded public key. An empty
@@ -95,10 +96,20 @@ fn setup(keys_dir: &Path, cfg: &Path, gh: &Path, repo: &str, seed: &[u8; 32]) ->
     })
 }
 
-/// The secret goes to gh on stdin only: never in its argv, its environment or a file.
+/// The secret goes to gh on stdin only: never in its argv, its environment or a file. It is an
+/// environment secret of `release`, the environment only release.yml's sign job runs in; a
+/// repository secret any job on any ref could read.
 fn gh_secret_set(gh: &Path, repo: &str, secret: &[u8]) -> Result<()> {
     let mut child = Command::new(gh)
-        .args(["secret", "set", SECRET, "--repo", repo])
+        .args([
+            "secret",
+            "set",
+            SECRET,
+            "--env",
+            ENVIRONMENT,
+            "--repo",
+            repo,
+        ])
         .stdin(Stdio::piped())
         .spawn()
         .with_context(|| format!("running {}", gh.display()))?;
@@ -107,7 +118,9 @@ fn gh_secret_set(gh: &Path, repo: &str, secret: &[u8]) -> Result<()> {
     drop(stdin);
     let status = child.wait()?;
     if !status.success() {
-        bail!("gh secret set {SECRET} failed ({status})");
+        bail!(
+            "gh secret set {SECRET} --env {ENVIRONMENT} failed ({status}); the {ENVIRONMENT} environment must exist in the repository's settings"
+        );
     }
     wrote.context("writing the secret to gh")
 }
@@ -258,7 +271,7 @@ pub(crate) mod tests {
         assert_eq!(recorded(&gh, "stdin"), s);
         assert_eq!(
             recorded(&gh, "args"),
-            "secret\nset\nPRESERVER_RELEASE_KEY\n--repo\no/r\n"
+            "secret\nset\nPRESERVER_RELEASE_KEY\n--env\nrelease\n--repo\no/r\n"
         );
         assert!(!recorded(&gh, "env").contains(&s));
     }

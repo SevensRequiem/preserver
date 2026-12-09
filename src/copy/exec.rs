@@ -472,39 +472,90 @@ pub(crate) enum KitKind {
 /// so a copy across a swap could pair the old `SHA256SUMS` with new binaries, which the kit's
 /// scripts then refuse. `Vanished` makes the job plan again. A kit without `SHA256SUMS` (made by
 /// hand) has nothing to agree with.
-fn one_generation(src: &Path, copied: &HashMap<&str, String>) -> Result<()> {
-    let Some(want) = copied.get("SHA256SUMS") else {
-        return Ok(());
-    };
+///
+/// A copied file that disagrees is a torn copy only if the primary agrees with itself now; a
+/// primary whose file still disagrees with an unchanged `SHA256SUMS` was edited or rotted, and
+/// planning again would only fail the same way. With `copied` None nothing was copied yet: the
+/// primary is checked alone, before an in-place copy deletes the target's working kit.
+fn one_generation(src: &Path, copied: Option<&HashMap<&str, String>>) -> Result<()> {
+    let path = src.join("SHA256SUMS");
     let again = |what: &str| anyhow!(Vanished(format!("kit/{what} as kit/SHA256SUMS lists it")));
-    let sums = read_meta(&src.join("SHA256SUMS")).map_err(|_| again("SHA256SUMS"))?;
-    if hex(&Sha256::digest(&sums)) != *want {
-        return Err(again("SHA256SUMS"));
-    }
-    let text = std::str::from_utf8(&sums).map_err(|_| again("SHA256SUMS"))?;
-    for line in text.lines() {
-        let Some((h, rel)) = line.split_once("  ") else {
-            return Err(again("SHA256SUMS"));
-        };
-        if copied.get(rel).is_none_or(|got| got != h) {
-            return Err(again(rel));
+    let read = || read_meta(&path).map(|b| (hex(&Sha256::digest(&b)), b));
+    let (want, sums) = match copied {
+        Some(c) => {
+            let Some(want) = c.get("SHA256SUMS") else {
+                return Ok(());
+            };
+            let (now, sums) = read().map_err(|_| again("SHA256SUMS"))?;
+            if now != *want {
+                return Err(again("SHA256SUMS"));
+            }
+            (now, sums)
         }
+        None => match read() {
+            Ok(r) => r,
+            Err(_) => return Ok(()),
+        },
+    };
+    let damaged = |why: &str| {
+        anyhow!(
+            "the primary's {why}: its kit is damaged or was edited by hand; run 'preserver kit' to assemble it again"
+        )
+    };
+    let text = std::str::from_utf8(&sums).map_err(|_| damaged("kit/SHA256SUMS is not text"))?;
+    for line in text.lines() {
+        let Some((h, rel)) = line.split_once("  ").filter(|(_, rel)| safe_rel(rel)) else {
+            return Err(damaged(
+                "kit/SHA256SUMS has a line that is not '<sha256>  <path>'",
+            ));
+        };
+        if copied.and_then(|c| c.get(rel)).is_some_and(|got| got == h) {
+            continue;
+        }
+        if hash_file(&src.join(rel)).is_ok_and(|now| now == h) {
+            if copied.is_some() {
+                return Err(again(rel));
+            }
+            continue;
+        }
+        if read().map(|(now, _)| now).ok().as_ref() != Some(&want) {
+            return Err(again("SHA256SUMS"));
+        }
+        return Err(damaged(&format!(
+            "kit/{rel} does not match its line in kit/SHA256SUMS"
+        )));
     }
     Ok(())
 }
 
-/// Hashes what a reader passes on.
+/// Hashes and counts what a reader passes on.
 struct HashRead<R> {
     r: R,
     h: Sha256,
+    n: u64,
 }
 
 impl<R: Read> Read for HashRead<R> {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         let n = self.r.read(b)?;
         self.h.update(&b[..n]);
+        self.n += n as u64;
         Ok(n)
     }
+}
+
+/// Appends exactly the size `hd` holds, the file's at open. tar copies to EOF and pads on what
+/// it read, so a file that grew or shrank since would leave data its header does not cover and
+/// every later entry misparsed; false then, and the archive is thrown away.
+fn append_exact<W: Write, R: Read>(
+    tar: &mut tar::Builder<W>,
+    hd: &mut tar::Header,
+    name: &str,
+    r: &mut HashRead<R>,
+) -> io::Result<bool> {
+    let size = hd.size()?;
+    tar.append_data(hd, name, (&mut *r).take(size))?;
+    Ok(r.n == size && r.r.read(&mut [0u8; 1])? == 0)
 }
 
 /// The kit as one `kit.tar`, hashed while it is written and read back against that hash.
@@ -533,6 +584,7 @@ pub(crate) fn copy_kit_tar(
     }
     let dst = archive.join("kit.tar");
     if in_place {
+        one_generation(src, None)?;
         remove_if_there(&dst)?;
     }
     let tmp = copying(&dst);
@@ -553,7 +605,21 @@ pub(crate) fn copy_kit_tar(
             let name = format!("kit/{rel}");
             let path = src.join(rel);
             match kind {
-                KitKind::Dir => tar.append_dir(&name, &path)?,
+                // What append_dir writes, but a directory an assembly swap took away since the
+                // scan makes the job plan again.
+                KitKind::Dir => {
+                    let m = match std::fs::symlink_metadata(&path) {
+                        Ok(m) if m.is_dir() => m,
+                        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                            return Err(e).with_context(|| path.display().to_string());
+                        }
+                        _ => return Err(anyhow!(Vanished(path.display().to_string()))),
+                    };
+                    let mut hd = tar::Header::new_gnu();
+                    hd.set_metadata(&m);
+                    tar.append_data(&mut hd, &name, io::empty())
+                        .with_context(|| path.display().to_string())?;
+                }
                 KitKind::File(_) => {
                     let f = platform::open_nofollow(&path)
                         .map_err(|_| anyhow!(Vanished(path.display().to_string())))?;
@@ -563,9 +629,16 @@ pub(crate) fn copy_kit_tar(
                     let mut r = HashRead {
                         r: f,
                         h: Sha256::new(),
+                        n: 0,
                     };
-                    tar.append_data(&mut hd, &name, &mut r)
-                        .with_context(|| path.display().to_string())?;
+                    if !append_exact(&mut tar, &mut hd, &name, &mut r)
+                        .with_context(|| path.display().to_string())?
+                    {
+                        return Err(anyhow!(Vanished(format!(
+                            "{} at the size it had when the copy opened it",
+                            path.display()
+                        ))));
+                    }
                     copied.insert(rel.as_str(), hex(&r.h.finalize()));
                 }
                 KitKind::Link(target) => {
@@ -578,7 +651,7 @@ pub(crate) fn copy_kit_tar(
             }
             ctx.prog.files.fetch_add(1, Ordering::Relaxed);
         }
-        one_generation(src, &copied)?;
+        one_generation(src, Some(&copied))?;
         let w = tar.into_inner()?;
         w.f.sync_all()?;
         Ok(hex(&w.h.finalize()))
@@ -609,6 +682,7 @@ pub(crate) fn copy_kit_tree(
     let live = archive.join("kit");
     plain_dirs(&[&stage, &live])?;
     if in_place {
+        one_generation(src, None)?;
         retire(&live, &archive.join(".kit-old"))?;
     }
     if std::fs::symlink_metadata(&stage).is_ok() {
@@ -635,7 +709,7 @@ pub(crate) fn copy_kit_tree(
             }
         }
     }
-    one_generation(src, &copied)?;
+    one_generation(src, Some(&copied))?;
     platform::sync_fs(&stage)?;
     verify(&check)?;
     retire(&live, &archive.join(".kit-old"))?;
@@ -729,16 +803,22 @@ mod tests {
 
     #[test]
     fn a_kit_copied_across_an_assembly_swap_is_planned_again() {
-        for tar in [false, true] {
+        // Either half of the copy may be the old generation: names sort on both sides of
+        // SHA256SUMS (KIT.toml and README.txt before it, the binaries after).
+        for (tar, sums_first) in [(false, true), (true, true), (false, false), (true, false)] {
             let tmp = TempDir::new();
             let (src, archive) = (tmp.path().join("kit"), tmp.path().join("target"));
             std::fs::create_dir_all(&src).unwrap();
             std::fs::create_dir_all(&archive).unwrap();
             kit_generation(&src, b"old a");
-            let entries = [
+            let mut entries = vec![
                 ("SHA256SUMS".to_string(), KitKind::File(0)),
                 ("a".to_string(), KitKind::File(0)),
             ];
+            if !sums_first {
+                entries.reverse();
+            }
+            let first = entries[0].0.clone();
             let copy = |stop: &(dyn Fn() -> bool + Sync)| {
                 let prog = Prog::default();
                 let c = ctx(&prog, stop, tmp.path());
@@ -748,24 +828,24 @@ mod tests {
                     copy_kit_tree(&c, &src, &archive, &entries, false)
                 }
             };
-            // The assembly lands once SHA256SUMS is copied and before `a` is: the stop flag is
-            // read per tar entry, and per chunk of a tree copy.
+            // The assembly lands once the first entry is copied and before the second is: the
+            // stop flag is read per tar entry, and per chunk of a tree copy.
             let (calls, swapped) = (AtomicU64::new(0), AtomicBool::new(false));
             let swap = || {
                 let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
-                let after_sums = if tar {
+                let after_first = if tar {
                     n == 2
                 } else {
-                    archive.join(".kit-staging/SHA256SUMS").exists()
+                    archive.join(".kit-staging").join(&first).exists()
                 };
-                if after_sums && !swapped.swap(true, Ordering::Relaxed) {
+                if after_first && !swapped.swap(true, Ordering::Relaxed) {
                     kit_generation(&src, b"new a");
                 }
                 false
             };
             let e = copy(&swap).unwrap_err();
-            assert!(swapped.load(Ordering::Relaxed), "tar {tar}");
-            assert!(e.is::<Vanished>(), "tar {tar}: {e:#}");
+            assert!(swapped.load(Ordering::Relaxed), "tar {tar} {first}");
+            assert!(e.is::<Vanished>(), "tar {tar} {first}: {e:#}");
             assert!(!archive.join("kit").exists() && !archive.join("kit.tar").exists());
             assert!(!archive.join("kit.tar.copying").exists());
 
@@ -773,6 +853,94 @@ mod tests {
             copy(&|| false).unwrap();
             if !tar {
                 assert_eq!(std::fs::read(archive.join("kit/a")).unwrap(), b"new a");
+            }
+        }
+    }
+
+    #[test]
+    fn a_primary_kit_that_disagrees_with_its_sums_fails_plainly_and_keeps_the_target_kit() {
+        for (tar, in_place) in [(false, false), (true, false), (false, true), (true, true)] {
+            let tmp = TempDir::new();
+            let (src, archive) = (tmp.path().join("kit"), tmp.path().join("target"));
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::create_dir_all(&archive).unwrap();
+            kit_generation(&src, b"good a");
+            let entries = [
+                ("SHA256SUMS".to_string(), KitKind::File(0)),
+                ("a".to_string(), KitKind::File(0)),
+            ];
+            let copy = |in_place| {
+                let prog = Prog::default();
+                let c = ctx(&prog, &|| false, tmp.path());
+                if tar {
+                    copy_kit_tar(&c, &src, &archive, &entries, in_place)
+                } else {
+                    copy_kit_tree(&c, &src, &archive, &entries, in_place)
+                }
+            };
+            copy(false).unwrap();
+            let kept = archive.join(if tar { "kit.tar" } else { "kit/a" });
+            let before = std::fs::read(&kept).unwrap();
+
+            // Edited by hand or rotted: SHA256SUMS still the one copied, `a` not what it lists.
+            std::fs::write(src.join("a"), b"edited a").unwrap();
+            let e = copy(in_place).unwrap_err();
+            assert!(!e.is::<Vanished>(), "tar {tar} in place {in_place}: {e:#}");
+            let msg = format!("{e:#}");
+            assert!(
+                msg.contains("kit/a does not match its line in kit/SHA256SUMS")
+                    && msg.contains("preserver kit"),
+                "{msg}"
+            );
+            assert_eq!(std::fs::read(&kept).unwrap(), before, "in place {in_place}");
+        }
+    }
+
+    #[test]
+    fn a_kit_directory_gone_since_the_scan_plans_a_tar_copy_again() {
+        let tmp = TempDir::new();
+        let (src, archive) = (tmp.path().join("kit"), tmp.path().join("target"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&archive).unwrap();
+        let prog = Prog::default();
+        let c = ctx(&prog, &|| false, tmp.path());
+        let entries = [("release".to_string(), KitKind::Dir)];
+        let e = copy_kit_tar(&c, &src, &archive, &entries, false).unwrap_err();
+        assert!(e.is::<Vanished>(), "{e:#}");
+        assert!(!archive.join("kit.tar.copying").exists());
+        std::fs::create_dir(src.join("release")).unwrap();
+        copy_kit_tar(&c, &src, &archive, &entries, false).unwrap();
+    }
+
+    #[test]
+    fn a_tar_entry_takes_exactly_the_size_its_header_holds() {
+        for (data, size, ok) in [
+            (&b"abcdef"[..], 6, true),
+            (b"abcdef", 4, false),
+            (b"abcd", 6, false),
+        ] {
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut hd = tar::Header::new_gnu();
+            hd.set_size(size);
+            hd.set_mode(0o644);
+            let mut r = HashRead {
+                r: data,
+                h: Sha256::new(),
+                n: 0,
+            };
+            assert_eq!(
+                append_exact(&mut tar, &mut hd, "f", &mut r).unwrap(),
+                ok,
+                "{size} of {}",
+                data.len()
+            );
+            if ok {
+                let bytes = tar.into_inner().unwrap();
+                let mut a = tar::Archive::new(&bytes[..]);
+                let mut e = a.entries().unwrap().next().unwrap().unwrap();
+                let mut got = Vec::new();
+                e.read_to_end(&mut got).unwrap();
+                assert_eq!(got, data);
             }
         }
     }

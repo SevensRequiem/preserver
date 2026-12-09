@@ -138,6 +138,16 @@ chmod +x "$t/oldage/age"
 go "$t/oldage:$withgit" restore-github.sh "$gh" "$t/r5" || fail "restore-github with an age older than 1.1 on PATH"
 grep -q "older than 1.1" "$t/out" && grep -qx kit "$AGELOG" && ! grep -qx old "$AGELOG" &&
 	ok "an age older than 1.1 on PATH is passed over for the kit's" || fail "an age older than 1.1 was used"
+mkdir -p "$t/develage"
+printf '#!/bin/sh\ncase $1 in --version) echo "(devel)"; exit 0 ;; esac\nexec "%s" "$@"\n' "$t/agebin/age" >"$t/develage/age"
+chmod +x "$t/develage/age"
+go "$t/develage:$withgit" restore-github.sh "$gh" "$t/r6" || fail "restore-github with an unversioned age on PATH"
+grep -q "gives no version number" "$t/out" && grep -qx kit "$AGELOG" && ! grep -qx path "$AGELOG" &&
+	ok "an unversioned age on PATH is passed over for the kit's" || fail "the kit's age was not preferred"
+mv "$kit/age/age-v1.4.0-linux-$goarch.tar.gz" "$t/age.away"
+go "$t/develage:$withgit" restore-github.sh "$gh" "$t/r7" || fail "restore-github with only an unversioned age"
+mv "$t/age.away" "$kit/age/age-v1.4.0-linux-$goarch.tar.gz"
+grep -qx path "$AGELOG" && ok "an unversioned age on PATH is used when the kit has none" || fail "the age on PATH was not used"
 go "$t/agebin:$withgit" restore-github.sh "$gh" "$t/r2" owner/repo && fail "restored over a non-empty dir"
 grep -q "is not empty, skipped" "$t/out" && ok "a non-empty destination is skipped" || fail "no skip message"
 

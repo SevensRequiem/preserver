@@ -70,30 +70,35 @@ host_arch() {
 }
 
 # path_age_ok: whether the age on PATH is 1.1 or newer, which reads identities from stdin
-# ("-i -"), as the scripts need.
+# ("-i -"), as the scripts need. Returns 2 when it gives no version number, as a source build
+# without version stamping ("(devel)") does.
 path_age_ok() {
 	v=$(age --version 2>/dev/null) || return 1
 	v=${v#v}
 	case $v in
 	*.*) ;;
-	*) return 1 ;;
+	*) return 2 ;;
 	esac
 	major=${v%%.*} minor=${v#*.}
 	minor=${minor%%.*}
 	case $major,$minor in
-	,* | *, | *[!0-9,]*) return 1 ;;
+	,* | *, | *[!0-9,]*) return 2 ;;
 	esac
 	[ "$major" -gt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -ge 1 ]; }
 }
 
-# use_age: sets $age to an age 1.1+ on PATH, else to the kit's own, unpacked into the run dir.
+# use_age: sets $age to an age 1.1+ on PATH, else to the kit's own, unpacked into the run dir,
+# else to an age on PATH that gives no version.
 use_age() {
+	onpath=1
 	if command -v age >/dev/null 2>&1; then
-		if path_age_ok; then
-			age=age
-			return 0
+		path_age_ok && { age=age; return 0; }
+		onpath=$?
+		if [ "$onpath" -eq 2 ]; then
+			echo "the age on PATH gives no version number; using the kit's if it has one" >&2
+		else
+			echo "the age on PATH is older than 1.1; using the kit's" >&2
 		fi
-		echo "the age on PATH is older than 1.1; using the kit's" >&2
 	fi
 	a=$(host_arch) || exit 1
 	case $a in
@@ -104,6 +109,11 @@ use_age() {
 	for f in "$kit"/age/age-v*-linux-"$goarch".tar.gz; do
 		if [ -f "$f" ]; then tarball=${f##*/}; fi
 	done
+	if [ -z "$tarball" ] && [ "$onpath" -eq 2 ]; then
+		echo "the kit has no age for linux-$goarch; trying the one on PATH (it needs 1.1 or newer)" >&2
+		age=age
+		return 0
+	fi
 	[ -n "$tarball" ] || die "age is not installed and the kit has no age for linux-$goarch"
 	rundir
 	fetch "age/$tarball" "$run/age.tar.gz" || exit 1
