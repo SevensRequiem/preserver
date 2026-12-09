@@ -145,10 +145,13 @@ src/git/{mirror.rs (gix fetch, refs state), bundle.rs (exec git bundle create; n
 src/net/{client.rs (ureq Agent, https-only incl. redirects, timeouts, doc size limits), throttle.rs (token bucket), download.rs (resumable Range/If-Range, sidecars), hash.rs (ResumableSha256/512 on sha2::compress*)}
 src/queue/{job.rs, store.rs, sched.rs}
 src/resolve/{mod.rs (Item, dispatch, name/URL checks), listing.rs, github.rs, json.rs (kernel/go/rust/node/zig), hf.rs, yaml_lite.rs, static_.rs, href.rs}
-src/verify/{mod.rs (verify_item, TOFU), sums.rs (findSum port), pgp.rs, minisign.rs}
+src/verify/{mod.rs (verify_item, TOFU), sums.rs (findSum port), pgp.rs, minisign.rs, sigsum.rs (Sigsum proofs), release.rs + mldsa.rs (ML-DSA-65 release signatures, release key setup)}
 src/public/{mod.rs (enqueue, budget, record), versioned.rs (staging/hardlinks/SET.toml/SHA256SUMS/prune), index.rs (INDEX.html), dry_run.rs}
 src/mirror/{generation.rs (stage -> verify -> swap -> prune, done.tsv), fedora.rs, debian.rs, deb822.rs, alpine.rs}
 src/copy/{mod.rs (scan, run, lane, CLI), plan.rs (auto-fit, FAT/exFAT/NTFS limits), exec.rs (stage, read back, kit.tar), rules.rs (copy.toml, due)}
+src/kit.rs             recovery kit assembly: inputs hash, build, swap, crash recovery, KIT.toml (§3.7)
+dist/kit/              embedded kit text: README.txt, scripts/*.sh, restore.bat
+tools/sign-sums/       release signer (a workspace member); examples/release-key.rs: one-time key setup
 src/scrub.rs           verify [--repair], rotating quarter, par2 exec
 src/tray_model.rs      platform-neutral tray state: labels, overdue (4 days), icon/status, menu items (unit-tested)
 src/platform/mod.rs    cfg re-export
@@ -268,6 +271,47 @@ enum RepoFormat { Fedora, Debian, Alpine }    // enum + match: three walkers in 
 | Rules | `-t HH:MM:SS` keeps a rule in `~/.config/preserver/copy.toml` (id: 12 hex of the target's hash). The daemon's main loop calls `copy::schedule` every tick: a rule whose last run (`status/copy.json`) is an interval old gets a job, a failed one gets a retry an interval later |
 | Tray | Each unfinished copy job gets a menu entry with Cancel and, when stopped, Retry. A failed copy turns the icon to failed |
 
+### 3.7 Recovery kit (`preserver kit`)
+
+| Aspect | Design |
+|---|---|
+| What | `<primary>/preserver/kit/`: what a machine that has only the drive needs to read the archive and reinstall preserver. Everything in it is regenerated from verified inputs, the running binary and embedded text, except `kit/extra/`. This is milestone K1; offline dnf, LAN serving, bootable media and rebuilds (K2 to K4) are planned in `docs/kit-design.md` and not built |
+| Job | `JobKind::Kit` (`Lane::Download`, priority 0, one unfinished job). Queued by the public schedule occurrence, `preserver public` with no set names, `preserver kit`, and once at daemon start (an upgrade restarts the daemon, so a new binary reaches the kit the same day). Status is a `kit` entry in `status/public.json`; a failure notifies as "Recovery kit refresh failed". The tray labels it "Recovery kit" and counts it as public work |
+| Fetch | A `[kit]` table in `catalog.toml`, parsed into `Catalog.kit` outside `sets`, so `select`, INDEX and `public --list` never see it. It goes through `versioned::prepare` and `publish` into `.state/kit/<date>/` with `keep = 1`, so it gets resume, the plan-hash short cut, the bad-file ledger and SET.toml/SHA256SUMS like any set. Sources: `age` (GitHub latest release: linux amd64/arm64, windows amd64 and the source tarball, each with a Sigsum `.proof`) and `preserver` (GitHub latest release: musl CLIs, windows exe, GUI builds, `preserver-install.tar.gz`, `SHA256SUMS` and its `.mldsa65` signature) |
+| No release yet | `unreleased_ok` (only with `gh-latest`, only in `[kit]`): a 404 on `releases/latest` (typed `NoRelease`, from the `HttpStatus` in the error chain) drops the source from the plan with the note "no release yet" when the newest kit version has no directory for it, and fails with "release vanished" when it has one, leaving the old kit |
+| Layout | `README.txt`, `KIT.toml` (format, build time, preserver version, `inputs`, per-part versions and verdicts), `SHA256SUMS` (every generated file, `extra/` excluded), `age/` (archives, proofs, `sigsum/trust-policy`, `sigsum/age-sigsum-key.pub`), `preserver/release/` (the release assets verbatim), `preserver/host/` (the running binary and an installed `preserver-gui`, named `preserver-<arch>-<os>-<env>`), `scripts/{common.sh,restore.sh,restore-github.sh,install-preserver.sh,restore.bat}`, `extra/` |
+| Scripts | POSIX sh, run as `sh kit/scripts/restore.sh ...`; nothing runs from the drive (it may be noexec). `common.sh` makes a private run directory under `${XDG_CACHE_HOME:-~/.cache}/preserver/kit-run.XXXXXX`, copies a binary there and checks its hash against the kit's `SHA256SUMS` before running it. `restore.sh` picks the musl release for `uname -m`, else a host binary of that arch, and runs `preserver restore`. `restore-github.sh` restores bundles with stock age (1.1+, from PATH or the kit's archive) and git. `install-preserver.sh` unpacks `preserver-install.tar.gz` into the run directory and runs its `install.sh` over `preserver/release`. `restore.bat` does the restore with the Windows exe |
+| Assembly | After the fetch half (published or Unchanged) the job builds `.state/kit-new/`: hard links (copies where there are none) from the newest fetched version, each file checked against that version's SHA256SUMS, the embedded files, the host binaries, `extra/`, `SHA256SUMS`, then `KIT.toml` last, then `syncfs`. A fetch failure still assembles from the newest existing version and then fails with the fetch error, so new scripts and host binaries land offline |
+| Skip | `inputs` is a SHA-256 over the kit format number, preserver's version, the fetched version's name and SHA256SUMS, the bytes of every generated file and each host binary's hash. Equal `inputs` in `KIT.toml`, with every file `SHA256SUMS` lists still hashing as listed, means nothing to do; a mismatch (an edited README, a rotted file) assembles again |
+| Swap | `platform::exchange(kit, kit-new)` where it is supported, then the old tree (now `kit-new`) is deleted. Elsewhere (always on Windows): `kit` -> `.state/kit-old`, `kit-new` -> `kit`, delete `kit-old`; if the second rename fails the old tree is put back. The old tree is deleted only after `syncfs` of the new one and after anything a person put in it since the build began has been moved into the new `extra/`; if that fails the old tree is kept as `.state/kit-kept-<time>` and the error says so |
+| Recovery | At the start of every assembly: with `kit/` missing and `kit-old` present, `kit-new` is renamed in when it holds `KIT.toml`, else `kit-old` goes back; then leftover `kit-new` and `kit-old` are removed. No journal |
+| Your files | A `kit/` without a `KIT.toml` that parses as the assembler's (missing, a link, unreadable, foreign) is hand-made: all of it moves into `extra/`. In a generated tree, `extra/` is carried over, and so is any file or link outside it that its SHA256SUMS does not list, under the same path in `extra/`. Everything the build adds is created exclusive, so no generated name can truncate a hard-linked input. Anything that is not a file, directory or link stops the assembly |
+| Copy | `copy` treats `kit/` as an opaque tree (`kit.tar` on FAT, exFAT and NTFS). No lock is shared with the Copy lane, so a copy can straddle a swap: `copy::exec::one_generation` checks every file the copied SHA256SUMS lists against the hash it was copied with, and a mismatch or missing name is `Vanished`, which plans once more |
+| Host binary | `/proc/self/exe` on Linux (after an upgrade `current_exe()` names the new file at the path, but KIT.toml records this process's version). KIT.toml labels it "built on this host, not a release" |
+
+**Trust.** Each part has its own anchor, and a part that fails its check is not published:
+
+| Part | Check |
+|---|---|
+| age | GitHub's asset digest, then a Sigsum proof (`verify/sigsum.rs`) against a compiled-in policy (`keys/sigsum/sigsum-generic-2025-1.policy`) and the two compiled-in age submitter keys. Verdict `hash+sigsum:<policy>` |
+| preserver release | GitHub's digest, the `SHA256SUMS` line, and an ML-DSA-65 signature over the sums under the compiled-in `keys/release/preserver-release.mldsa65.pub`. Verdict `hash+sums+mldsa65`. Not covered: the signature binds the sums, not the version, so an older signed release served as latest is accepted (rollback) |
+| host binary | what this machine built, labelled so |
+
+**Sigsum verification.** The message is the file's SHA-256 (the one `Verifier::item` already computes), and the leaf checksum is its SHA-256 again. A proof is `version=2` key=value text in strict order (leaf, tree head with cosignatures, inclusion path). All of these must pass:
+- The leaf signature verifies under one of the source's `sigsum_keys` (OpenSSH ed25519, matched by keyhash).
+- The log keyhash is one the policy names, and the tree-head signature verifies under it.
+- The cosignatures of policy witnesses that verify satisfy the policy's quorum (built-in: 2 of 3). Unknown witnesses are skipped; a known witness with a bad signature does not count. Timestamps are not checked for freshness.
+- The leaf is included under the signed root (RFC 9162 inclusion proof).
+
+The policy format is `log`, `witness`, `group <name> <N|all|any> <members>` and `quorum`; an unknown keyword, duplicate name, forward reference or missing quorum is an error. Ed25519 comes from ring. A catalog source sets `sigsum_policy` and `sigsum_keys` together, with `sig` as the proof suffix and no keyring or minisign.
+
+**Release signing.** The release workflow runs three jobs after `build`:
+- `signer` builds `tools/sign-sums` (a workspace member that depends only on ml-dsa, base64ct and zeroize, and shares `src/verify/mldsa.rs` by path) and fails if any build script or proc-macro other than num-traits' ran.
+- `sign`, in the `release` environment, checks the binary against the hash `signer` output and runs it in the release directory with the seed on stdin. It writes `SHA256SUMS.mldsa65` (FIPS 204 deterministic signature, context `preserver-release-v1`) and refuses to sign unless the result verifies under the compiled-in key.
+- `publish` holds the write token and no secret.
+
+The secret is the 32-byte seed, base64, in the `PRESERVER_RELEASE_KEY` Actions secret and in an age backup. A build with an empty `keys/release/` public key compiles (a const assert allows 0 or 1952 bytes), and every `mldsa65` check fails closed with "no release key compiled in": the kit's preserver source fails and no release can be signed until a key exists. Setup is `cargo run --example release-key`, run by hand. It refuses when the public key file is not empty or `~/.config/preserver/release-key.age` exists, writes the encrypted backup, sends the secret to `gh secret set` on stdin (a failed call deletes the backup), then writes the public key and its SHA-256 pin. A new key ships in a release; an older binary's kit job then fails closed until that host upgrades.
+
 ## 4. CLI
 
 **On the drive** (`<drive>/preserver/`):
@@ -277,8 +321,8 @@ enum RepoFormat { Fedora, Debian, Alpine }    // enum + match: three walkers in 
 | `github-repos-personal/<owner>/<repo>/` | `YYYY-MM-DD.bundle.age` snapshots and the `.refs` state; `identity.age` (locked key) and `recipient.txt` at the top |
 | `local-personal/<name>/YYYY-MM/` | `L0.tar.zst.age` and `Dnn.tar.zst.age` |
 | `public/<set>/` | mirrored public sets (`<version>/`, `SET.toml`, `.staging/`) |
-| `kit/` | recovery kit |
-| `.state/` | reserved for drive-side state |
+| `kit/` | recovery kit, generated (§3.7); `kit/extra/` is yours |
+| `.state/` | drive-side state: `kit/<version>/` (the kit's verified inputs), `kit-new/` and `kit-old/` during an assembly |
 
 On the host: `~/.config/preserver/{config.toml,drives.d/,personal/{identity.age,recipient.txt}}`, `~/.local/state/preserver/{status/<job>.json,github/,local/,queue/,tofu.json}` and `~/.cache/preserver/mirrors/`.
 
@@ -295,7 +339,7 @@ On the host: `~/.config/preserver/{config.toml,drives.d/,personal/{identity.age,
 | `verify [--repair]` | phase 4 |
 | `drives`, `open`, `tray` | list drives, open the archive folder, run the tray |
 | `install` | Windows only: Task Scheduler tasks + tray at logon |
-| deferred: `kit` | the existing `kit/` stays. Later, add preserver binaries for 4 targets + `cargo vendor` source |
+| `kit [--dry-run] [--foreground]` | queues the recovery kit job (§3.7); `public` with no set names queues it too. `--dry-run` prints the resolution and the layout |
 
 **Local-folder format (new, because the `tar` crate can't write GNU `--listed-incremental` dumps):**
 - Layout: `<name>/YYYY-MM/{L0,Dnn}.tar.zst.age`.
