@@ -182,6 +182,19 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
+/// `rel` under `root` with no link or junction on the way, one component at a time.
+pub(crate) fn open_beneath(root: &Path, rel: &str) -> io::Result<File> {
+    let mut p = root.to_path_buf();
+    let mut parts = rel.split('/').peekable();
+    while let Some(c) = parts.next() {
+        p.push(c);
+        if parts.peek().is_some() && !std::fs::symlink_metadata(&p)?.is_dir() {
+            return Err(io::Error::other("not a plain directory"));
+        }
+    }
+    open_regular(&p)
+}
+
 pub(crate) fn open_rw_regular(path: &Path) -> io::Result<File> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if !m.is_file() => return Err(io::Error::other("not a regular file")),

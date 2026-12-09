@@ -4677,10 +4677,12 @@ version = "0.1.0"
 dependencies = [
  "age",
  "anyhow",
+ "async-signal",
  "base64ct",
  "clap",
  "eframe",
  "flate2",
+ "futures-lite",
  "getrandom 0.4.3",
  "gix",
  "gix-transport",
