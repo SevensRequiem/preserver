@@ -27,7 +27,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Bumped when the layout changes, so every kit is rebuilt once.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 /// Embedded text, by its path under `kit/`.
 const EMBEDDED: &[(&str, &str)] = &[
@@ -136,6 +136,9 @@ struct KitFile {
     preserver: String,
     /// SHA-256 over everything the kit is made from; an equal value means nothing to do.
     inputs: String,
+    /// `sums_digest` of what the build listed: a person's line added to `SHA256SUMS` later does
+    /// not make their file the assembler's (format 3 on).
+    listed: String,
     /// The `.state/kit/` version the fetched files came from, empty when there was none.
     fetched: String,
     missing: Vec<String>,
@@ -358,14 +361,33 @@ fn listed(tree: &Path) -> Option<Listed> {
         files.insert(rel.to_string(), h.to_string());
     }
     only_listed(tree, "", &files, &parents(&files))?;
+    // Format 2 kits predate `listed`; their own sums are all there is to go by.
+    let built = sums_digest(files.iter().filter(|(r, _)| *r != "KIT.toml"));
     let inputs = read_meta(&tree.join("KIT.toml"))
         .ok()
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|t| toml::from_str::<KitFile>(&t).ok())
         .filter(|k| k.format > 0 && !k.inputs.is_empty())
+        .filter(|k| k.format < 3 || k.listed == built)
         .map(|k| k.inputs)
         .unwrap_or_default();
     Some(Listed { inputs, files })
+}
+
+/// Whether `kit` holds only what an assembly wrote, or is not there. A copy deletes a target's
+/// kit only while this holds for the primary's: a person's file a copy carried into that kit
+/// is elsewhere on the target only once an assembly has kept it in `kit-extra/`.
+pub(crate) fn pristine(kit: &Path) -> bool {
+    std::fs::symlink_metadata(kit).is_err() || listed(kit).is_some_and(|l| !l.inputs.is_empty())
+}
+
+/// SHA-256 over `<sha256>  <path>` lines in path order.
+fn sums_digest<'a>(files: impl Iterator<Item = (&'a String, &'a String)>) -> String {
+    let mut h = Sha256::new();
+    for (rel, sum) in files {
+        h.update(format!("{sum}  {rel}\n"));
+    }
+    hex(&h.finalize())
 }
 
 /// Every directory a listed name sits in.
@@ -730,6 +752,7 @@ impl<'a> Plan<'a> {
             created: now.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
             preserver: env!("CARGO_PKG_VERSION").into(),
             inputs: inputs.into(),
+            listed: sums_digest(self.files.iter().map(|(rel, (_, h))| (rel, h))),
             fetched: version.map(|v| v.name.clone()).unwrap_or_default(),
             missing: self.missing,
             parts: self.parts,

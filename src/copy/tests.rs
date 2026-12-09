@@ -431,7 +431,7 @@ fn a_kit_waiting_to_be_put_aside_on_the_primary_keeps_the_targets_kit() {
 }
 
 #[test]
-fn a_kit_dropped_for_room_stays_while_its_kept_files_are_not_on_the_target() {
+fn a_kit_dropped_for_room_stays_while_an_old_kit_waits_on_the_primary() {
     let f = Fake::new();
     write(&f.primary().join("preserver/kit/extra/howto.txt"), b"howto");
     assert_eq!(f.copy(&["kit", "-personal"]).state, JobState::Done);
@@ -439,11 +439,98 @@ fn a_kit_dropped_for_room_stays_while_its_kept_files_are_not_on_the_target() {
     *f.capacity.lock().unwrap() = Some(du(&f.target()) + 1000);
 
     let job = f.copy(&["kit", "-personal"]);
-    assert!(f.said.lock().unwrap().contains("kit"));
+    assert!(f.said.lock().unwrap().contains("removing for room: kit"));
     assert_eq!(job.state, JobState::Failed);
     let err = job.error.unwrap_or_default();
-    assert!(err.contains("left as it was"), "{err}");
+    assert!(err.contains("has not put its old kit aside"), "{err}");
     assert_eq!(read(&f.dst().join("kit/extra/howto.txt")), "howto");
+}
+
+/// The target holds the primary's hand-made kit, `kit/extra/howto.txt` in it; an assembly with
+/// a host binary of `host` bytes keeps that kit as a `kit-kept-*` tree and writes a new one.
+/// The target then has room for `room` bytes more. Returns the kept tree.
+fn kit_kept_then_full(f: &Fake, howto: &[u8], host: usize, room: u64) -> PathBuf {
+    write(&f.primary().join("preserver/kit/extra/howto.txt"), howto);
+    assert_eq!(f.copy(&["kit"]).state, JobState::Done);
+    let (set, mut bins) = kit_inputs(f);
+    write(&bins[0].path, &vec![7u8; host]);
+    bins[0].name = "preserver-big".into();
+    assert_eq!(f.assemble(&set, &bins).unwrap().kept.len(), 1);
+    *f.capacity.lock().unwrap() = Some(du(&f.target()) + room);
+    kept_tree(f)
+}
+
+#[test]
+fn a_kit_dropped_for_room_goes_once_its_kept_files_are_on_the_target() {
+    let f = Fake::new();
+    let kept = kit_kept_then_full(&f, b"howto", 1_000_000, 20_000);
+    let job = f.copy(&["kit"]);
+    assert!(f.said.lock().unwrap().contains("removing for room: kit"));
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert!(!f.dst().join("kit").exists());
+    assert_eq!(read(&f.dst().join(&kept).join("extra/howto.txt")), "howto");
+    assert_eq!(job.progress.files_done, job.progress.files_total);
+}
+
+#[test]
+fn a_kit_whose_kept_files_cannot_go_beside_it_stays_and_the_rest_is_copied() {
+    let f = Fake::new();
+    let kept = kit_kept_then_full(&f, &vec![1u8; 200_000], 1_000_000, 100_000);
+    write(
+        &f.primary()
+            .join("preserver/github-repos-personal/o/new.bundle.age"),
+        b"new bundle",
+    );
+    let job = f.copy(&["kit"]);
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.error.unwrap_or_default();
+    assert!(
+        err.contains("left as it was") && err.contains("kit-extra/"),
+        "{err}"
+    );
+    assert_eq!(
+        read(&f.dst().join("github-repos-personal/o/new.bundle.age")),
+        "new bundle"
+    );
+    assert_eq!(du(&f.dst().join("kit/extra")), 200_000);
+    assert!(!f.dst().join(&kept).exists());
+}
+
+#[test]
+fn a_kit_dropped_for_room_stays_while_a_kept_file_cannot_go_on_the_target() {
+    let f = Fake::new();
+    let kept = kit_kept_then_full(&f, b"howto", 1_000_000, 20_000);
+    write(&f.primary().join("preserver").join(&kept).join("a:b"), b"x");
+    *f.fstype.lock().unwrap() = "exfat".into();
+    let job = f.copy(&["kit"]);
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.error.unwrap_or_default();
+    assert!(err.contains("a:b"), "{err}");
+    assert!(
+        f.said
+            .lock()
+            .unwrap()
+            .contains("left as it was on the target")
+    );
+    assert_eq!(read(&f.dst().join("kit/extra/howto.txt")), "howto");
+}
+
+#[test]
+fn a_kit_dropped_for_room_stays_while_the_primarys_holds_a_persons_file() {
+    let f = Fake::new();
+    write(&f.primary().join("preserver/kit/notes.txt"), b"notes");
+    assert_eq!(f.copy(&["kit", "-personal"]).state, JobState::Done);
+    write(
+        &f.primary().join("preserver/kit/big.bin"),
+        &vec![7u8; 1_000_000],
+    );
+    *f.capacity.lock().unwrap() = Some(du(&f.target()) + 1000);
+    let job = f.copy(&["kit", "-personal"]);
+    assert!(f.said.lock().unwrap().contains("removing for room: kit"));
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.error.unwrap_or_default();
+    assert!(err.contains("preserver kit"), "{err}");
+    assert_eq!(read(&f.dst().join("kit/notes.txt")), "notes");
 }
 
 #[test]
@@ -476,6 +563,27 @@ fn a_tmp_name_in_kit_extra_is_a_persons_file() {
     write(&f.primary().join("preserver/kit-extra/draft.tmp"), b"draft");
     assert_eq!(f.copy(&["kit"]).state, JobState::Done);
     assert_eq!(read(&f.dst().join("kit-extra/draft.tmp")), "draft");
+}
+
+#[test]
+fn a_copying_name_in_kit_extra_is_a_persons_file_and_stays_on_the_target() {
+    let f = Fake::new();
+    let extra = f.primary().join("preserver/kit-extra");
+    write(&extra.join("notes.txt.copying"), b"older notes");
+    let job = f.copy(&["kit"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    let there = f.dst().join("kit-extra");
+    assert_eq!(read(&there.join("notes.txt")), "mine");
+    assert_eq!(read(&there.join("notes.txt.copying")), "older notes");
+
+    // The person edits notes.txt and drops the other from the primary: the target keeps it.
+    write(&extra.join("notes.txt"), b"mine, edited");
+    std::fs::remove_file(extra.join("notes.txt.copying")).unwrap();
+    let job = f.copy(&["kit"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert_eq!(read(&there.join("notes.txt")), "mine, edited");
+    assert_eq!(read(&there.join("notes.txt.copying")), "older notes");
+    assert!(!f.dst().join(exec::PERSONAL_TMP).exists());
 }
 
 #[test]

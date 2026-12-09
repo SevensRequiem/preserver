@@ -196,6 +196,17 @@ pub(crate) struct Plan {
     pub write: u64,
     /// Free bytes the copy never goes below while it works.
     pub reserve_floor: u64,
+    /// Why the target's kit stays as it is although the plan has no room for it.
+    pub held: Option<String>,
+}
+
+/// A file of an old kit assembly kept whole in `kit-extra/`: it goes on the target before the
+/// target's kit is deleted or replaced, since that kit may hold the person's file it was kept for.
+pub(crate) fn kept_rel(rel: &str) -> bool {
+    rel.split('/')
+        .nth(1)
+        .is_some_and(|t| t.starts_with("kit-kept-"))
+        && rel.starts_with("kit-extra/")
 }
 
 impl SetIn {
@@ -246,6 +257,50 @@ fn place(sim: &mut u64, side_cost: u64, new: u64, old: u64) -> bool {
     in_place
 }
 
+/// `greedy`, unless that deletes the target's kit for room before the kept files it lacks fit
+/// beside it. Those go on the target first (`kept_on_target`), in what is free once the dropped
+/// sets are gone, so the kit's room is not theirs to count. Then the kit stays, the plan is made
+/// again with its room taken and without them, and `held` says why.
+pub(crate) fn plan(inp: &Inputs) -> Result<Plan> {
+    let p = greedy(inp)?;
+    let (Some(Ok(k)), true) = (&inp.kit, p.deletes.iter().any(|d| d == "kit")) else {
+        return Ok(p);
+    };
+    let lim = &inp.limits;
+    let kept: u64 = p
+        .personal
+        .iter()
+        .filter(|f| kept_rel(&f.rel))
+        .map(|f| lim.fp(f.len))
+        .sum();
+    let freed: u64 = inp
+        .sets
+        .iter()
+        .filter(|s| p.deletes.contains(&s.name))
+        .map(SetIn::held)
+        .sum();
+    let room = inp.free.saturating_sub(p.reserve_floor) + freed;
+    if kept <= room {
+        return Ok(p);
+    }
+    let why = format!(
+        "the kept kits in kit-extra/ need {} beside it, {} free; free space on the target",
+        gb(kept),
+        gb(room)
+    );
+    let mut stays = inp.clone();
+    stays.personal.retain(|f| !kept_rel(&f.rel));
+    stays.kit = None;
+    stays.other_kept += k.have_bytes;
+    let mut p = greedy(&stays)?;
+    p.dropped.insert(
+        0,
+        ("kit".into(), format!("stays on the target as it is: {why}")),
+    );
+    p.held = Some(why);
+    Ok(p)
+}
+
 /// Greedy by priority: each set takes its biggest variant that still fits, a set that fits in
 /// none is dropped and lower ones still get their chance. Personal files must fit, or the
 /// copy fails: they are the reason the copy exists.
@@ -253,7 +308,7 @@ fn place(sim: &mut u64, side_cost: u64, new: u64, old: u64) -> bool {
     clippy::too_many_lines,
     reason = "one greedy pass: budget, personal, kit, sets, then the order of writes"
 )]
-pub(crate) fn plan(inp: &Inputs) -> Result<Plan> {
+fn greedy(inp: &Inputs) -> Result<Plan> {
     let lim = &inp.limits;
     let mut p = Plan::default();
     let mirrored = |s: &&SetIn| !s.version.is_empty();
@@ -942,5 +997,38 @@ mod tests {
             ]
         );
         assert!(render(&p, "T", &inp.limits).contains("left out:"));
+    }
+
+    /// The kit is dropped for room, and the kept kit it may hold a person's file of has to go on
+    /// the target beside it first.
+    #[test]
+    fn a_kit_goes_for_room_only_once_its_kept_files_fit_beside_it() {
+        let with_kept = |kept: u64| {
+            let mut inp = bare(Vec::new(), 300, "ext4");
+            inp.personal = vec![
+                f("github-repos-personal/new.bundle.age", 50),
+                f("kit-extra/kit-kept-20261209-000000/big", kept),
+            ];
+            inp.kit = Some(Ok(KitIn {
+                bytes: 500,
+                unchanged: false,
+                have_bytes: 400,
+            }));
+            inp
+        };
+        let p = plan(&with_kept(200)).unwrap();
+        assert_eq!(p.deletes, ["kit"]);
+        assert_eq!(p.personal.len(), 2);
+        assert!(p.held.is_none());
+
+        // 400 bytes fit only in the kit's room: the kit stays, the bundle still goes.
+        let p = plan(&with_kept(400)).unwrap();
+        assert!(p.deletes.is_empty(), "{:?}", p.deletes);
+        let rels: Vec<&str> = p.personal.iter().map(|f| f.rel.as_str()).collect();
+        assert_eq!(rels, ["github-repos-personal/new.bundle.age"]);
+        assert!(p.kit.is_none());
+        assert!(p.held.as_ref().is_some_and(|w| w.contains("kit-extra/")));
+        assert_eq!(p.dropped[0].0, "kit");
+        assert!(p.used <= p.budget && p.budget < 300);
     }
 }

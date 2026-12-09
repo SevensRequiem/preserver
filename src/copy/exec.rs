@@ -1,6 +1,7 @@
 //! Writing a plan to the target. Both drives are untrusted: sources open without following
 //! links, every directory written into is checked to be a plain one, files are created
-//! exclusively as `<name>.copying` and renamed only once whole, synced and hashed, and nothing
+//! exclusively as `<name>.copying` (personal files as `PERSONAL_TMP`) and renamed only once
+//! whole, synced and hashed, and nothing
 //! is visible on the target before it read back right.
 
 use super::plan::{Action, FileEnt, Have, SetStep};
@@ -122,6 +123,11 @@ fn remove_if_there(p: &Path) -> io::Result<()> {
 /// refused: the primary's copy rotted. The bytes land in `<dst>.copying`, which is synced,
 /// stamped with the source's mtime and renamed; on any failure it is deleted.
 pub(crate) fn copy_file(ctx: &Ctx, src: &Path, dst: &Path, expect: &str) -> Result<String> {
+    copy_file_via(ctx, src, dst, &copying(dst), expect)
+}
+
+/// `copy_file` staging in `tmp`, which is deleted first: a name only the copy writes.
+fn copy_file_via(ctx: &Ctx, src: &Path, dst: &Path, tmp: &Path, expect: &str) -> Result<String> {
     let mut from = match platform::open_regular(src) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(anyhow!(Vanished(src.display().to_string())));
@@ -138,12 +144,11 @@ pub(crate) fn copy_file(ctx: &Ctx, src: &Path, dst: &Path, expect: &str) -> Resu
             src.display()
         );
     }
-    let tmp = copying(dst);
-    remove_if_there(&tmp).with_context(|| tmp.display().to_string())?;
+    remove_if_there(tmp).with_context(|| tmp.display().to_string())?;
     let mut to = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&tmp)
+        .open(tmp)
         .with_context(|| tmp.display().to_string())?;
     let written = (|| -> Result<String> {
         let mut h = Sha256::new();
@@ -177,12 +182,12 @@ pub(crate) fn copy_file(ctx: &Ctx, src: &Path, dst: &Path, expect: &str) -> Resu
     drop(to);
     match written {
         Ok(h) => {
-            std::fs::rename(&tmp, dst).with_context(|| dst.display().to_string())?;
+            std::fs::rename(tmp, dst).with_context(|| dst.display().to_string())?;
             ctx.prog.files.fetch_add(1, Ordering::Relaxed);
             Ok(h)
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp);
             Err(e)
         }
     }
@@ -220,6 +225,10 @@ pub(crate) fn verify(files: &[(PathBuf, String)]) -> Result<()> {
     Ok(())
 }
 
+/// Where a personal file is written before its rename: in `kit-extra/` a person's file may have
+/// any name, `<name>.copying` too, so nothing is staged beside them.
+pub(crate) const PERSONAL_TMP: &str = ".state/personal.copying";
+
 /// Personal files are only added and replaced, never deleted: the target may be the last
 /// copy of something the primary has lost. Returns `(rel, sha256)` per file written.
 pub(crate) fn copy_personal(
@@ -230,10 +239,14 @@ pub(crate) fn copy_personal(
 ) -> Result<Vec<(String, String)>> {
     let mut written = Vec::new();
     let mut check = Vec::new();
+    let tmp = dst.join(PERSONAL_TMP);
+    if !files.is_empty() {
+        ensure_dir(dst, ".state")?;
+    }
     for f in files {
         let parent = f.rel.rsplit_once('/').map_or("", |(p, _)| p);
         let to = ensure_dir(dst, parent)?.join(f.rel.rsplit('/').next().unwrap_or(&f.rel));
-        let h = copy_file(ctx, &src.join(&f.rel), &to, "")?;
+        let h = copy_file_via(ctx, &src.join(&f.rel), &to, &tmp, "")?;
         check.push((to, h.clone()));
         written.push((f.rel.clone(), h));
     }

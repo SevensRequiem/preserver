@@ -12,8 +12,8 @@ use crate::catalog::Catalog;
 use crate::config::{Config, DriveId};
 use crate::paths::Paths;
 use crate::platform::{self, DriveAt, FsInfo};
-use crate::public::index;
 use crate::public::versioned::{plain_dirs, read_meta, read_set_file, read_sums, version_dirs};
+use crate::public::{gb, index};
 use crate::queue::{
     BlockReason, Halt, Job, JobKind, JobState, Lane, Pass, Store, Target, apply_control,
     halt_requested, reset, runnable,
@@ -25,7 +25,7 @@ use jiff::Timestamp;
 use plan::{FileEnt, Have, Inputs, KitIn, Limits, Plan, SetIn};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -151,8 +151,9 @@ fn mtime_ns(m: &std::fs::Metadata) -> u64 {
 }
 
 /// Regular files under `dir`, without following links: `(rel, len, mtime_ns)`. With `busy`,
-/// files a writer is still busy with (`.tmp`, `.copying`) are left for the next run; no writer
-/// of ours works in `kit-extra/`, so there such a name is a person's file like any other.
+/// files a writer is still busy with (`.tmp`, `.copying`) are left for the next run. No writer
+/// of ours stages a file in `kit-extra/` (the copy stages in `exec::PERSONAL_TMP`), so there
+/// such a name is a person's file like any other.
 fn walk(dir: &Path, rel: &str, busy: bool, out: &mut Vec<(String, u64, u64)>) -> Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -617,24 +618,39 @@ fn execute(
         root: &root,
     };
 
-    // Why the target's kit was left as it was, when it had to be.
-    let mut held = None;
+    // Why the target's kit was left as it was, when it had to be. Said at once: a later
+    // failure for room may follow from it.
+    let mut held = plan.held.clone();
+    let say_kept = |why: &str| (env.say)(&format!("kit: left as it was on the target: {why}\n"));
+    if let Some(why) = &held {
+        say_kept(why);
+    }
+    for d in plan.deletes.iter().filter(|d| *d != "kit") {
+        exec::delete_set(&dst, d)?;
+    }
+    // The kit goes before the rest of personal, whose room the plan may have counted on it.
     let mut early = Vec::new();
-    for d in &plan.deletes {
-        if d == "kit" {
-            let _kit = status::lock(env.kit_lock)?;
-            match kept_on_target(&ctx, &src, &dst, &limits, &mut state, &mut skipped)? {
-                Ok(copied) => {
-                    early = copied;
-                    exec::delete_kit(&dst)?;
-                    state.kit.clear();
+    if plan.deletes.iter().any(|d| d == "kit") {
+        let _kit = status::lock(env.kit_lock)?;
+        // A file in the primary's kit/ that no assembly has kept yet may be in the target's too
+        // (the kit copies whole), and nowhere else on it.
+        let kept = kept_on_target(&ctx, &src, &dst, &limits, &plan, &mut state, &mut skipped)?
+            .and_then(|copied| {
+                early = copied;
+                if crate::kit::pristine(&src.join("kit")) {
+                    Ok(())
+                } else {
+                    Err("the primary's kit/ holds files assembly did not write, which a copy may have put in the target's; run 'preserver kit' to keep them in kit-extra/".into())
                 }
-                Err(why) => held = Some(why),
-            }
-            write_state(&state_file, &state)?;
+            });
+        if let Err(why) = kept {
+            say_kept(&why);
+            held = Some(why);
         } else {
-            exec::delete_set(&dst, d)?;
+            exec::delete_kit(&dst)?;
+            state.kit.clear();
         }
+        write_state(&state_file, &state)?;
     }
     let todo: Vec<FileEnt> = plan
         .personal
@@ -663,7 +679,7 @@ fn execute(
         // An assembly may have swapped the kit since the scan; under the lock it cannot, so
         // what is copied and marked is one kit.
         let _kit = status::lock(env.kit_lock)?;
-        match kept_on_target(&ctx, &src, &dst, &limits, &mut state, &mut skipped)? {
+        match kept_on_target(&ctx, &src, &dst, &limits, &plan, &mut state, &mut skipped)? {
             Ok(_) => {
                 let (entries, mark, _) = kit_scan(&kit_src, &limits)?;
                 if k.tar {
@@ -673,7 +689,10 @@ fn execute(
                 }
                 state.kit = mark;
             }
-            Err(why) => held = Some(why),
+            Err(why) => {
+                say_kept(&why);
+                held = Some(why);
+            }
         }
         write_state(&state_file, &state)?;
     }
@@ -693,9 +712,6 @@ fn execute(
     let _ = std::fs::remove_file(dst.join(".INDEX.html.tmp"));
     index::write(&cat, &dst)?;
     platform::sync_fs(&dst)?;
-    if let Some(why) = &held {
-        (env.say)(&format!("kit: left as it was on the target: {why}\n"));
-    }
     if !skipped.is_empty() {
         let names: Vec<&str> = skipped.iter().take(5).map(|(n, _)| n.as_str()).collect();
         let fix = if skipped.iter().any(|(_, r)| r == plan::FAT_REASON) {
@@ -722,12 +738,15 @@ fn execute(
 /// `.state/kit-old/`), and a copy may have put that file in the target's `kit/`: replacing or
 /// deleting that kit first would leave the file on the primary alone. Called under the kit
 /// lock, so no tree is kept meanwhile; the scan listed `kit-extra/` without it, and a long
-/// personal copy gives an assembly time to keep one after that.
+/// personal copy gives an assembly time to keep one after that. They are written beside the
+/// target's kit, so a shortfall of room (or of what `plan` left of its budget, for files it did
+/// not count) keeps that kit rather than fail the job before the rest is copied.
 fn kept_on_target(
     ctx: &Ctx,
     src: &Path,
     dst: &Path,
     limits: &Limits,
+    plan: &Plan,
     state: &mut State,
     skipped: &mut Vec<(String, String)>,
 ) -> Result<Result<Vec<String>, String>> {
@@ -746,12 +765,7 @@ fn kept_on_target(
     let mut meta = HashMap::new();
     let late: Vec<FileEnt> = ours
         .into_iter()
-        .filter(|(rel, len, _)| {
-            rel.split('/')
-                .nth(1)
-                .is_some_and(|t| t.starts_with("kit-kept-"))
-                && theirs.get(rel) != Some(len)
-        })
+        .filter(|(rel, len, _)| plan::kept_rel(rel) && theirs.get(rel) != Some(len))
         .map(|(rel, len, mtime)| {
             meta.insert(rel.clone(), (len, mtime));
             FileEnt {
@@ -772,12 +786,31 @@ fn kept_on_target(
         }
         return Ok(Err(why));
     }
+    let planned: HashSet<&str> = plan.personal.iter().map(|f| f.rel.as_str()).collect();
+    let unplanned: Vec<&FileEnt> = admitted
+        .iter()
+        .filter(|f| !planned.contains(f.rel.as_str()))
+        .collect();
+    let need: u64 = admitted.iter().map(|f| limits.fp(f.len)).sum();
+    let extra: u64 = unplanned.iter().map(|f| limits.fp(f.len)).sum();
+    let free = (ctx.free)(ctx.root)
+        .with_context(|| ctx.root.display().to_string())?
+        .0;
+    let spare = plan.budget.saturating_sub(plan.used);
+    if !admitted.is_empty() && (need.saturating_add(ctx.floor) > free || extra > spare) {
+        return Ok(Err(format!(
+            "the kept kits in kit-extra/ need {} beside it, {} free and {} left of the plan's budget; free space on the target",
+            gb(need),
+            gb(free.saturating_sub(ctx.floor)),
+            gb(spare)
+        )));
+    }
     ctx.prog
         .bytes_total
-        .fetch_add(admitted.iter().map(|f| f.len).sum(), Ordering::Relaxed);
+        .fetch_add(unplanned.iter().map(|f| f.len).sum(), Ordering::Relaxed);
     ctx.prog
         .files_total
-        .fetch_add(admitted.len() as u64, Ordering::Relaxed);
+        .fetch_add(unplanned.len() as u64, Ordering::Relaxed);
     let mut copied = Vec::new();
     for (rel, sha256) in exec::copy_personal(ctx, src, dst, &admitted)? {
         let (size, mtime_ns) = meta[&rel];
@@ -815,6 +848,9 @@ fn clean_up(env: &Env, job: &Job) {
         }
     }
     let _ = std::fs::remove_file(dst.join("kit.tar.copying"));
+    if plain_dirs(&[&dst.join(".state")]).is_ok() {
+        let _ = std::fs::remove_file(dst.join(exec::PERSONAL_TMP));
+    }
     if plain_dirs(&[&dst.join(".kit-staging")]).is_ok() {
         let _ = std::fs::remove_dir_all(dst.join(".kit-staging"));
     }

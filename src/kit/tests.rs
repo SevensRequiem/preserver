@@ -495,6 +495,28 @@ fn a_kit_whose_kit_toml_is_not_the_assemblers_is_kept_whole() {
 }
 
 #[test]
+fn a_file_a_person_listed_in_the_kits_sums_is_kept_whole() {
+    let fx = Fx::new();
+    fx.full_version();
+    fx.assemble().unwrap();
+    let kit = fx.kit();
+    std::fs::write(kit.join("howto.txt"), b"howto").unwrap();
+    let mut sums = std::fs::read_to_string(kit.join("SHA256SUMS")).unwrap();
+    writeln!(sums, "{}  howto.txt", sha256_hex(b"howto")).unwrap();
+    std::fs::write(kit.join("SHA256SUMS"), sums).unwrap();
+    assert!(!pristine(&kit));
+    fx.host(b"host v2");
+    let done = fx.assemble().unwrap();
+    assert_eq!(done.kept.len(), 1);
+    assert_eq!(
+        std::fs::read(done.kept[0].join("howto.txt")).unwrap(),
+        b"howto"
+    );
+    assert!(pristine(&kit));
+    assert_sums(&kit);
+}
+
+#[test]
 fn a_kit_that_appears_while_the_first_one_is_built_is_kept_whole() {
     let fx = Fx::new();
     fx.full_version();
