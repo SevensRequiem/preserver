@@ -349,6 +349,7 @@ grep -q "holds a control character; refused" "$t/out" && no_root newline && [ ! 
 FAKE_RAW='/media/x\x0ay' dnf GUI && fail "a newline in the mount point was accepted"
 grep -q "mount point holds a control character" "$t/out" && no_root "escaped newline" && ok "control characters in the path are refused" || fail "no refusal"
 
+# shellcheck disable=SC1003 # the trailing backslash is a literal path character, not an escape
 odd=$t/media/'$releasever %41 q'"'"'"[x]#;=\'
 drive "$odd"
 FAKE_MNT=$odd dnf GUI || fail "offline-dnf on a mount point with odd characters"
