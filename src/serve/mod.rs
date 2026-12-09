@@ -228,12 +228,10 @@ impl Server {
                     return Ok(());
                 }
             }
-            let accepted = listener.accept();
-            if self.state().stopped {
-                return Ok(());
-            }
-            match accepted {
+            match listener.accept() {
+                // `admit` checks for a stop itself, under the lock `stop` takes.
                 Ok((s, from)) => self.admit(s, from.ip()),
+                Err(_) if self.state().stopped => return Ok(()),
                 // EINVAL: the socket does not listen (any more), nothing to wait for.
                 Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(e),
                 Err(e) => {
@@ -246,10 +244,15 @@ impl Server {
         }
     }
 
-    /// Gives `s` a thread, or parks it when its peer already holds `limits.per_peer`.
+    /// Gives `s` a thread, or parks it when its peer already holds `limits.per_peer`. After a
+    /// stop it closes `s`: the check shares the lock with `stop`, which shuts down every
+    /// connection registered before it, so one accepted while a stop runs is never served.
     fn admit(self: &Arc<Self>, s: TcpStream, peer: IpAddr) {
         let mut guard = self.state();
         let c = &mut *guard;
+        if c.stopped {
+            return;
+        }
         let p = c.peers.entry(peer).or_default();
         if p.running >= self.limits.per_peer {
             if c.parked < self.limits.conns {
@@ -742,18 +745,25 @@ pub(crate) fn run(bind: &str, wanted: &[String], hours: u32) -> Result<()> {
     let res = srv.serve(&listener);
     // After a stop signal too: `serve` has returned, so nothing is served while pkexec asks.
     #[cfg(target_os = "linux")]
-    firewall::close(&pending);
+    {
+        firewall::close(&pending);
+        // A signal ends the run with its status, as it does before serving starts.
+        if let Phase::Stopped(status) = *phase.lock().unwrap_or_else(PoisonError::into_inner) {
+            std::process::exit(status);
+        }
+    }
     res.context("accepting connections")
 }
 
 /// Who undoes a run at a stop signal. Before the server runs, the signal's thread closes the
 /// port itself and ends the process with the signal's status. Once it runs, the thread only
-/// stops it, `serve` returns and `run` closes the port.
+/// stops it, `serve` returns and `run` closes the port and ends the process with that status.
 #[cfg(target_os = "linux")]
 enum Phase {
     Setup,
     Serving(Arc<Server>),
-    Stopped,
+    /// A stop signal came; the status it ends the process with.
+    Stopped(i32),
 }
 
 #[cfg(target_os = "linux")]
@@ -764,7 +774,7 @@ fn stop_on_signal() -> Result<(firewall::Pending, Arc<Mutex<Phase>>)> {
     platform::on_stop(move |status| {
         let was = std::mem::replace(
             &mut *ph.lock().unwrap_or_else(PoisonError::into_inner),
-            Phase::Stopped,
+            Phase::Stopped(status),
         );
         if let Phase::Serving(srv) = was {
             srv.stop();
@@ -782,7 +792,7 @@ fn stop_on_signal() -> Result<(firewall::Pending, Arc<Mutex<Phase>>)> {
 #[cfg(target_os = "linux")]
 fn serving(phase: &Mutex<Phase>, srv: &Arc<Server>) {
     let mut ph = phase.lock().unwrap_or_else(PoisonError::into_inner);
-    if matches!(*ph, Phase::Stopped) {
+    if matches!(*ph, Phase::Stopped(_)) {
         drop(ph);
         loop {
             std::thread::park();

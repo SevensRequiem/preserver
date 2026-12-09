@@ -412,11 +412,36 @@ fn linger_ends_however_the_peer_paces_its_bytes() {
     let mut s = TcpStream::connect(addr).unwrap();
     // No Host: a 400, then linger reads what follows.
     s.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    // A byte every 500 ms: a 2 s bound per read would linger 64 reads, about 32 s.
     let t = Instant::now();
     while s.write_all(b"x").is_ok() {
         assert!(t.elapsed() < Duration::from_secs(8), "still lingering");
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+#[test]
+fn a_connection_accepted_as_a_stop_runs_is_not_served() {
+    let d = drive();
+    let srv = Arc::new(Server::new(
+        d.path().to_path_buf(),
+        &[("repo-fedora".into(), "fedora".into())],
+        Limits::DEFAULT,
+    ));
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (s, from) = l.accept().unwrap();
+    // `serve` saw no stop after this accept; the whole stop runs before it admits.
+    srv.stop();
+    srv.admit(s, from.ip());
+    client.write_all(NOT_FOUND).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut buf = [0u8; 64];
+    assert!(matches!(client.read(&mut buf), Ok(0) | Err(_)));
+    let c = srv.state();
+    assert_eq!((c.active, c.open.len()), (0, 0));
 }
 
 #[test]
