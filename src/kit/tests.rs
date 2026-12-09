@@ -618,6 +618,18 @@ fn leftovers_of_a_crash_are_cleaned_or_kept_even_when_nothing_changed() {
     assert!(!done.changed && done.kept.is_empty());
     assert!(!fx.leftovers());
 
+    // A crash while the sums were written tears their last line; no file it names exists yet.
+    std::fs::create_dir_all(state.join("kit-new")).unwrap();
+    let h = sha256_hex(b"x");
+    std::fs::write(
+        state.join("kit-new/SHA256SUMS"),
+        format!("{h}  README.txt\n{}", &h[..20]),
+    )
+    .unwrap();
+    let done = fx.assemble().unwrap();
+    assert!(!done.changed && done.kept.is_empty(), "{:?}", done.kept);
+    assert!(!fx.leftovers());
+
     // kit/ gone mid-swap with an incomplete new tree: the old one comes back.
     std::fs::rename(fx.kit(), state.join("kit-old")).unwrap();
     std::fs::create_dir_all(state.join("kit-new")).unwrap();

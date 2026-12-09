@@ -345,8 +345,12 @@ fn listed(tree: &Path) -> Option<Listed> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(_) => return None,
     };
+    // Every line the assembler writes ends in '\n'. A crash while a build wrote its sums leaves
+    // the last one torn, and no file it could name, since the sums go in first; read as a
+    // person's line it would keep the whole build in `kit-extra/`.
+    let whole = sums.rfind('\n').map_or("", |i| &sums[..=i]);
     let mut files = BTreeMap::new();
-    for line in sums.lines() {
+    for line in whole.lines() {
         let (h, rel) = line.split_once("  ")?;
         if !is_sha256(h) || !valid_path(rel) || rel == "SHA256SUMS" {
             return None;

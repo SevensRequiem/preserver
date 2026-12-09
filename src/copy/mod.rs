@@ -35,8 +35,8 @@ use std::time::{Duration, UNIX_EPOCH};
 const STATE: &str = ".state/copy.json";
 /// Trees that are only added to and replaced on the target, never deleted from it, each with
 /// the set that selects it: the personal backups, and `kit-extra/`, a person's own files beside
-/// the generated kit and the old kits assembly kept whole for them. They go before the kit, so
-/// a target's `kit/` is replaced only once what was kept of it is there too.
+/// the generated kit and the old kits assembly kept whole for them. A target's `kit/` is
+/// replaced or deleted only once what was kept of it is there too (`kept_on_target`).
 const PERSONAL: [(&str, &str); 3] = [
     ("github-repos-personal", "personal"),
     ("local-personal", "personal"),
@@ -150,9 +150,10 @@ fn mtime_ns(m: &std::fs::Metadata) -> u64 {
         .unwrap_or_default()
 }
 
-/// Regular files under `dir`, without following links: `(rel, len, mtime_ns)`. Files a
-/// writer is still busy with (`.tmp`, `.copying`) are left for the next run.
-fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, u64, u64)>) -> Result<()> {
+/// Regular files under `dir`, without following links: `(rel, len, mtime_ns)`. With `busy`,
+/// files a writer is still busy with (`.tmp`, `.copying`) are left for the next run; no writer
+/// of ours works in `kit-extra/`, so there such a name is a person's file like any other.
+fn walk(dir: &Path, rel: &str, busy: bool, out: &mut Vec<(String, u64, u64)>) -> Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         r => r.with_context(|| dir.display().to_string())?,
@@ -170,11 +171,12 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, u64, u64)>) -> Result<()> 
         };
         let t = e.file_type()?;
         if t.is_dir() {
-            walk(&e.path(), &rel, out)?;
+            walk(&e.path(), &rel, busy, out)?;
         } else if t.is_file()
-            && !Path::new(&name)
-                .extension()
-                .is_some_and(|x| x == "tmp" || x == "copying")
+            && !(busy
+                && Path::new(&name)
+                    .extension()
+                    .is_some_and(|x| x == "tmp" || x == "copying"))
         {
             let m = e.metadata()?;
             out.push((rel, m.len(), mtime_ns(&m)));
@@ -185,7 +187,7 @@ fn walk(dir: &Path, rel: &str, out: &mut Vec<(String, u64, u64)>) -> Result<()> 
 
 fn tree_bytes(dir: &Path, lim: &Limits) -> Result<u64> {
     let mut files = Vec::new();
-    walk(dir, "", &mut files)?;
+    walk(dir, "", true, &mut files)?;
     Ok(files.iter().map(|(_, len, _)| lim.fp(*len)).sum())
 }
 
@@ -260,6 +262,8 @@ struct Scan {
 /// Read-only, so `--dry-run` can call it. The kit lock is held only while the primary's
 /// `kit/` is read, and only when the kit is asked for: the rest of the scan may be long (a
 /// cold target with big mirrors) or hang (a dead network mount), and assembly waits on it.
+/// Without `wait_kit` (a dry run) a held lock leaves the kit out of the plan rather than wait for
+/// a copy writing the kit to its target, which may be slow or hung.
 #[expect(
     clippy::too_many_lines,
     reason = "one pass over both trees, in plan order"
@@ -277,6 +281,7 @@ fn scan(
     cap: Option<u64>,
     limits: Limits,
     kit_lock: &Path,
+    wait_kit: bool,
 ) -> Result<(Inputs, Scan)> {
     let state: State = dst
         .and_then(|d| read_meta(&d.join(STATE)).ok())
@@ -293,16 +298,17 @@ fn scan(
     let mut personal_meta = HashMap::new();
     for (tree, set) in PERSONAL {
         let want = sets.iter().any(|s| s == set);
+        let busy = tree != "kit-extra";
         let mut files = Vec::new();
         if want {
             plain_dirs(&[&src.join(tree)])?;
-            walk(&src.join(tree), tree, &mut files)?;
+            walk(&src.join(tree), tree, busy, &mut files)?;
         }
         let mut on_target = HashMap::new();
         if let Some(d) = dst {
             plain_dirs(&[&d.join(tree)])?;
             let mut t = Vec::new();
-            walk(&d.join(tree), tree, &mut t)?;
+            walk(&d.join(tree), tree, busy, &mut t)?;
             on_target = t.into_iter().map(|(r, len, _)| (r, len)).collect();
         }
         let ents: Vec<FileEnt> = files
@@ -346,18 +352,33 @@ fn scan(
         }
         None => 0,
     };
-    let primary_kit = || {
-        // Mid-swap `kit/` is missing for a moment: under the lock it never is.
-        let _kit = status::lock(kit_lock)?;
-        kit_dir
+    let primary_kit = || -> Result<Result<_, &str>> {
+        // Mid-swap `kit/` is missing for a moment: under the lock it never is. Asked to stop
+        // at once, `lock_or_stop` tries the lock once.
+        let held = if wait_kit {
+            Some(status::lock(kit_lock)?)
+        } else {
+            status::lock_or_stop(kit_lock, &|| true)?
+        };
+        let Some(_kit) = held else {
+            return Ok(Err(
+                "being assembled or copied right now; plan again in a moment",
+            ));
+        };
+        Ok(kit_dir
             .is_dir()
             .then(|| kit_scan(&kit_dir, &limits))
-            .transpose()
+            .transpose()?
+            .ok_or("not on the primary yet"))
     };
-    let kit = if !sets.iter().any(|s| s == "kit") {
+    let kit = if sets.iter().any(|s| s == "kit") {
+        Some(primary_kit()?.map_err(str::to_string))
+    } else {
         other_kept += kit_have;
         None
-    } else if let Some((entries, kit_mark, bytes)) = primary_kit()? {
+    };
+    let kit = kit.map(|read| {
+        let (entries, kit_mark, bytes) = read?;
         kit_files = entries.len();
         let present = dst.is_some_and(|d| {
             if limits.kit_tar() {
@@ -367,19 +388,16 @@ fn scan(
             }
         });
         if limits.kit_tar() && limits.max_file.is_some_and(|m| bytes > m) {
-            Some(Err(
+            return Err(
                 "kit.tar would exceed the FAT32 4 GiB limit; format the target as exFAT".into(),
-            ))
-        } else {
-            Some(Ok(KitIn {
-                bytes,
-                unchanged: present && state.kit == kit_mark,
-                have_bytes: kit_have,
-            }))
+            );
         }
-    } else {
-        Some(Err("not on the primary yet".to_string()))
-    };
+        Ok(KitIn {
+            bytes,
+            unchanged: present && state.kit == kit_mark,
+            have_bytes: kit_have,
+        })
+    });
 
     let mut selected: Vec<_> = cat.sets.iter().filter(|s| sets.contains(&s.name)).collect();
     selected.sort_by_key(|s| s.priority);
@@ -570,9 +588,11 @@ fn execute(
         *size,
         limits.clone(),
         env.kit_lock,
+        true,
     )?;
     let mut plan: Plan = plan::plan(&inputs)?;
     plan.skipped.splice(0..0, scanned.skipped.iter().cloned());
+    let mut skipped = scanned.skipped.clone();
     (env.say)(&plan::render(&plan, &target.name(), &limits));
     prog.bytes_total.store(plan.write, Ordering::Relaxed);
     let files_total = plan.personal.len()
@@ -597,15 +617,32 @@ fn execute(
         root: &root,
     };
 
+    // Why the target's kit was left as it was, when it had to be.
+    let mut held = None;
+    let mut early = Vec::new();
     for d in &plan.deletes {
         if d == "kit" {
-            exec::delete_kit(&dst)?;
-            state.kit.clear();
+            let _kit = status::lock(env.kit_lock)?;
+            match kept_on_target(&ctx, &src, &dst, &limits, &mut state, &mut skipped)? {
+                Ok(copied) => {
+                    early = copied;
+                    exec::delete_kit(&dst)?;
+                    state.kit.clear();
+                }
+                Err(why) => held = Some(why),
+            }
+            write_state(&state_file, &state)?;
         } else {
             exec::delete_set(&dst, d)?;
         }
     }
-    let written = exec::copy_personal(&ctx, &src, &dst, &plan.personal)?;
+    let todo: Vec<FileEnt> = plan
+        .personal
+        .iter()
+        .filter(|f| !early.contains(&f.rel))
+        .cloned()
+        .collect();
+    let written = exec::copy_personal(&ctx, &src, &dst, &todo)?;
     for (rel, sha256) in written {
         let (size, mtime_ns) = scanned.personal_meta[&rel];
         state.personal.insert(
@@ -626,13 +663,18 @@ fn execute(
         // An assembly may have swapped the kit since the scan; under the lock it cannot, so
         // what is copied and marked is one kit.
         let _kit = status::lock(env.kit_lock)?;
-        let (entries, mark, _) = kit_scan(&kit_src, &limits)?;
-        if k.tar {
-            exec::copy_kit_tar(&ctx, &kit_src, &dst, &entries, in_place)?;
-        } else {
-            exec::copy_kit_tree(&ctx, &kit_src, &dst, &entries, in_place)?;
+        match kept_on_target(&ctx, &src, &dst, &limits, &mut state, &mut skipped)? {
+            Ok(_) => {
+                let (entries, mark, _) = kit_scan(&kit_src, &limits)?;
+                if k.tar {
+                    exec::copy_kit_tar(&ctx, &kit_src, &dst, &entries, in_place)?;
+                } else {
+                    exec::copy_kit_tree(&ctx, &kit_src, &dst, &entries, in_place)?;
+                }
+                state.kit = mark;
+            }
+            Err(why) => held = Some(why),
         }
-        state.kit = mark;
         write_state(&state_file, &state)?;
     }
     for step in &plan.sets {
@@ -651,21 +693,105 @@ fn execute(
     let _ = std::fs::remove_file(dst.join(".INDEX.html.tmp"));
     index::write(&cat, &dst)?;
     platform::sync_fs(&dst)?;
-    if !scanned.skipped.is_empty() {
-        let names: Vec<&str> = scanned
-            .skipped
-            .iter()
-            .take(5)
-            .map(|(n, _)| n.as_str())
-            .collect();
+    if let Some(why) = &held {
+        (env.say)(&format!("kit: left as it was on the target: {why}\n"));
+    }
+    if !skipped.is_empty() {
+        let names: Vec<&str> = skipped.iter().take(5).map(|(n, _)| n.as_str()).collect();
+        let fix = if skipped.iter().any(|(_, r)| r == plan::FAT_REASON) {
+            "format it as exFAT or use another target"
+        } else {
+            "rename them or use another target"
+        };
         bail!(
-            "{} personal files cannot go on this target ({}), so it is not a complete backup: {}; format it as exFAT or use another target",
-            scanned.skipped.len(),
-            scanned.skipped[0].1,
+            "{} personal files cannot go on this target ({}), so it is not a complete backup: {}; {fix}",
+            skipped.len(),
+            skipped[0].1,
             names.join(", ")
         );
     }
+    if let Some(why) = held {
+        bail!("the kit on the target was left as it was: {why}");
+    }
     Ok(None)
+}
+
+/// Puts on the target every file of the primary's `kit-extra/kit-kept-*` trees it lacks, the
+/// names copied, or, inside, why the target's kit must stay as it is. Assembly moves a former
+/// `kit/` that holds a person's file there whole (until it manages to, the tree waits in
+/// `.state/kit-old/`), and a copy may have put that file in the target's `kit/`: replacing or
+/// deleting that kit first would leave the file on the primary alone. Called under the kit
+/// lock, so no tree is kept meanwhile; the scan listed `kit-extra/` without it, and a long
+/// personal copy gives an assembly time to keep one after that.
+fn kept_on_target(
+    ctx: &Ctx,
+    src: &Path,
+    dst: &Path,
+    limits: &Limits,
+    state: &mut State,
+    skipped: &mut Vec<(String, String)>,
+) -> Result<Result<Vec<String>, String>> {
+    if std::fs::symlink_metadata(src.join(".state/kit-old")).is_ok() {
+        return Ok(Err(
+            "the primary's last kit assembly has not put its old kit aside yet; the next one does"
+                .into(),
+        ));
+    }
+    let (extra, there) = (src.join("kit-extra"), dst.join("kit-extra"));
+    plain_dirs(&[&extra, &there])?;
+    let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+    walk(&extra, "kit-extra", false, &mut ours)?;
+    walk(&there, "kit-extra", false, &mut theirs)?;
+    let theirs: HashMap<String, u64> = theirs.into_iter().map(|(r, len, _)| (r, len)).collect();
+    let mut meta = HashMap::new();
+    let late: Vec<FileEnt> = ours
+        .into_iter()
+        .filter(|(rel, len, _)| {
+            rel.split('/')
+                .nth(1)
+                .is_some_and(|t| t.starts_with("kit-kept-"))
+                && theirs.get(rel) != Some(len)
+        })
+        .map(|(rel, len, mtime)| {
+            meta.insert(rel.clone(), (len, mtime));
+            FileEnt {
+                rel,
+                len,
+                sha256: String::new(),
+            }
+        })
+        .collect();
+    let mut refused = Vec::new();
+    let admitted = limits.admit(&late, "", &mut refused);
+    if let Some((name, _)) = refused.first() {
+        let why = format!("{name} cannot go on this target");
+        for r in refused {
+            if !skipped.contains(&r) {
+                skipped.push(r);
+            }
+        }
+        return Ok(Err(why));
+    }
+    ctx.prog
+        .bytes_total
+        .fetch_add(admitted.iter().map(|f| f.len).sum(), Ordering::Relaxed);
+    ctx.prog
+        .files_total
+        .fetch_add(admitted.len() as u64, Ordering::Relaxed);
+    let mut copied = Vec::new();
+    for (rel, sha256) in exec::copy_personal(ctx, src, dst, &admitted)? {
+        let (size, mtime_ns) = meta[&rel];
+        state.personal.insert(
+            rel.clone(),
+            Copied {
+                size,
+                mtime_ns,
+                sha256,
+            },
+        );
+        copied.push(rel);
+    }
+    Ok(Ok(copied))
 }
 
 fn write_state(file: &Path, state: &State) -> Result<()> {
@@ -1061,6 +1187,7 @@ fn dry_run(
                 size,
                 limits.clone(),
                 env.kit_lock,
+                false,
             )?;
             (i, s.skipped, limits, String::new())
         }
@@ -1081,6 +1208,7 @@ fn dry_run(
                 Some(size),
                 limits.clone(),
                 env.kit_lock,
+                false,
             )?;
             let note = format!(
                 "note: {} is not connected; planned for an empty {} exFAT target\n",

@@ -23,6 +23,8 @@ struct Fake {
     said: Mutex<String>,
     /// A target of this many bytes, one byte per cluster: free is what its files leave.
     capacity: Mutex<Option<u64>>,
+    /// Runs once when the lane next says something: right after a run's plan, before it writes.
+    on_say: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 fn du(p: &Path) -> u64 {
@@ -64,6 +66,7 @@ impl Fake {
             fstype: Mutex::new("ext4".into()),
             said: Mutex::new(String::new()),
             capacity: Mutex::new(None),
+            on_say: Mutex::new(None),
         };
         f.version(
             "keys",
@@ -125,7 +128,13 @@ impl Fake {
             }
         };
         let fstype = |_: &Target, _: &Path| self.fstype.lock().unwrap().clone();
-        let say = |s: &str| self.said.lock().unwrap().push_str(s);
+        let say = |s: &str| {
+            self.said.lock().unwrap().push_str(s);
+            let hook = self.on_say.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        };
         let cap = *self.capacity.lock().unwrap();
         let free = |_: &Path| match cap {
             Some(c) => Ok((c.saturating_sub(du(&self.target())), c)),
@@ -330,6 +339,145 @@ fn a_file_a_copy_put_in_a_targets_kit_survives_the_kit_being_replaced() {
     assert_eq!(read(&f.dst().join(&kept).join("README")), "read me");
 }
 
+/// The single tree under the primary's `kit-extra/` named `kit-kept-*`, relative to the archive.
+fn kept_tree(f: &Fake) -> PathBuf {
+    let extra = f.primary().join("preserver/kit-extra");
+    let kept: Vec<PathBuf> = std::fs::read_dir(&extra)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.to_string_lossy().starts_with("kit-kept-"))
+        .map(|n| Path::new("kit-extra").join(n))
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    kept[0].clone()
+}
+
+#[test]
+fn a_tree_kept_after_the_scan_reaches_the_target_before_its_kit_is_replaced() {
+    let f = Fake::new();
+    write(&f.primary().join("preserver/kit/extra/howto.txt"), b"howto");
+    assert_eq!(f.copy(&["kit"]).state, JobState::Done);
+    // The kit changed since that copy, so the next one replaces the target's.
+    write(&f.primary().join("preserver/kit/README"), b"read me again");
+
+    // An assembly between the scan and the kit's turn keeps the old kit/, howto.txt in it,
+    // where the scan's listing of kit-extra/ never saw it.
+    let (set, bins) = kit_inputs(&f);
+    let (archive, lock) = (f.primary().join("preserver"), f.kit_lock());
+    *f.on_say.lock().unwrap() = Some(Box::new(move || {
+        let done = crate::kit::assemble(
+            &archive,
+            &set,
+            &bins,
+            &|| crate::status::lock(&lock),
+            jiff::Timestamp::now(),
+        )
+        .unwrap();
+        assert_eq!(done.kept.len(), 1);
+    }));
+    let job = f.copy(&["kit"]);
+    assert!(f.on_say.lock().unwrap().is_none(), "the assembly ran");
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert!(f.dst().join("kit/KIT.toml").is_file());
+    let kept = kept_tree(&f);
+    assert_eq!(read(&f.dst().join(&kept).join("extra/howto.txt")), "howto");
+    // Recorded like any personal file, so the next copy writes nothing again.
+    assert_eq!(f.copy(&["kit"]).progress.bytes_done, 0);
+}
+
+/// Leaves the primary as an assembly whose disposal failed after the swap does: the old kit in
+/// `.state/kit-old/`, a new one in `kit/`.
+fn old_kit_pending(f: &Fake, new_file: &[u8]) {
+    let archive = f.primary().join("preserver");
+    std::fs::create_dir_all(archive.join(".state")).unwrap();
+    std::fs::rename(archive.join("kit"), archive.join(".state/kit-old")).unwrap();
+    write(&archive.join("kit/README"), b"new");
+    write(&archive.join("kit/new.bin"), new_file);
+}
+
+#[test]
+fn a_kit_waiting_to_be_put_aside_on_the_primary_keeps_the_targets_kit() {
+    let f = Fake::new();
+    write(&f.primary().join("preserver/kit/extra/howto.txt"), b"howto");
+    assert_eq!(f.copy(&["kit"]).state, JobState::Done);
+    old_kit_pending(&f, b"x");
+
+    let job = f.copy(&["kit"]);
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.error.unwrap_or_default();
+    assert!(err.contains("left as it was"), "{err}");
+    assert_eq!(read(&f.dst().join("kit/extra/howto.txt")), "howto");
+    assert_eq!(read(&f.dst().join("kit/README")), "read me");
+
+    // The next assembly puts the old kit aside; then the copy carries it and replaces the kit.
+    let (set, bins) = kit_inputs(&f);
+    f.assemble(&set, &bins).unwrap();
+    let job = f.copy(&["kit"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert!(f.dst().join("kit/KIT.toml").is_file());
+    let extra = f.primary().join("preserver/kit-extra");
+    let howto = std::fs::read_dir(&extra)
+        .unwrap()
+        .map(|e| Path::new("kit-extra").join(e.unwrap().file_name()))
+        .find(|k| {
+            f.primary()
+                .join("preserver")
+                .join(k)
+                .join("extra/howto.txt")
+                .is_file()
+        })
+        .expect("a kept tree with howto.txt");
+    assert_eq!(read(&f.dst().join(howto).join("extra/howto.txt")), "howto");
+}
+
+#[test]
+fn a_kit_dropped_for_room_stays_while_its_kept_files_are_not_on_the_target() {
+    let f = Fake::new();
+    write(&f.primary().join("preserver/kit/extra/howto.txt"), b"howto");
+    assert_eq!(f.copy(&["kit", "-personal"]).state, JobState::Done);
+    old_kit_pending(&f, &vec![7u8; 1_000_000]);
+    *f.capacity.lock().unwrap() = Some(du(&f.target()) + 1000);
+
+    let job = f.copy(&["kit", "-personal"]);
+    assert!(f.said.lock().unwrap().contains("kit"));
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.error.unwrap_or_default();
+    assert!(err.contains("left as it was"), "{err}");
+    assert_eq!(read(&f.dst().join("kit/extra/howto.txt")), "howto");
+}
+
+#[test]
+fn dry_run_never_waits_on_a_copy_writing_the_kit() {
+    let f = Fake::new();
+    let cat = Catalog::embedded().unwrap();
+    let sets = rules::resolve_sets(&cat, &["kit".into()]).unwrap();
+    let primary: DriveId = PRIMARY.parse().unwrap();
+    let held = crate::status::lock(&f.kit_lock()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            tx.send(f.with_env(|env| dry_run(env, &primary, &f.dir_target(), &sets, None)))
+                .unwrap();
+        });
+        let text = rx.recv_timeout(Duration::from_secs(60));
+        drop(held);
+        let text = text.expect("the dry run waited on the kit lock").unwrap();
+        assert!(text.contains("being assembled or copied"), "{text}");
+    });
+    let text = f
+        .with_env(|env| dry_run(env, &primary, &f.dir_target(), &sets, None))
+        .unwrap();
+    assert!(!text.contains("being assembled or copied"), "{text}");
+}
+
+#[test]
+fn a_tmp_name_in_kit_extra_is_a_persons_file() {
+    let f = Fake::new();
+    write(&f.primary().join("preserver/kit-extra/draft.tmp"), b"draft");
+    assert_eq!(f.copy(&["kit"]).state, JobState::Done);
+    assert_eq!(read(&f.dst().join("kit-extra/draft.tmp")), "draft");
+}
+
 #[test]
 fn a_copy_without_the_kit_never_waits_on_the_kit_lock() {
     let f = Fake::new();
@@ -440,6 +588,11 @@ fn a_kit_extra_file_the_target_cannot_hold_fails_the_job() {
     assert_eq!(job.state, JobState::Failed);
     let err = job.error.unwrap_or_default();
     assert!(err.contains("kit-extra/a:b.txt"), "{err}");
+    // Already exFAT: the name is the trouble, not the filesystem.
+    assert!(
+        err.contains("rename them") && !err.contains("format it as exFAT"),
+        "{err}"
+    );
     assert_eq!(read(&f.dst().join("kit-extra/notes.txt")), "mine");
 }
 
