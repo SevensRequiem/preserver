@@ -29,7 +29,11 @@ mkdir "%RUN%" || exit /b 1
 
 set "BIN="
 call :try "preserver/release/preserver-x86_64-pc-windows-msvc.exe"
-if not defined BIN for %%h in ("%KIT%\preserver\host\preserver-*-pc-windows-*.exe") do (
+rem The arch is spelled out: preserver-*-pc-windows-* also matches preserver-gui-*, a window
+rem that ignores its arguments. Windows on ARM runs x86_64 builds too.
+set "ARCHS=x86_64"
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "ARCHS=aarch64 x86_64"
+for %%a in (%ARCHS%) do for %%h in ("%KIT%\preserver\host\preserver-%%a-pc-windows-*.exe") do (
   if not defined BIN call :try "preserver/host/%%~nxh"
 )
 if defined BIN (

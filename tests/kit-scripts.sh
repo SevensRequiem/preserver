@@ -132,6 +132,12 @@ clean_run restore-github && ok "all refs, newest snapshot, run dir removed"
 
 go "$t/agebin:$withgit" restore-github.sh "$gh" "$t/r2" owner/repo || fail "restore-github with age on PATH"
 ! grep -q kit "$AGELOG" && grep -q path "$AGELOG" && ok "an age on PATH comes first" || fail "age on PATH not preferred"
+mkdir -p "$t/oldage"
+printf '#!/bin/sh\ncase $1 in --version) echo v1.0.0; exit 0 ;; esac\necho old >>"$AGELOG"\nexit 1\n' >"$t/oldage/age"
+chmod +x "$t/oldage/age"
+go "$t/oldage:$withgit" restore-github.sh "$gh" "$t/r5" || fail "restore-github with an age older than 1.1 on PATH"
+grep -q "older than 1.1" "$t/out" && grep -qx kit "$AGELOG" && ! grep -qx old "$AGELOG" &&
+	ok "an age older than 1.1 on PATH is passed over for the kit's" || fail "an age older than 1.1 was used"
 go "$t/agebin:$withgit" restore-github.sh "$gh" "$t/r2" owner/repo && fail "restored over a non-empty dir"
 grep -q "is not empty, skipped" "$t/out" && ok "a non-empty destination is skipped" || fail "no skip message"
 

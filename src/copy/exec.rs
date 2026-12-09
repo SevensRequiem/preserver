@@ -5,11 +5,13 @@
 
 use super::plan::{Action, FileEnt, Have, SetStep};
 use crate::platform;
-use crate::public::versioned::{clear_other_stages, plain_dirs, read_set_file, version_dirs};
+use crate::public::versioned::{
+    clear_other_stages, plain_dirs, read_meta, read_set_file, version_dirs,
+};
 use crate::resolve::hex;
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -464,6 +466,47 @@ pub(crate) enum KitKind {
     Link(PathBuf),
 }
 
+/// Refuses a kit copy that is not one generation of the primary's kit: every file its
+/// `SHA256SUMS` lists must have been copied with that hash. Assembly swaps the primary's `kit/`
+/// with no lock this lane shares, and a name both generations hold reopens into the new tree,
+/// so a copy across a swap could pair the old `SHA256SUMS` with new binaries, which the kit's
+/// scripts then refuse. `Vanished` makes the job plan again. A kit without `SHA256SUMS` (made by
+/// hand) has nothing to agree with.
+fn one_generation(src: &Path, copied: &HashMap<&str, String>) -> Result<()> {
+    let Some(want) = copied.get("SHA256SUMS") else {
+        return Ok(());
+    };
+    let again = |what: &str| anyhow!(Vanished(format!("kit/{what} as kit/SHA256SUMS lists it")));
+    let sums = read_meta(&src.join("SHA256SUMS")).map_err(|_| again("SHA256SUMS"))?;
+    if hex(&Sha256::digest(&sums)) != *want {
+        return Err(again("SHA256SUMS"));
+    }
+    let text = std::str::from_utf8(&sums).map_err(|_| again("SHA256SUMS"))?;
+    for line in text.lines() {
+        let Some((h, rel)) = line.split_once("  ") else {
+            return Err(again("SHA256SUMS"));
+        };
+        if copied.get(rel).is_none_or(|got| got != h) {
+            return Err(again(rel));
+        }
+    }
+    Ok(())
+}
+
+/// Hashes what a reader passes on.
+struct HashRead<R> {
+    r: R,
+    h: Sha256,
+}
+
+impl<R: Read> Read for HashRead<R> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let n = self.r.read(b)?;
+        self.h.update(&b[..n]);
+        Ok(n)
+    }
+}
+
 /// The kit as one `kit.tar`, hashed while it is written and read back against that hash.
 pub(crate) fn copy_kit_tar(
     ctx: &Ctx,
@@ -502,6 +545,7 @@ pub(crate) fn copy_kit_tar(
             prog: ctx.prog,
         });
         tar.follow_symlinks(false);
+        let mut copied = HashMap::new();
         for (rel, kind) in entries {
             if (ctx.stop)() {
                 return Err(anyhow!(Halted));
@@ -511,10 +555,18 @@ pub(crate) fn copy_kit_tar(
             match kind {
                 KitKind::Dir => tar.append_dir(&name, &path)?,
                 KitKind::File(_) => {
-                    let mut f = platform::open_nofollow(&path)
+                    let f = platform::open_nofollow(&path)
                         .map_err(|_| anyhow!(Vanished(path.display().to_string())))?;
-                    tar.append_file(&name, &mut f)
+                    // What append_file writes, with the bytes hashed on the way.
+                    let mut hd = tar::Header::new_gnu();
+                    hd.set_metadata(&f.metadata()?);
+                    let mut r = HashRead {
+                        r: f,
+                        h: Sha256::new(),
+                    };
+                    tar.append_data(&mut hd, &name, &mut r)
                         .with_context(|| path.display().to_string())?;
+                    copied.insert(rel.as_str(), hex(&r.h.finalize()));
                 }
                 KitKind::Link(target) => {
                     let mut h = tar::Header::new_gnu();
@@ -526,6 +578,7 @@ pub(crate) fn copy_kit_tar(
             }
             ctx.prog.files.fetch_add(1, Ordering::Relaxed);
         }
+        one_generation(src, &copied)?;
         let w = tar.into_inner()?;
         w.f.sync_all()?;
         Ok(hex(&w.h.finalize()))
@@ -563,6 +616,7 @@ pub(crate) fn copy_kit_tree(
     }
     ensure_dir(archive, ".kit-staging")?;
     let mut check = Vec::new();
+    let mut copied = HashMap::new();
     for (rel, kind) in entries {
         let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
         let leaf = rel.rsplit('/').next().unwrap_or(rel);
@@ -573,6 +627,7 @@ pub(crate) fn copy_kit_tree(
             KitKind::File(_) => {
                 let dst = ensure_dir(&stage, parent)?.join(leaf);
                 let h = copy_file(ctx, &src.join(rel), &dst, "")?;
+                copied.insert(rel.as_str(), h.clone());
                 check.push((dst, h));
             }
             KitKind::Link(target) => {
@@ -580,6 +635,7 @@ pub(crate) fn copy_kit_tree(
             }
         }
     }
+    one_generation(src, &copied)?;
     platform::sync_fs(&stage)?;
     verify(&check)?;
     retire(&live, &archive.join(".kit-old"))?;
@@ -662,6 +718,63 @@ mod tests {
         };
         let err = copy_file(&full, &src, &dst, "").unwrap_err().to_string();
         assert!(err.contains("ran out of room"), "{err}");
+    }
+
+    /// A kit/ on the primary: `a` and the `SHA256SUMS` that lists it.
+    fn kit_generation(src: &Path, a: &[u8]) {
+        std::fs::write(src.join("a"), a).unwrap();
+        let sums = format!("{}  a\n", hex(&Sha256::digest(a)));
+        std::fs::write(src.join("SHA256SUMS"), sums).unwrap();
+    }
+
+    #[test]
+    fn a_kit_copied_across_an_assembly_swap_is_planned_again() {
+        for tar in [false, true] {
+            let tmp = TempDir::new();
+            let (src, archive) = (tmp.path().join("kit"), tmp.path().join("target"));
+            std::fs::create_dir_all(&src).unwrap();
+            std::fs::create_dir_all(&archive).unwrap();
+            kit_generation(&src, b"old a");
+            let entries = [
+                ("SHA256SUMS".to_string(), KitKind::File(0)),
+                ("a".to_string(), KitKind::File(0)),
+            ];
+            let copy = |stop: &(dyn Fn() -> bool + Sync)| {
+                let prog = Prog::default();
+                let c = ctx(&prog, stop, tmp.path());
+                if tar {
+                    copy_kit_tar(&c, &src, &archive, &entries, false)
+                } else {
+                    copy_kit_tree(&c, &src, &archive, &entries, false)
+                }
+            };
+            // The assembly lands once SHA256SUMS is copied and before `a` is: the stop flag is
+            // read per tar entry, and per chunk of a tree copy.
+            let (calls, swapped) = (AtomicU64::new(0), AtomicBool::new(false));
+            let swap = || {
+                let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
+                let after_sums = if tar {
+                    n == 2
+                } else {
+                    archive.join(".kit-staging/SHA256SUMS").exists()
+                };
+                if after_sums && !swapped.swap(true, Ordering::Relaxed) {
+                    kit_generation(&src, b"new a");
+                }
+                false
+            };
+            let e = copy(&swap).unwrap_err();
+            assert!(swapped.load(Ordering::Relaxed), "tar {tar}");
+            assert!(e.is::<Vanished>(), "tar {tar}: {e:#}");
+            assert!(!archive.join("kit").exists() && !archive.join("kit.tar").exists());
+            assert!(!archive.join("kit.tar.copying").exists());
+
+            // Planned again, the copy is one generation.
+            copy(&|| false).unwrap();
+            if !tar {
+                assert_eq!(std::fs::read(archive.join("kit/a")).unwrap(), b"new a");
+            }
+        }
     }
 
     #[test]

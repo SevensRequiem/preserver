@@ -33,7 +33,8 @@ What is in the kit
                    SHA256SUMS and its ML-DSA-65 signature SHA256SUMS.mldsa65
   preserver/host/  the preserver that built this kit, compiled on that machine
   scripts/         the scripts above; common.sh holds what they share
-  extra/           files someone put here by hand; every new kit keeps them
+  extra/           files someone put here by hand; every new kit keeps them, and moves here
+                   any file found elsewhere in the kit that SHA256SUMS does not list
 
 A folder preserver/release is missing when no preserver release existed yet; KIT.toml says so
 under "missing".
@@ -48,7 +49,7 @@ backup you name, the way preserver does.
 
 One backup, a repository snapshot (.bundle.age) or a folder archive (.tar.zst.age):
 
-  sh kit/scripts/restore.sh preserver/local-personal/FOLDER/2026-11/L0.tar.zst.age ~/restored
+  sh kit/scripts/restore.sh local-personal/FOLDER/2026-11/L0.tar.zst.age ~/restored
 
 restore.sh uses the kit's preserver (the release build for this machine, else the host build)
 and runs "preserver restore FILE DEST". A differential archive (D01.tar.zst.age and so on) is
@@ -60,7 +61,7 @@ archive. Without preserver, files deleted since the month's full archive are not
 
 All GitHub repositories at once, newest snapshot of each, with age and git:
 
-  sh kit/scripts/restore-github.sh preserver/github-repos-personal ~/repos
+  sh kit/scripts/restore-github.sh github-repos-personal ~/repos
 
 To install preserver itself (into ~/.local/bin, with its user services):
 

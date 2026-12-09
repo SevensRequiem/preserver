@@ -327,6 +327,124 @@ fn extra_survives_every_assembly() {
 }
 
 #[test]
+fn files_a_person_adds_to_a_generated_kit_move_to_extra() {
+    let fx = Fx::new();
+    fx.full_version();
+    fx.assemble().unwrap();
+    let kit = fx.kit();
+    std::fs::write(kit.join("notes.txt"), b"mine").unwrap();
+    std::fs::write(kit.join("age/age-v1.3.0-linux-amd64.tar.gz"), b"older age").unwrap();
+    std::fs::create_dir_all(kit.join("tools/sub")).unwrap();
+    std::fs::write(kit.join("tools/sub/x.sh"), b"echo x").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("notes.txt", kit.join("notes.link")).unwrap();
+    for host in [b"host v2", b"host v3"] {
+        fx.host(host);
+        assert!(matches!(fx.assemble().unwrap(), Outcome::Assembled));
+        for (rel, data) in [
+            ("notes.txt", &b"mine"[..]),
+            ("age/age-v1.3.0-linux-amd64.tar.gz", b"older age"),
+            ("tools/sub/x.sh", b"echo x"),
+        ] {
+            assert_eq!(std::fs::read(kit.join("extra").join(rel)).unwrap(), data);
+            assert!(!kit.join(rel).exists(), "{rel} left outside extra/");
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_link(kit.join("extra/notes.link")).unwrap(),
+            Path::new("notes.txt")
+        );
+        assert_sums(&kit);
+        assert!(!fx.leftovers());
+    }
+
+    // A stray whose extra/ name is taken fails the assembly; nothing is overwritten or lost.
+    let before = files(&kit);
+    std::fs::write(kit.join("notes.txt"), b"newer notes").unwrap();
+    fx.host(b"host v4");
+    let err = format!("{:#}", fx.assemble().err().unwrap());
+    assert!(err.contains("both exist"), "{err}");
+    assert_eq!(
+        std::fs::read(kit.join("notes.txt")).unwrap(),
+        b"newer notes"
+    );
+    assert_eq!(std::fs::read(kit.join("extra/notes.txt")).unwrap(), b"mine");
+    let mut want = before;
+    want.push("notes.txt".into());
+    want.sort();
+    assert_eq!(files(&kit), want);
+    assert!(!fx.leftovers());
+}
+
+#[test]
+fn a_failed_rename_into_place_puts_the_old_kit_back() {
+    let fx = Fx::new();
+    fx.full_version();
+    fx.assemble().unwrap();
+    let before = files(&fx.kit());
+    let kit_toml = std::fs::read(fx.kit().join("KIT.toml")).unwrap();
+    fx.host(b"host v2");
+    let (state, gone) = (fx.archive().join(".state"), fx.tmp.path().join("gone"));
+    let mut calls = 0;
+    // The third tick is the one between the rename path's two renames: taking kit-new away
+    // there makes the second rename fail, as a held file does on Windows.
+    let r = assemble_with(
+        &fx.archive(),
+        &set(),
+        &fx.bins(),
+        Timestamp::now(),
+        false,
+        &mut || {
+            calls += 1;
+            if calls == 3 {
+                std::fs::rename(state.join("kit-new"), &gone)?;
+            }
+            Ok(())
+        },
+    );
+    assert!(r.is_err());
+    assert_eq!(files(&fx.kit()), before);
+    assert_eq!(std::fs::read(fx.kit().join("KIT.toml")).unwrap(), kit_toml);
+    assert!(!fx.leftovers());
+    std::fs::remove_dir_all(&gone).unwrap();
+    assert!(matches!(fx.assemble().unwrap(), Outcome::Assembled));
+    assert_sums(&fx.kit());
+}
+
+#[test]
+fn restore_bat_never_takes_the_gui_for_the_cli() {
+    fn glob(p: &str, s: &str) -> bool {
+        match p.split_once('*') {
+            None => p == s,
+            Some((head, rest)) => s.strip_prefix(head).is_some_and(|s| {
+                (0..=s.len()).any(|i| s.is_char_boundary(i) && glob(rest, &s[i..]))
+            }),
+        }
+    }
+    let (_, bat) = EMBEDDED
+        .iter()
+        .find(|(rel, _)| *rel == "scripts/restore.bat")
+        .unwrap();
+    let pats: Vec<&str> = bat
+        .lines()
+        .filter_map(|l| l.split_once(r"\preserver\host\"))
+        .map(|(_, p)| p.split('"').next().unwrap())
+        .collect();
+    assert_eq!(pats.len(), 1, "{pats:?}");
+    for arch in ["x86_64", "aarch64"] {
+        let takes = |name: &str| pats.iter().any(|p| glob(&p.replace("%%a", arch), name));
+        assert!(
+            takes(&format!("preserver-{arch}-pc-windows-msvc.exe")),
+            "{pats:?}"
+        );
+        assert!(
+            !takes(&format!("preserver-gui-{arch}-pc-windows-msvc.exe")),
+            "{pats:?}"
+        );
+    }
+}
+
+#[test]
 fn a_hand_made_kit_becomes_extra() {
     let fx = Fx::new();
     fx.full_version();

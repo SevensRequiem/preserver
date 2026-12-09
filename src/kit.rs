@@ -2,7 +2,8 @@
 //! verified `.state/kit/<version>/` (links, each file checked against that version's
 //! `SHA256SUMS`), the embedded scripts and README, and the running binary, then swaps it in
 //! whole. `KIT.toml` is written last, so a tree with it is complete; a `kit/` without it was made
-//! by hand and its contents move to `extra/`, which every new kit carries over.
+//! by hand and its contents move to `extra/`, which every new kit carries over. So does any file
+//! a person adds to a generated tree outside `extra/`: whatever its `SHA256SUMS` does not list.
 
 use crate::catalog::Set;
 use crate::copy::exec::plain_file;
@@ -11,11 +12,11 @@ use crate::mirror::generation::valid_path;
 use crate::platform;
 use crate::public::versioned::{SetFile, link_or_copy, plain_dirs, read_meta, version_dirs};
 use crate::resolve::hex;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -97,6 +98,9 @@ pub(crate) fn running() -> io::Result<Vec<Bin>> {
     }];
     let gui = exe.with_file_name(format!("preserver-gui{sfx}"));
     if gui.is_file() {
+        // The GUI is a glibc build next to the static musl CLI: musl cannot dlopen the display
+        // libraries.
+        let triple = triple.replace("-musl", "-gnu");
         out.push(Bin {
             name: format!("preserver-gui-{triple}{sfx}"),
             path: gui,
@@ -320,23 +324,38 @@ enum Live {
     Absent,
     /// No `KIT.toml` the assembler wrote: a person's tree, which becomes `extra/`.
     HandMade,
-    /// The inputs hash its `KIT.toml` records.
-    Complete(String),
+    /// The inputs hash its `KIT.toml` records, and every file its `SHA256SUMS` lists: anything
+    /// else in the tree outside `extra/` was put there by a person.
+    Complete {
+        inputs: String,
+        listed: BTreeSet<String>,
+    },
 }
 
-/// Only a `KIT.toml` that reads as the assembler's marks the tree as generated. Anything else
-/// (missing, a link, unreadable, not ours) counts as hand-made: the whole tree is then carried
-/// into `extra/`, which costs links, where taking it for generated would delete a person's files.
+/// Only a `KIT.toml` that reads as the assembler's, next to a `SHA256SUMS` that reads, marks
+/// the tree as generated. Anything else (missing, a link, unreadable, not ours) counts as
+/// hand-made: the whole tree is then carried into `extra/`, which costs links, where taking it
+/// for generated would delete a person's files.
 fn live(kit: &Path) -> Live {
     if std::fs::symlink_metadata(kit).is_err() {
         return Live::Absent;
     }
-    let kf = read_meta(&kit.join("KIT.toml"))
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|t| toml::from_str::<KitFile>(&t).ok());
-    match kf {
-        Some(kf) if kf.format > 0 && !kf.inputs.is_empty() => Live::Complete(kf.inputs),
+    let text = |name: &str| {
+        read_meta(&kit.join(name))
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+    };
+    let kf = text("KIT.toml").and_then(|t| toml::from_str::<KitFile>(&t).ok());
+    let listed = text("SHA256SUMS").and_then(|t| {
+        t.lines()
+            .map(|l| l.split_once("  ").map(|(_, rel)| rel.to_string()))
+            .collect::<Option<BTreeSet<_>>>()
+    });
+    match (kf, listed) {
+        (Some(kf), Some(listed)) if kf.format > 0 && !kf.inputs.is_empty() => Live::Complete {
+            inputs: kf.inputs,
+            listed,
+        },
         _ => Live::HandMade,
     }
 }
@@ -370,22 +389,64 @@ fn carry(from: &Path, to: &Path) -> Result<()> {
     std::fs::create_dir_all(to).with_context(|| to.display().to_string())?;
     for e in std::fs::read_dir(from).with_context(|| from.display().to_string())? {
         let e = e?;
-        let (src, dst) = (e.path(), to.join(e.file_name()));
-        let t = e.file_type()?;
+        carry_entry(&e.path(), &to.join(e.file_name()), e.file_type()?)?;
+    }
+    Ok(())
+}
+
+fn carry_entry(src: &Path, dst: &Path, t: std::fs::FileType) -> Result<()> {
+    if t.is_dir() {
+        carry(src, dst)
+    } else if t.is_file() {
+        if !link_or_copy(src, dst) {
+            bail!("could not carry {} into the new kit", src.display());
+        }
+        Ok(())
+    } else if t.is_symlink() {
+        copy_link(src, dst)
+    } else {
+        bail!(
+            "{} is not a file, directory or link; move it out of the kit",
+            src.display()
+        )
+    }
+}
+
+/// Carries what a person added to a generated tree into the new kit's `extra/`, under the same
+/// path: every file or link outside `extra/` that the tree's `SHA256SUMS` does not list.
+fn carry_strays(kit: &Path, rel: &Path, listed: &BTreeSet<String>, extra: &Path) -> Result<()> {
+    let dir = kit.join(rel);
+    for e in std::fs::read_dir(&dir).with_context(|| dir.display().to_string())? {
+        let e = e?;
+        let (r, t) = (rel.join(e.file_name()), e.file_type()?);
+        let top = rel.as_os_str().is_empty();
+        if top && ((t.is_dir() && r == Path::new("extra")) || r == Path::new("SHA256SUMS")) {
+            continue;
+        }
         if t.is_dir() {
-            carry(&src, &dst)?;
-        } else if t.is_file() {
-            if !link_or_copy(&src, &dst) {
-                bail!("could not carry {} into the new kit", src.display());
-            }
-        } else if t.is_symlink() {
-            copy_link(&src, &dst)?;
-        } else {
+            carry_strays(kit, &r, listed, extra)?;
+            continue;
+        }
+        if r.to_str()
+            .is_some_and(|s| listed.contains(&s.replace('\\', "/")))
+        {
+            continue;
+        }
+        let dst = extra.join(&r);
+        if std::fs::symlink_metadata(&dst).is_ok() {
             bail!(
-                "{} is not a file, directory or link; move it out of the kit",
-                src.display()
+                "kit/{0} and kit/extra/{0} both exist; move one of them out of the kit",
+                r.display()
             );
         }
+        if let Some(d) = dst.parent() {
+            std::fs::create_dir_all(d).with_context(|| d.display().to_string())?;
+        }
+        tracing::info!(
+            "kit: {} is not the assembler's, moved to extra/",
+            r.display()
+        );
+        carry_entry(&e.path(), &dst, t)?;
     }
     Ok(())
 }
@@ -458,16 +519,21 @@ fn assemble_with(
     }
     let inputs = inputs_hash(version.as_ref(), &texts, &bin_sums);
     let live = live(&kit);
-    if matches!(&live, Live::Complete(i) if *i == inputs) {
+    if matches!(&live, Live::Complete { inputs: i, .. } if *i == inputs) {
         return Ok(Outcome::Unchanged);
     }
     std::fs::create_dir_all(&state).with_context(|| state.display().to_string())?;
     std::fs::create_dir(&new).with_context(|| new.display().to_string())?;
     let built = (|| {
-        match live {
+        match &live {
             Live::HandMade => carry(&kit, &new.join("extra"))?,
-            Live::Complete(_) if extra.is_dir() => carry(&extra, &new.join("extra"))?,
-            Live::Complete(_) | Live::Absent => {}
+            Live::Complete { listed, .. } => {
+                if extra.is_dir() {
+                    carry(&extra, &new.join("extra"))?;
+                }
+                carry_strays(&kit, Path::new(""), listed, &new.join("extra"))?;
+            }
+            Live::Absent => {}
         }
         tick()?;
         let ctx = Build {
@@ -645,7 +711,20 @@ fn swap(archive: &Path, kit: &Path, new: &Path, old: &Path, exch: bool, tick: Ti
         } else {
             std::fs::rename(kit, old).with_context(|| kit.display().to_string())?;
             tick()?;
-            std::fs::rename(new, kit).with_context(|| kit.display().to_string())?;
+            if let Err(e) = std::fs::rename(new, kit) {
+                // Put the old tree back rather than leave no kit until the next assembly's
+                // `recover`, which would retry this same rename (Windows refuses a directory
+                // rename while anything, a virus scanner say, holds a file in it open).
+                let back = std::fs::rename(old, kit).and_then(|()| platform::sync_dir(archive));
+                let e = anyhow::Error::new(e).context(kit.display().to_string());
+                return Err(match back {
+                    Ok(()) => e,
+                    Err(b) => anyhow!(
+                        "{e:#}; putting the old kit back from {} failed too: {b}",
+                        old.display()
+                    ),
+                });
+            }
             old
         };
     platform::sync_dir(archive)?;

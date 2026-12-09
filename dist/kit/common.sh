@@ -69,11 +69,31 @@ host_arch() {
 	esac
 }
 
-# use_age: sets $age to an age on PATH, else to the kit's own, unpacked into the run dir.
+# path_age_ok: whether the age on PATH is 1.1 or newer, which reads identities from stdin
+# ("-i -"), as the scripts need.
+path_age_ok() {
+	v=$(age --version 2>/dev/null) || return 1
+	v=${v#v}
+	case $v in
+	*.*) ;;
+	*) return 1 ;;
+	esac
+	major=${v%%.*} minor=${v#*.}
+	minor=${minor%%.*}
+	case $major,$minor in
+	,* | *, | *[!0-9,]*) return 1 ;;
+	esac
+	[ "$major" -gt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -ge 1 ]; }
+}
+
+# use_age: sets $age to an age 1.1+ on PATH, else to the kit's own, unpacked into the run dir.
 use_age() {
 	if command -v age >/dev/null 2>&1; then
-		age=age
-		return 0
+		if path_age_ok; then
+			age=age
+			return 0
+		fi
+		echo "the age on PATH is older than 1.1; using the kit's" >&2
 	fi
 	a=$(host_arch) || exit 1
 	case $a in
