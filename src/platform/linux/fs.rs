@@ -181,6 +181,41 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     Ok(f)
 }
 
+/// Opens the regular file `rel` under the directory `root` for reading without following a
+/// link anywhere below `root`: the drive is writable by whoever holds it, and a planted link
+/// must not carry a read out of it. `rel` is a checked relative path.
+pub(crate) fn open_beneath(root: &Path, rel: &str) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags};
+    let dir = File::open(root)?;
+    let f = match rustix::fs::openat2(
+        &dir,
+        rel,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+    ) {
+        Ok(fd) => File::from(fd),
+        // Kernels before 5.6, or a seccomp filter that hides openat2: the same refusal one
+        // component at a time, which a writer racing the walk could get past.
+        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::PERM) => {
+            let mut p = root.to_path_buf();
+            let mut parts = rel.split('/').peekable();
+            while let Some(c) = parts.next() {
+                p.push(c);
+                if parts.peek().is_some() && !std::fs::symlink_metadata(&p)?.is_dir() {
+                    return Err(io::Error::other("not a plain directory"));
+                }
+            }
+            return open_regular(&p);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(f)
+}
+
 /// Opens or creates `path` for reading and writing, without following a final link or
 /// opening anything but a regular file.
 pub(crate) fn open_rw_regular(path: &Path) -> io::Result<File> {

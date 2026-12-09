@@ -43,9 +43,12 @@ zeroize = { version = "=1.9.1", default-features = false }
 eframe = { version = "=0.37.0", default-features = false, features = ["glow", "wayland", "x11", "default_fonts", "clipboard"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "=1.1.6", features = ["fs", "process"] }
+rustix = { version = "=1.1.6", features = ["fs", "net", "process"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# serve closes its firewalld port on Ctrl-C; both already in the lock through zbus
+async-signal = "=0.2.14"
+futures-lite = { version = "=2.6.1", default-features = false, features = ["std"] }
 ksni = { version = "=0.3.7", default-features = false, features = ["blocking", "async-io"] }
 zbus = { version = "=5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 # dlopen libwayland at run time, so preserver-gui NEEDs no libwayland-client

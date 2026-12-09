@@ -1,6 +1,6 @@
 use crate::config::{Config, Transport, load_drives};
 use crate::paths::Paths;
-use crate::{actions, copy, daemon, personal, platform, public, queue};
+use crate::{actions, copy, daemon, personal, platform, public, queue, serve};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -58,6 +58,36 @@ pub enum Command {
         /// Run here even when the daemon runs, instead of queueing for it
         #[arg(long)]
         foreground: bool,
+    },
+    /// Serve the drive's repo trees to the LAN over HTTP, read-only, until Ctrl-C
+    ///
+    /// Other machines on the network can then install packages from the drive: the printed
+    /// .repo lines go into /etc/yum.repos.d/ on each client. Only the files a tree's
+    /// .preserver/live.tsv lists are served, plus the recovery kit's offline/keys/; there is no
+    /// directory listing. Runs in the foreground without root. When firewalld runs and would
+    /// block the port, it asks once whether to open it (pkexec firewall-cmd, runtime only, with
+    /// a timeout) and closes it again on exit.
+    ///
+    /// Plain HTTP, no TLS: anyone on the LAN can read what is fetched, and an attacker there
+    /// can change responses. Packages stay safe because dnf checks their RPM signatures
+    /// (gpgcheck=1) against the Fedora key file on the client itself, never a key from this
+    /// server. Fedora's repodata (repomd.xml) is not signed, so such an attacker can
+    /// hold clients on old metadata or roll them back to an older one, keeping known-vulnerable
+    /// versions installed; they cannot make dnf install a package Fedora did not sign. Serve
+    /// only on a network you trust.
+    #[command(verbatim_doc_comment)]
+    Serve {
+        /// The LAN address to listen on: loopback, private (RFC 1918), unique local or
+        /// link-local (IPv6 with %INDEX, its interface index, after it); no port picks a free one.
+        /// 0.0.0.0, :: and public addresses are refused
+        #[arg(long, value_name = "ADDR[:PORT]")]
+        bind: String,
+        /// Serve only this repo tree (repeatable); default every repo tree on the drive
+        #[arg(long, value_name = "SET/SOURCE")]
+        tree: Vec<String>,
+        /// Hours until an opened firewalld port closes by itself
+        #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=168))]
+        hours: u32,
     },
     /// Inspect and control the job queue
     Queue {
@@ -294,6 +324,7 @@ pub fn run(cli: Cli) -> Result<()> {
                 },
             )
         }
+        Command::Serve { bind, tree, hours } => serve::run(&bind, &tree, hours),
         Command::Verify { .. } => bail!("not implemented yet (phase 4)"),
         Command::Install => bail!("not implemented yet (phase 5)"),
     }

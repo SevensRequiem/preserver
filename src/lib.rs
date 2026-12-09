@@ -24,6 +24,7 @@ mod public;
 mod queue;
 mod resolve;
 mod schedule;
+mod serve;
 mod status;
 #[cfg(test)]
 mod testutil;

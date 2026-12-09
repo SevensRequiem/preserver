@@ -76,6 +76,25 @@ fn later_phases_say_so() {
 }
 
 #[test]
+fn serve_refuses_wide_binds_before_anything_else() {
+    let root = fresh_dir("serve");
+    for bind in ["0.0.0.0", "[::]:80", "8.8.8.8:80", "not-an-address"] {
+        let out = preserver(&root)
+            .args(["serve", "--bind", bind])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{bind}");
+        assert!(stderr(&out).contains("--bind"), "{bind}: {}", stderr(&out));
+    }
+    let out = preserver(&root).args(["serve", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        help.contains("repomd.xml") && help.contains("roll"),
+        "{help}"
+    );
+}
+
+#[test]
 fn copy_rules_are_checked_before_any_drive_is_touched() {
     let root = fresh_dir("copy");
     write_config(&root);
