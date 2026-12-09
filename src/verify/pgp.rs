@@ -8,7 +8,8 @@
 
 use anyhow::{Context, Result, bail};
 use pgp::composed::{
-    CleartextSignedMessage, Deserializable, DetachedSignature, SignedPublicKey, SignedPublicSubKey,
+    ArmorOptions, CleartextSignedMessage, Deserializable, DetachedSignature, SignedPublicKey,
+    SignedPublicSubKey,
 };
 use pgp::crypto::hash::HashAlgorithm;
 use pgp::packet::{Signature, SignatureType};
@@ -84,6 +85,19 @@ pub(crate) fn keyring(bytes: &[u8]) -> Vec<SignedPublicKey> {
         rest = &block[end..];
     }
     out
+}
+
+/// The keys of a keyring file, one ASCII-armored block each. dnf imports a `gpgkey` through
+/// rpm, which refuses binary keys; one block per key is the form rpm, gpgme and librepo all read.
+pub(crate) fn armored(ring: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    for k in keyring(ring) {
+        out.extend(k.to_armored_bytes(ArmorOptions::default())?);
+    }
+    if out.is_empty() {
+        bail!("no key in the keyring parses");
+    }
+    Ok(out)
 }
 
 /// The primary key fingerprints of a keyring file, sorted.
@@ -617,6 +631,59 @@ mod tests {
         let armored = format!("<pre>\n{}\nsome text\n{}</pre>\n", a.armored(), b.armored());
         assert_eq!(primary_fingerprints(armored.as_bytes()), want);
         assert_eq!(primary_fingerprints(b"no keys here"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn armored_keyring_holds_the_same_keys_byte_for_byte() {
+        let ring = keys::embedded("fedora").unwrap();
+        let text = String::from_utf8(armored(ring).unwrap()).unwrap();
+        let keys = keyring(text.as_bytes());
+        assert_eq!(text.matches(ARMOR_BEGIN).count(), keys.len());
+        assert!(keys.len() > 1 && text.ends_with('\n') && !text.contains('\r'));
+        assert_eq!(
+            primary_fingerprints(text.as_bytes()),
+            primary_fingerprints(ring)
+        );
+        let bytes: Vec<u8> = keys.iter().flat_map(|k| k.to_bytes().unwrap()).collect();
+        assert_eq!(
+            bytes, ring,
+            "re-serialized keys differ from the compiled-in ones"
+        );
+        assert!(armored(b"not a key").is_err());
+    }
+
+    /// rpm refuses a binary key file; the armored one must import whole.
+    #[test]
+    fn rpm_imports_the_armored_keyring() {
+        if !Path::new("/usr/bin/rpmkeys").exists() {
+            eprintln!("skipped: no /usr/bin/rpmkeys");
+            return;
+        }
+        let tmp = TempDir::new();
+        let ring = keys::embedded("fedora").unwrap();
+        let file = tmp.path().join("fedora.asc");
+        std::fs::write(&file, armored(ring).unwrap()).unwrap();
+        let (db, keystore) = (tmp.path().join("db"), tmp.path().join("ks"));
+        std::fs::create_dir(&db).unwrap();
+        std::fs::create_dir(&keystore).unwrap();
+        let rpmkeys = |args: &[&std::ffi::OsStr]| {
+            Command::new("/usr/bin/rpmkeys")
+                .arg("--dbpath")
+                .arg(&db)
+                .arg("--define")
+                .arg(format!("_keyringpath {}", keystore.display()))
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let import = rpmkeys(&["--import".as_ref(), file.as_os_str()]);
+        assert!(import.status.success(), "{import:?}");
+        let list = rpmkeys(&["--list".as_ref()]);
+        let listed = String::from_utf8_lossy(&list.stdout).to_lowercase();
+        for fp in primary_fingerprints(ring) {
+            let id = &fp[fp.len() - 8..].to_lowercase();
+            assert!(listed.contains(id.as_str()), "{fp} not imported: {listed}");
+        }
     }
 
     /// Name, keyring, signature, data.

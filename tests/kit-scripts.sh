@@ -23,7 +23,7 @@ esac
 # base: the tools the scripts may use, without age and git; gitbin adds git.
 mkdir -p "$t/base" "$t/gitbin" "$t/agebin"
 for c in sh bash cat cp mv rm mkdir mktemp chmod ls dirname uname awk grep tr sed sort find xargs \
-	head env sha256sum tar gzip zstd; do
+	head tail env sha256sum tar gzip zstd od; do
 	p=$(command -v "$c") || fail "$c is needed for this test"
 	ln -s "$p" "$t/base/$c"
 done
@@ -100,9 +100,11 @@ INST
 tar -czf "$kit/preserver/release/preserver-install.tar.gz" -C "$t/inst" install.sh
 echo sums >"$kit/preserver/release/SHA256SUMS"
 echo sig >"$kit/preserver/release/SHA256SUMS.mldsa65"
+# sums [KIT]: rewrites the SHA256SUMS of KIT, by default the fixture kit.
 sums() {
-	(cd "$kit" && find . -path ./SHA256SUMS -prune -o -type f -printf '%P\n' | LC_ALL=C sort | xargs sha256sum >"$t/sums")
-	mv "$t/sums" "$kit/SHA256SUMS"
+	local k=${1:-$kit}
+	(cd "$k" && find . -path ./SHA256SUMS -prune -o -type f -printf '%P\n' | LC_ALL=C sort | xargs sha256sum >"$t/sums")
+	mv "$t/sums" "$k/SHA256SUMS"
 }
 sums
 export LOG=$t/log
@@ -221,3 +223,151 @@ echo x >>"$kit/preserver/release/SHA256SUMS"
 go "$base" install-preserver.sh && fail "installed from a damaged release"
 grep -q "SHA256SUMS: does not match" "$t/out" && [ ! -e "$LOG" ] && ok "a damaged release is not installed" || fail "no refusal"
 clean_run "refused install"
+
+# offline-dnf.sh: a drive mounted at a path with a space, fakes for findmnt, id, pkexec and sudo,
+# and /etc under PRESERVER_ETC. The fake pkexec and sudo clear the environment as the real ones
+# do, but for PRESERVER_ETC, so the root half gets nothing else from the user half.
+unset DISPLAY WAYLAND_DISPLAY
+fakes=$t/fakes
+mkdir -p "$fakes" "$t/etc/yum.repos.d"
+export ROOTLOG=$t/rootlog PRESERVER_ETC=$t/etc
+cat >"$fakes/findmnt" <<'FINDMNT'
+#!/bin/sh
+# Answers "findmnt -n -r -o TARGET -T PATH" for FAKE_MNT, escaped the way -r escapes.
+[ "$1 $2 $3 $4 $5" = "-n -r -o TARGET -T" ] || exit 64
+if [ -n "${FAKE_RAW:-}" ]; then printf '%s\n' "$FAKE_RAW"; exit 0; fi
+case $6 in "$FAKE_MNT"/*) ;; *) exit 1 ;; esac
+printf '%s\n' "$FAKE_MNT" | sed 's/\\/\\x5c/g; s/ /\\x20/g'
+FINDMNT
+printf '#!/bin/sh\n[ "$1" = -u ] || exit 64\necho "${FAKE_UID:-1000}"\n' >"$fakes/id"
+cat >"$fakes/pkexec" <<'PKEXEC'
+#!/bin/sh
+echo "pkexec $*" >>"$ROOTLOG"
+[ -z "${FAKE_DENY:-}" ] || exit 126
+case $1 in /*) ;; *) exit 127 ;; esac
+exec env -i PATH="$PATH" PRESERVER_ETC="$PRESERVER_ETC" "$@"
+PKEXEC
+cat >"$fakes/sudo" <<'SUDO'
+#!/bin/sh
+echo "sudo $*" >>"$ROOTLOG"
+[ "$1" = -- ] && shift
+exec env -i PATH="$PATH" PRESERVER_ETC="$PRESERVER_ETC" "$@"
+SUDO
+chmod +x "$fakes"/*
+rf=$t/etc/yum.repos.d/preserver-offline.repo
+osrel() { printf 'NAME="Fedora Linux"\nID=%s\nVERSION_ID=%s\n' "$1" "$2" >"$t/etc/os-release"; }
+osrel fedora 45
+
+# drive MOUNT: a drive at MOUNT with a kit, Fedora 45 release and updates, a Fedora 44 release.
+drive() {
+	local k=$1/preserver/kit f=$1/preserver/public/repo-fedora/fedora
+	mkdir -p "$k/scripts" "$k/offline/keys" "$f/releases/45/Everything/$arch/os/repodata" \
+		"$f/updates/45/Everything/$arch/repodata" "$f/releases/44/Everything/$arch/os/repodata"
+	touch "$f/releases/45/Everything/$arch/os/repodata/repomd.xml" "$f/updates/45/Everything/$arch/repodata/repomd.xml" \
+		"$f/releases/44/Everything/$arch/os/repodata/repomd.xml"
+	cp "$repo/dist/kit/common.sh" "$repo/dist/kit/offline-dnf.sh" "$k/scripts/"
+	echo "fedora keys" >"$k/offline/keys/fedora.gpg"
+	sums "$k"
+}
+mnt="$t/media/My Drive"
+drive "$mnt"
+export FAKE_MNT=$mnt
+fed="file://$t/media/My%20Drive/preserver/public/repo-fedora/fedora"
+
+# dnf GUI|TTY ARGS...: runs offline-dnf.sh from the drive at $FAKE_MNT, with a graphical session
+# or without one.
+dnf() {
+	local d=
+	[ "$1" = GUI ] && d=:0
+	shift
+	: >"$ROOTLOG"
+	DISPLAY=$d PATH=$fakes:$base "$t/base/sh" "$FAKE_MNT/preserver/kit/scripts/offline-dnf.sh" "$@" >"$t/out" 2>&1
+}
+no_root() { [ ! -s "$ROOTLOG" ] || fail "$1: asked for root: $(cat "$ROOTLOG")"; }
+
+dnf GUI || fail "offline-dnf with a graphical session"
+[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^pkexec /.*/sh $mnt/preserver/kit/scripts/offline-dnf.sh --as-root write " "$ROOTLOG" ||
+	fail "not one pkexec call: $(cat "$ROOTLOG")"
+grep -qx "baseurl=$fed/releases/45/Everything/$arch/os" "$rf" && grep -qx "baseurl=$fed/updates/45/Everything/$arch" "$rf" ||
+	fail "baseurls: $(cat "$rf")"
+[ "$(grep -c "^gpgkey=file://$t/media/My%20Drive/preserver/kit/offline/keys/fedora.gpg$" "$rf")" -eq 2 ] || fail "gpgkey: $(cat "$rf")"
+for l in '\[preserver-offline\]' '\[preserver-offline-updates\]'; do grep -qx "$l" "$rf" || fail "no $l section"; done
+for l in gpgcheck=1 repo_gpgcheck=0 skip_if_unavailable=1 enabled=0; do
+	[ "$(grep -cx "$l" "$rf")" -eq 2 ] || fail "$l not in both sections"
+done
+grep -qF "sudo dnf --repo='preserver-offline*' install PACKAGE" "$t/out" || fail "no dnf command printed"
+ok "offline-dnf writes both repos through one pkexec, the space percent-encoded"
+
+dnf GUI || fail "offline-dnf a second time"
+grep -q "already set up" "$t/out" && no_root "second run" && ok "an unchanged repo file needs no root" || fail "no 'already set up'"
+
+dnf TTY --remove || fail "offline-dnf --remove"
+grep -q "^sudo -- /.*/sh $mnt/preserver/kit/scripts/offline-dnf.sh --as-root remove$" "$ROOTLOG" && [ ! -e "$rf" ] ||
+	fail "--remove: $(cat "$ROOTLOG")"
+ok "--remove deletes the file through sudo without a graphical session"
+dnf TTY --remove || fail "--remove with nothing to remove"
+grep -q "nothing to remove" "$t/out" && no_root "--remove again" && ok "--remove with no file asks for nothing" || fail "no 'nothing to remove'"
+
+FAKE_UID=0 dnf TTY || fail "offline-dnf as root"
+no_root "as root" && [ -f "$rf" ] && ok "as root it writes the file itself" || fail "no file written as root"
+rm "$rf"
+
+FAKE_DENY=1 dnf GUI && fail "succeeded with root refused"
+grep -q "writing .*preserver-offline.repo failed" "$t/out" && [ ! -e "$rf" ] && ok "a refused pkexec fails the run" || fail "no failure"
+
+osrel fedora 43
+dnf GUI && fail "set up a repo for another release"
+grep -q "this machine is Fedora 43 $arch; the drive has only Fedora 44 $arch, Fedora 45 $arch" "$t/out" && no_root mismatch && [ ! -e "$rf" ] ||
+	fail "no refusal naming what the drive has"
+ok "a release the drive lacks is refused with what the drive has"
+osrel debian 13
+dnf GUI && fail "set up a repo on Debian"
+grep -q "runs debian" "$t/out" && no_root debian && ok "a host that is not Fedora is refused" || fail "no refusal"
+osrel fedora 45
+
+mv "$mnt/preserver/public/repo-fedora/fedora/updates" "$t/updates.away"
+dnf GUI || fail "offline-dnf without an updates repo"
+mv "$t/updates.away" "$mnt/preserver/public/repo-fedora/fedora/updates"
+grep -q "no updates repo" "$t/out" && ! grep -q updates "$rf" && grep -qx '\[preserver-offline\]' "$rf" ||
+	fail "updates section written: $(cat "$rf")"
+ok "without updates on the drive only the release repo is set up"
+rm "$rf"
+
+echo altered >"$mnt/preserver/kit/offline/keys/fedora.gpg"
+dnf GUI && fail "set up with an altered key"
+grep -q "fedora.gpg does not match the kit's SHA256SUMS" "$t/out" && no_root "altered key" && ok "an altered key is refused" || fail "no refusal"
+echo "fedora keys" >"$mnt/preserver/kit/offline/keys/fedora.gpg"
+
+FAKE_MNT=$t/media dnf GUI && fail "a kit outside <drive>/preserver ran"
+grep -q "not in the preserver folder" "$t/out" && no_root "kit elsewhere" && ok "a kit not in the drive's preserver/ is refused" || fail "no refusal"
+
+# Hostile names: control characters are refused, everything else is percent-encoded.
+bad=$t/media/bad$'\n'line
+drive "$bad"
+FAKE_MNT=$bad dnf GUI && fail "a newline in the path was accepted"
+grep -q "holds a control character; refused" "$t/out" && no_root newline && [ ! -e "$rf" ] || fail "no refusal of a newline"
+FAKE_RAW='/media/x\x0ay' dnf GUI && fail "a newline in the mount point was accepted"
+grep -q "mount point holds a control character" "$t/out" && no_root "escaped newline" && ok "control characters in the path are refused" || fail "no refusal"
+
+odd=$t/media/'$releasever %41 q'"'"'"[x]#;=\'
+drive "$odd"
+FAKE_MNT=$odd dnf GUI || fail "offline-dnf on a mount point with odd characters"
+while IFS= read -r l; do
+	case $l in baseurl=* | gpgkey=*) ;; *) continue ;; esac
+	u=${l#*=}
+	[[ $u =~ ^file:///[A-Za-z0-9%/._~-]+$ ]] || fail "unencoded URL: $l"
+	p=${u#file://}
+	d=$(printf '%b' "${p//%/\\x}")
+	[[ $d == "$odd"/preserver/* ]] || fail "$u decodes to $d"
+done <"$rf"
+ok "quotes, \$, %, [, #, ; and = in the mount point are percent-encoded"
+rm "$rf"
+
+k="$mnt/preserver/kit/scripts/offline-dnf.sh"
+for u in 'file:///a$releasever' 'file:///a b' $'file:///a\nb' 'http://h/a' 'file://h/a' ''; do
+	PATH=$base "$t/base/sh" "$k" --as-root write "$u" '' 'file:///k' >"$t/out" 2>&1 && fail "the root half took ${u@Q}"
+	[ ! -e "$rf" ] || fail "the root half wrote for ${u@Q}"
+done
+PATH=$base "$t/base/sh" "$k" --as-root write 'file:///a' 'file:///b c' 'file:///k' >"$t/out" 2>&1 && fail "the root half took a space in UPDATES"
+PATH=$base "$t/base/sh" "$k" --as-root write 'file:///a' '' >"$t/out" 2>&1 && fail "the root half ran with three arguments"
+[ ! -e "$rf" ] && ok "the root half refuses any URL it would not have built" || fail "the root half wrote a file"

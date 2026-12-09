@@ -16,6 +16,7 @@ use crate::mirror::generation::valid_path;
 use crate::platform;
 use crate::public::versioned::{SetFile, plain_dirs, read_meta, version_dirs};
 use crate::resolve::hex;
+use crate::verify::pgp;
 use anyhow::{Context, Result, anyhow, bail};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// Bumped when the layout changes, so every kit is rebuilt once.
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
 
 /// Embedded text, by its path under `kit/`.
 const EMBEDDED: &[(&str, &str)] = &[
@@ -46,7 +47,15 @@ const EMBEDDED: &[(&str, &str)] = &[
         "scripts/restore.bat",
         include_str!("../dist/kit/restore.bat"),
     ),
+    (
+        "scripts/offline-dnf.sh",
+        include_str!("../dist/kit/offline-dnf.sh"),
+    ),
 ];
+
+/// The `gpgkey` of the offline dnf repo: the Fedora keyring compiled into this binary, never
+/// the drive's mutable copy under `public/`.
+const FEDORA_KEY: &str = "offline/keys/fedora.gpg";
 
 /// Names under `kit/` that only the assembler writes; no source may map onto them.
 const RESERVED: &[&str] = &[
@@ -54,6 +63,7 @@ const RESERVED: &[&str] = &[
     "KIT.toml",
     "SHA256SUMS",
     "scripts",
+    "offline",
     "preserver/host",
 ];
 
@@ -272,6 +282,8 @@ fn generated(
             ((*rel).to_string(), bytes)
         })
         .collect();
+    let fedora = keys::embedded("fedora").context("the fedora keyring is not compiled in")?;
+    out.push((FEDORA_KEY.into(), pgp::armored(fedora)?));
     for src in set
         .sources
         .iter()

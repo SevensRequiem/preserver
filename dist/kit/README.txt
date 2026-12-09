@@ -6,6 +6,7 @@ Run the scripts with sh, never directly: the drive may not allow running program
   sh kit/scripts/restore.sh FILE DEST           restore one backup (Linux)
   sh kit/scripts/restore-github.sh DIR DEST     restore every GitHub repo (Linux)
   sh kit/scripts/install-preserver.sh           install preserver (Linux)
+  sh kit/scripts/offline-dnf.sh [--remove]      install Fedora packages from the drive
   kit\scripts\restore.bat FILE DEST             restore one backup (Windows)
 
 Run them from the drive's preserver/ directory, or give the full path to the script. On a copy
@@ -32,6 +33,8 @@ What is in the kit
                    (preserver-gui-*), preserver-install.tar.gz (the installer), the release's
                    SHA256SUMS and its ML-DSA-65 signature SHA256SUMS.mldsa65
   preserver/host/  the preserver that built this kit, compiled on that machine
+  offline/keys/fedora.gpg
+                   the Fedora package signing keys, as compiled into that preserver
   scripts/         the scripts above; common.sh holds what they share
 
 The kit is rebuilt from scratch whenever its inputs change. Put your own files in kit-extra/,
@@ -73,6 +76,32 @@ To install preserver itself (into ~/.local/bin, with its user services):
 Once preserver is installed, "preserver restore FILE DEST" does the same as restore.sh.
 
 
+Installing Fedora packages without a network
+--------------------------------------------
+
+When the drive holds the Fedora mirror (public/repo-fedora) for the release this machine runs,
+
+  sh kit/scripts/offline-dnf.sh
+
+adds it to dnf as two repositories, preserver-offline (the release) and preserver-offline-updates,
+in /etc/yum.repos.d/preserver-offline.repo. Writing that file needs root: the script asks once,
+through a password dialog on a desktop or sudo in a terminal. dnf leaves the repositories alone
+unless asked for them:
+
+  sudo dnf --repo='preserver-offline*' install PACKAGE
+  sudo dnf --repo='preserver-offline*' upgrade
+
+They work while the drive is mounted where it was when the script ran; run the script again if
+it is mounted elsewhere. dnf checks every package's signature against the keys in
+offline/keys/fedora.gpg. The repository metadata itself carries no signature (Fedora does not
+sign it), so the packages' signatures are what protect them. If this machine runs another Fedora
+release than the drive holds, the script says which ones the drive has and changes nothing.
+
+  sh kit/scripts/offline-dnf.sh --remove
+
+deletes the file again.
+
+
 Restoring on Windows
 --------------------
 
@@ -99,6 +128,8 @@ Nothing enters the kit until preserver has verified it:
                file must match it.
   host build   compiled on the machine that built the kit; it is not a release and carries no
                signature.
+  Fedora keys  compiled into the preserver that built the kit, never taken from the drive's
+               mirror.
 
 KIT.toml lists, per part, the version and how it was checked. SHA256SUMS protects the kit at
 rest: the scripts check every program against it before running it, and you can check the whole

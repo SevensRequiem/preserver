@@ -228,12 +228,14 @@ fn assembles_the_layout_with_sums_and_kit_toml_last() {
             "age/age-v1.4.0-linux-amd64.tar.gz.proof",
             "age/sigsum/age-sigsum-key.pub",
             "age/sigsum/trust-policy",
+            FEDORA_KEY,
             HOST,
             "preserver/release/SHA256SUMS",
             "preserver/release/SHA256SUMS.mldsa65",
             "preserver/release/preserver-x86_64-unknown-linux-musl",
             "scripts/common.sh",
             "scripts/install-preserver.sh",
+            "scripts/offline-dnf.sh",
             "scripts/restore-github.sh",
             "scripts/restore.bat",
             "scripts/restore.sh",
@@ -249,6 +251,13 @@ fn assembles_the_layout_with_sums_and_kit_toml_last() {
     assert_eq!(
         std::fs::read_to_string(kit.join("age/sigsum/age-sigsum-key.pub")).unwrap(),
         format!("{KEY}\n")
+    );
+    let fedora = std::fs::read(kit.join(FEDORA_KEY)).unwrap();
+    assert!(fedora.starts_with(b"-----BEGIN PGP PUBLIC KEY BLOCK-----\n"));
+    assert_eq!(
+        pgp::primary_fingerprints(&fedora),
+        pgp::primary_fingerprints(keys::embedded("fedora").unwrap()),
+        "the compiled-in keyring, armored"
     );
     let bat = std::fs::read(kit.join("scripts/restore.bat")).unwrap();
     let bare_lf = bat
@@ -973,6 +982,7 @@ fn sources_never_land_on_reserved_names() {
     assert_eq!(dest("age").unwrap(), "age");
     for bad in [
         "scripts",
+        "offline",
         "KIT.toml",
         "README.txt",
         "SHA256SUMS",
@@ -1007,6 +1017,8 @@ fn the_dry_run_layout_names_every_file() {
         "SHA256SUMS",
         "README.txt",
         "scripts/restore.sh",
+        "scripts/offline-dnf.sh",
+        FEDORA_KEY,
         AGE,
         "age/sigsum/trust-policy",
         "preserver/release/SHA256SUMS",
@@ -1025,7 +1037,11 @@ fn the_dry_run_layout_names_every_file() {
 #[test]
 fn embedded_text_is_plain_with_fixed_line_ends_whatever_the_checkout() {
     let texts = generated(&set(), &|_| false, &mut Vec::new()).unwrap();
-    assert_eq!(texts.len(), EMBEDDED.len());
+    assert_eq!(
+        texts.len(),
+        EMBEDDED.len() + 1,
+        "the embedded files and the Fedora key"
+    );
     for (rel, bytes) in &texts {
         assert!(bytes.is_ascii(), "{rel}");
         let text = std::str::from_utf8(bytes).unwrap();
