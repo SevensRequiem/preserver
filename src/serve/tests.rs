@@ -368,14 +368,21 @@ fn a_kept_alive_connection_gives_its_thread_up_when_all_are_busy() {
 #[test]
 fn a_reader_slower_than_the_minimum_rate_is_cut_off() {
     let d = drive();
-    let size = 16 << 20;
-    put(d.path(), &format!("{TREE}/os/big.rpm"), &vec![7u8; size]);
+    // Sparse: 256 MiB of zeros without writing them.
+    let size = 256 << 20;
+    put(d.path(), &format!("{TREE}/os/big.rpm"), b"");
+    File::options()
+        .write(true)
+        .open(d.path().join(format!("{TREE}/os/big.rpm")))
+        .unwrap()
+        .set_len(size as u64)
+        .unwrap();
     live(d.path(), &[("os/big.rpm", size)]);
     let addr = start(
         d.path(),
         Limits {
-            idle: Duration::from_secs(2),
-            min_rate: 100 << 20,
+            idle: Duration::from_secs(1),
+            min_rate: 8 << 20,
             ..Limits::DEFAULT
         },
     );
@@ -384,9 +391,10 @@ fn a_reader_slower_than_the_minimum_rate_is_cut_off() {
         b"GET /public/repo-fedora/fedora/os/big.rpm HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n",
     )
     .unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    // About 1.3 MB/s: never 2 s without progress, so only a deadline for the whole body
-    // ends it, after 2 s plus 0.16 s at the minimum rate, long before the 12 s it would take.
+    s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    // About 1.3 MB/s: never 1 s without progress, so only the rate bound ends it. Checked as
+    // the body goes out, it falls 1 s behind 8 MiB/s within a few seconds, socket buffers
+    // included; a deadline for the whole body would let it read for 1 s + 32 s.
     let t = Instant::now();
     let mut got = 0;
     let mut buf = vec![0u8; 64 << 10];
@@ -478,6 +486,37 @@ fn stop_ends_serving_and_every_connection() {
     if let Ok(mut s) = TcpStream::connect(addr) {
         closed(&mut s);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stop_wakes_accept_when_no_connection_can_reach_it() {
+    let d = drive();
+    let srv = Arc::new(Server::new(
+        d.path().to_path_buf(),
+        &[("repo-fedora".into(), "fedora".into())],
+        Limits::DEFAULT,
+    ));
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let s2 = Arc::clone(&srv);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(s2.serve(&l).is_ok()).unwrap());
+    let t = Instant::now();
+    while srv.state().listening.is_empty() {
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "serve never listened"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // As if the bound address had left the host: a connection to it goes nowhere.
+    let gone = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    srv.state().listening[0].0 = gone;
+    srv.stop();
+    assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap());
 }
 
 #[test]

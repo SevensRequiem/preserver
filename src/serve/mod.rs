@@ -37,7 +37,8 @@ pub(crate) struct Limits {
     /// one of them ends, so one host cannot take every thread. At most `conns` are parked.
     pub per_peer: usize,
     /// The slowest average a response body may be sent at, in bytes per second, after `idle`
-    /// of grace: a reader that takes a byte now and then cannot hold its thread for good.
+    /// of grace, checked as the body goes out: a reader that falls `idle` behind that pace is
+    /// cut off, however large the file.
     pub min_rate: u64,
 }
 
@@ -116,8 +117,8 @@ struct Conns {
     /// A clone of every connection a thread serves, so `stop` can shut it down.
     open: HashMap<u64, TcpStream>,
     next_id: u64,
-    /// The addresses `serve` accepts on, for `stop` to wake it.
-    listening: Vec<SocketAddr>,
+    /// Every listener `serve` accepts on, a clone with its address, for `stop` to wake it.
+    listening: Vec<(SocketAddr, TcpListener)>,
     stopped: bool,
 }
 
@@ -217,7 +218,8 @@ impl Server {
     /// only while fewer than `limits.conns` threads run, so the ones past that wait in the
     /// kernel's backlog instead of being dropped.
     pub(crate) fn serve(self: &Arc<Self>, listener: &TcpListener) -> io::Result<()> {
-        self.state().listening.push(listener.local_addr()?);
+        let entry = (listener.local_addr()?, listener.try_clone()?);
+        self.state().listening.push(entry);
         loop {
             {
                 let mut c = self.state();
@@ -302,9 +304,16 @@ impl Server {
             std::mem::take(&mut c.listening)
         };
         self.freed.notify_all();
-        // A blocked accept has no other portable wake-up than a connection; it sees the flag.
-        for a in addrs {
-            let _ = TcpStream::connect_timeout(&a, Duration::from_secs(2));
+        for (addr, listener) in addrs {
+            // On Linux shutting a listening socket down wakes a blocked accept with EINVAL,
+            // also when its address has left the host and no connection could reach it.
+            #[cfg(target_os = "linux")]
+            if rustix::net::shutdown(&listener, rustix::net::Shutdown::Read).is_ok() {
+                continue;
+            }
+            // Elsewhere, or if that failed, only a connection wakes it; it sees the flag.
+            drop(listener);
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_secs(2));
         }
     }
 
@@ -381,14 +390,16 @@ impl Server {
         self.send(s, &mut f, count)
     }
 
-    /// Sends `count` bytes of `f`, all of them within `idle` plus `count / min_rate` seconds:
-    /// the write timeout alone is per call, which a peer reading a byte at a time never hits.
+    /// Sends `count` bytes of `f`. Each write must be done within `idle` plus the time the
+    /// bytes sent so far, its own included, take at `min_rate`. The write timeout alone is per
+    /// call, which a peer reading a byte now and then never hits; one deadline for the whole
+    /// body would still let it hold the thread for `count / min_rate`, hours for a large file.
     fn send(&self, s: &mut TcpStream, f: &mut File, count: u64) -> io::Result<()> {
-        let deadline = Instant::now()
-            + self.limits.idle
-            + Duration::from_secs(count / self.limits.min_rate.max(1));
+        let start = Instant::now();
+        let rate = u128::from(self.limits.min_rate.max(1));
         let mut buf = vec![0u8; 64 << 10];
         let mut left = count;
+        let mut sent = 0u64;
         while left > 0 {
             let want = usize::try_from(left).map_or(buf.len(), |l| l.min(buf.len()));
             let n = f.read(&mut buf[..want])?;
@@ -400,19 +411,29 @@ impl Server {
             }
             let mut out = &buf[..n];
             while !out.is_empty() {
-                let Some(rest) = deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|d| !d.is_zero())
-                else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "peer reads slower than the minimum rate",
-                    ));
+                let nanos = u128::from(sent + out.len() as u64) * 1_000_000_000 / rate;
+                let due = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
+                // Past what an Instant holds the bound is centuries away: idle per call is left.
+                let rest = match start.checked_add(self.limits.idle + due) {
+                    Some(deadline) => deadline
+                        .checked_duration_since(Instant::now())
+                        .filter(|d| !d.is_zero())
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "peer reads slower than the minimum rate",
+                            )
+                        })?
+                        .min(self.limits.idle),
+                    None => self.limits.idle,
                 };
-                s.set_write_timeout(Some(rest.min(self.limits.idle)))?;
+                s.set_write_timeout(Some(rest))?;
                 match s.write(out) {
                     Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
-                    Ok(k) => out = &out[k..],
+                    Ok(k) => {
+                        out = &out[k..];
+                        sent += k as u64;
+                    }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) => return Err(e),
                 }
