@@ -338,7 +338,7 @@ dnf GUI && fail "set up with an altered key"
 grep -q "fedora.gpg does not match the kit's SHA256SUMS" "$t/out" && no_root "altered key" && ok "an altered key is refused" || fail "no refusal"
 echo "fedora keys" >"$mnt/preserver/kit/offline/keys/fedora.gpg"
 
-FAKE_MNT=$t/media dnf GUI && fail "a kit outside <drive>/preserver ran"
+FAKE_RAW=$t/media dnf GUI && fail "a kit outside <drive>/preserver ran"
 grep -q "not in the preserver folder" "$t/out" && no_root "kit elsewhere" && ok "a kit not in the drive's preserver/ is refused" || fail "no refusal"
 
 # Hostile names: control characters are refused, everything else is percent-encoded.
