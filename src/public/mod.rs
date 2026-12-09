@@ -17,7 +17,10 @@ use crate::net::download::{CHECKPOINT, Downloader};
 use crate::net::throttle::Throttle;
 use crate::paths::Paths;
 use crate::queue::bad::{self, Bad};
-use crate::queue::{Job, JobKind, JobState, Lane, Pass, Planned, Store, Work, Worker, runnable};
+use crate::queue::{
+    Halt, Job, JobKind, JobState, Lane, Pass, Planned, Store, Work, Worker, halt_requested,
+    runnable,
+};
 use crate::resolve::{GH_API, HF_BASE, Item, NoRelease, Resolver, url_base};
 use crate::verify::Verifier;
 use crate::{actions, kit, platform, status};
@@ -701,12 +704,35 @@ impl Public<'_> {
         let Some(set) = self.cat.kit.as_ref() else {
             return;
         };
-        let lock = self.paths.lock_file("kit");
+        let (file, store) = (
+            self.paths.lock_file("kit"),
+            Store::new(self.paths.queue.clone()),
+        );
+        // A copy holds the kit lock while it writes the kit to its target, which may hang; Pause
+        // and Cancel still reach this job, the only one the download lane is running.
+        let halted = std::cell::Cell::new(None);
+        let stop = || {
+            halted.set(halt_requested(&store, &job.id));
+            halted.get().is_some()
+        };
+        let lock = || {
+            status::lock_or_stop(&file, &stop)?.ok_or_else(|| {
+                anyhow::anyhow!("stopped while waiting for a copy to release the kit")
+            })
+        };
         let res = (self.host)()
             .context("find the running binary")
             .and_then(|bins| {
                 kit::assemble(&root.join("preserver"), set, &bins, &lock, Timestamp::now())
             });
+        if let Some(h) = halted.get() {
+            job.state = if h == Halt::Cancel {
+                JobState::Canceled
+            } else {
+                JobState::Paused
+            };
+            return tracing::info!("kit: assembly stopped while waiting for the kit lock");
+        }
         let e = match res {
             Ok(done) => {
                 if done.changed {

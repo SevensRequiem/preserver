@@ -54,6 +54,23 @@ pub(crate) fn lock(file: &Path) -> Result<File> {
         .with_context(|| file.display().to_string())
 }
 
+/// Waits for `file`'s exclusive lock like `lock`, asking `stop` each second, the queue
+/// worker's control cadence; `None` once it says to give up.
+pub(crate) fn lock_or_stop(file: &Path, stop: &dyn Fn() -> bool) -> Result<Option<File>> {
+    if let Some(dir) = file.parent() {
+        platform::private_dir_all(dir).with_context(|| dir.display().to_string())?;
+    }
+    loop {
+        if let Some(f) = try_lock(file)? {
+            return Ok(Some(f));
+        }
+        if stop() {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+}
+
 /// Whether a running job holds the lock right now.
 #[cfg_attr(
     windows,

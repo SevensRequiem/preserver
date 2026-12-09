@@ -64,11 +64,21 @@ pub(crate) struct Ctx<'a> {
 
 /// A path relative to an archive, as SHA256SUMS lists it: plain names only.
 pub(crate) fn safe_rel(rel: &str) -> bool {
+    rel_ok(rel, cfg!(windows))
+}
+
+/// On Windows a name must also join as one name: `D:x` is drive-relative and `PathBuf::push`
+/// drops the base for it, `f:s` names a stream, and a trailing dot or space is stripped, so
+/// `.. ` would climb.
+fn rel_ok(rel: &str, windows: bool) -> bool {
     !rel.contains('\0')
         && !rel.contains('\\')
-        && rel
-            .split('/')
-            .all(|c| !c.is_empty() && c != "." && c != "..")
+        && rel.split('/').all(|c| {
+            !c.is_empty()
+                && c != "."
+                && c != ".."
+                && !(windows && (c.contains(':') || c.ends_with(['.', ' '])))
+        })
 }
 
 /// Creates `base/rel` one directory at a time, refusing anything on the way that is not a
@@ -865,6 +875,18 @@ mod tests {
             ("a\\b", false),
         ] {
             assert_eq!(safe_rel(rel), ok, "{rel:?}");
+        }
+        for (rel, unix, windows) in [
+            ("a/b.txt", true, true),
+            ("D:Users/me/thesis.docx", true, false),
+            ("a/C:x", true, false),
+            ("a/f.txt:stream", true, false),
+            ("a/.. /b", true, false),
+            ("a/b.", true, false),
+            ("a/b ", true, false),
+        ] {
+            assert_eq!(rel_ok(rel, false), unix, "{rel:?}");
+            assert_eq!(rel_ok(rel, true), windows, "{rel:?}");
         }
         let tmp = TempDir::new();
         let d = ensure_dir(tmp.path(), "x/y/z").unwrap();

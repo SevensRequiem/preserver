@@ -140,6 +140,16 @@ pub(crate) fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
 /// the call instead of sending it elsewhere.
 pub(crate) fn remove_beneath(base: &Path, rel: &str, dir: bool) -> io::Result<()> {
     use rustix::fs::{AtFlags, CWD, Mode, OFlags, openat, unlinkat};
+    // O_NOFOLLOW does not stop `..`.
+    if rel
+        .split('/')
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{rel:?} is not a plain relative path"),
+        ));
+    }
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut fd = openat(CWD, base, flags, Mode::empty())?;
     let (parent, leaf) = rel.rsplit_once('/').unwrap_or(("", rel));

@@ -35,9 +35,9 @@ What is in the kit
   scripts/         the scripts above; common.sh holds what they share
 
 The kit is rebuilt from scratch whenever its inputs change. Put your own files in kit-extra/,
-next to this kit folder: preserver never changes it and copies it along with the kit. A kit
-folder that holds anything preserver did not write is moved aside whole, as kit-kept-<time>,
-the next time the kit is rebuilt.
+next to this kit folder: preserver never changes or deletes anything in it and copies it along
+with the kit. A kit folder that holds anything preserver did not write is moved whole into
+kit-extra/, as kit-kept-<time>, the next time the kit is rebuilt.
 
 A folder preserver/release is missing when no preserver release existed yet; KIT.toml says so
 under "missing".

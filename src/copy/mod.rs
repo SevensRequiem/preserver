@@ -35,7 +35,8 @@ use std::time::{Duration, UNIX_EPOCH};
 const STATE: &str = ".state/copy.json";
 /// Trees that are only added to and replaced on the target, never deleted from it, each with
 /// the set that selects it: the personal backups, and `kit-extra/`, a person's own files beside
-/// the generated kit.
+/// the generated kit and the old kits assembly kept whole for them. They go before the kit, so
+/// a target's `kit/` is replaced only once what was kept of it is there too.
 const PERSONAL: [(&str, &str); 3] = [
     ("github-repos-personal", "personal"),
     ("local-personal", "personal"),
@@ -70,7 +71,7 @@ pub(crate) struct Env<'a> {
     pub free: &'a (dyn Fn(&Path) -> io::Result<(u64, u64)> + Sync),
     pub cluster: &'a (dyn Fn(&Path) -> u64 + Sync),
     pub say: &'a (dyn Fn(&str) + Sync),
-    /// The kit lock, held while the primary's `kit/` is scanned and while it is copied, so
+    /// The kit lock, held while the primary's `kit/` is read (scanned, then copied), so
     /// assembly never swaps it mid-read.
     pub kit_lock: &'a Path,
 }
@@ -256,10 +257,16 @@ struct Scan {
 }
 
 /// Reads the primary and the target (`None`: an empty, absent target) into planner inputs.
-/// Read-only, so `--dry-run` can call it.
+/// Read-only, so `--dry-run` can call it. The kit lock is held only while the primary's
+/// `kit/` is read, and only when the kit is asked for: the rest of the scan may be long (a
+/// cold target with big mirrors) or hang (a dead network mount), and assembly waits on it.
 #[expect(
     clippy::too_many_lines,
     reason = "one pass over both trees, in plan order"
+)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the planner's inputs, each from a different place"
 )]
 fn scan(
     cat: &Catalog,
@@ -269,6 +276,7 @@ fn scan(
     free: u64,
     cap: Option<u64>,
     limits: Limits,
+    kit_lock: &Path,
 ) -> Result<(Inputs, Scan)> {
     let state: State = dst
         .and_then(|d| read_meta(&d.join(STATE)).ok())
@@ -284,9 +292,12 @@ fn scan(
     let mut personal_kept = 0;
     let mut personal_meta = HashMap::new();
     for (tree, set) in PERSONAL {
-        plain_dirs(&[&src.join(tree)])?;
+        let want = sets.iter().any(|s| s == set);
         let mut files = Vec::new();
-        walk(&src.join(tree), tree, &mut files)?;
+        if want {
+            plain_dirs(&[&src.join(tree)])?;
+            walk(&src.join(tree), tree, &mut files)?;
+        }
         let mut on_target = HashMap::new();
         if let Some(d) = dst {
             plain_dirs(&[&d.join(tree)])?;
@@ -294,7 +305,6 @@ fn scan(
             walk(&d.join(tree), tree, &mut t)?;
             on_target = t.into_iter().map(|(r, len, _)| (r, len)).collect();
         }
-        let want = sets.iter().any(|s| s == set);
         let ents: Vec<FileEnt> = files
             .iter()
             .map(|(rel, len, _)| FileEnt {
@@ -303,11 +313,7 @@ fn scan(
                 sha256: String::new(),
             })
             .collect();
-        let admitted = if want {
-            limits.admit(&ents, "", &mut skipped)
-        } else {
-            Vec::new()
-        };
+        let admitted = limits.admit(&ents, "", &mut skipped);
         for (rel, len, mtime) in &files {
             personal_meta.insert(rel.clone(), (*len, *mtime));
         }
@@ -340,13 +346,18 @@ fn scan(
         }
         None => 0,
     };
+    let primary_kit = || {
+        // Mid-swap `kit/` is missing for a moment: under the lock it never is.
+        let _kit = status::lock(kit_lock)?;
+        kit_dir
+            .is_dir()
+            .then(|| kit_scan(&kit_dir, &limits))
+            .transpose()
+    };
     let kit = if !sets.iter().any(|s| s == "kit") {
         other_kept += kit_have;
         None
-    } else if !kit_dir.is_dir() {
-        Some(Err("not on the primary yet".to_string()))
-    } else {
-        let (entries, kit_mark, bytes) = kit_scan(&kit_dir, &limits)?;
+    } else if let Some((entries, kit_mark, bytes)) = primary_kit()? {
         kit_files = entries.len();
         let present = dst.is_some_and(|d| {
             if limits.kit_tar() {
@@ -366,6 +377,8 @@ fn scan(
                 have_bytes: kit_have,
             }))
         }
+    } else {
+        Some(Err("not on the primary yet".to_string()))
     };
 
     let mut selected: Vec<_> = cat.sets.iter().filter(|s| sets.contains(&s.name)).collect();
@@ -548,10 +561,16 @@ fn execute(
     let limits = Limits::of(&(env.fstype)(target, &root), (env.cluster)(&root));
     let cat = Catalog::embedded()?;
     let free = (env.free)(&root)?.0;
-    let (inputs, scanned) = {
-        let _kit = status::lock(env.kit_lock)?;
-        scan(&cat, &src, Some(&dst), sets, free, *size, limits.clone())?
-    };
+    let (inputs, scanned) = scan(
+        &cat,
+        &src,
+        Some(&dst),
+        sets,
+        free,
+        *size,
+        limits.clone(),
+        env.kit_lock,
+    )?;
     let mut plan: Plan = plan::plan(&inputs)?;
     plan.skipped.splice(0..0, scanned.skipped.iter().cloned());
     (env.say)(&plan::render(&plan, &target.name(), &limits));
@@ -1033,7 +1052,16 @@ fn dry_run(
             let limits = Limits::of(&(env.fstype)(target, &root), (env.cluster)(&root));
             let free = (env.free)(&root)?.0;
             let dst = dst.is_dir().then_some(dst);
-            let (i, s) = scan(&cat, &src, dst.as_deref(), sets, free, size, limits.clone())?;
+            let (i, s) = scan(
+                &cat,
+                &src,
+                dst.as_deref(),
+                sets,
+                free,
+                size,
+                limits.clone(),
+                env.kit_lock,
+            )?;
             (i, s.skipped, limits, String::new())
         }
         _ => {
@@ -1044,7 +1072,16 @@ fn dry_run(
                 );
             };
             let limits = Limits::of("exfat", 128 << 10);
-            let (i, s) = scan(&cat, &src, None, sets, size, Some(size), limits.clone())?;
+            let (i, s) = scan(
+                &cat,
+                &src,
+                None,
+                sets,
+                size,
+                Some(size),
+                limits.clone(),
+                env.kit_lock,
+            )?;
             let note = format!(
                 "note: {} is not connected; planned for an empty {} exFAT target\n",
                 target.name(),

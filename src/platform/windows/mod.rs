@@ -175,6 +175,21 @@ pub(crate) fn remove_beneath(base: &Path, rel: &str, dir: bool) -> io::Result<()
         Ok(_) => Err(io::Error::other("not a plain directory")),
         Err(e) => Err(e),
     };
+    // `push` of a drive-relative `D:x`, a root or `..` would leave `base`: one plain name each.
+    let one = |c: &str| {
+        let mut parts = Path::new(c).components();
+        matches!(
+            (parts.next(), parts.next()),
+            (Some(std::path::Component::Normal(_)), None)
+        ) && !c.contains(':')
+            && !c.ends_with(['.', ' '])
+    };
+    if !rel.split('/').all(one) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{rel:?} is not a plain relative path"),
+        ));
+    }
     let mut p = base.to_path_buf();
     plain(&p)?;
     let (parent, leaf) = rel.rsplit_once('/').unwrap_or(("", rel));

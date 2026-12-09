@@ -54,14 +54,11 @@ pub(crate) fn url_of(base: &str, rel: &str) -> String {
 
 /// The one check for every path a walk, a tsv line, the journal or an anchor names: plain
 /// relative components, no control characters, nothing hidden (that keeps `.preserver` and
-/// the `.part` sidecars out of reach). On Windows a `:` would make a component a drive prefix
-/// (`C:x`), which `PathBuf::push` takes as a new root, or an NTFS stream name.
+/// the `.part` sidecars out of reach). `safe_rel` refuses Windows drive prefixes and streams.
 pub(crate) fn valid_path(rel: &str) -> bool {
     safe_rel(rel)
         && !rel.chars().any(char::is_control)
-        && !rel
-            .split('/')
-            .any(|c| c.starts_with('.') || (cfg!(windows) && c.contains(':')))
+        && !rel.split('/').any(|c| c.starts_with('.'))
 }
 
 fn under(p: &str, root: &str) -> bool {

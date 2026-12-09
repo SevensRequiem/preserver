@@ -1,6 +1,7 @@
 use super::*;
 use crate::catalog::Source;
 use crate::public::versioned::{PlanEntry, SetSource};
+use crate::status;
 use crate::testutil::TempDir;
 
 const KEY: &str =
@@ -128,7 +129,7 @@ impl Fx {
             &self.archive(),
             &set(),
             &self.bins(),
-            &self.lock(),
+            &|| status::lock(&self.lock()),
             Timestamp::now(),
         )
     }
@@ -141,7 +142,7 @@ impl Fx {
             &self.archive(),
             &set(),
             &self.bins(),
-            &self.lock(),
+            &|| status::lock(&self.lock()),
             Timestamp::now(),
             &mut || {
                 calls += 1;
@@ -159,10 +160,11 @@ impl Fx {
         state.join("kit-new").exists() || state.join("kit-old").exists()
     }
 
-    /// The trees assembly kept whole beside `kit/`.
+    /// The trees assembly kept whole in `kit-extra/`.
     fn kept(&self) -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = std::fs::read_dir(self.archive())
-            .unwrap()
+        let mut out: Vec<PathBuf> = std::fs::read_dir(self.archive().join("kit-extra"))
+            .into_iter()
+            .flatten()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with("kit-kept-"))
             .map(|e| e.path())
@@ -316,7 +318,7 @@ fn equal_inputs_skip_and_a_new_host_binary_reassembles() {
 }
 
 #[test]
-fn kit_extra_is_never_read_written_or_deleted() {
+fn an_assembly_that_keeps_nothing_leaves_kit_extra_as_it_was() {
     let fx = Fx::new();
     fx.full_version();
     let extra = fx.archive().join("kit-extra");
@@ -421,6 +423,11 @@ fn a_kit_with_a_stray_file_is_kept_whole() {
     assert_eq!(done.kept, fx.kept());
     assert_eq!(done.kept.len(), 1);
     let kept = &done.kept[0];
+    // In kit-extra/, which every copy carries before it replaces a target's kit/.
+    assert_eq!(
+        kept.parent(),
+        Some(fx.archive().join("kit-extra").as_path())
+    );
     assert_eq!(std::fs::read(kept.join("notes.txt")).unwrap(), b"mine");
     assert_eq!(
         std::fs::read(kept.join("tools/sub/x.sh")).unwrap(),
@@ -628,6 +635,83 @@ fn leftovers_of_a_crash_are_cleaned_or_kept_even_when_nothing_changed() {
     assert!(!fx.leftovers());
     let all: Vec<String> = done.kept.iter().flat_map(|k| files(k)).collect();
     assert!(all.contains(&"mine.txt".to_string()) && all.contains(&"other.txt".to_string()));
+
+    // A disposal cut short after its last unlink leaves an empty kit-old: no one's files.
+    std::fs::create_dir_all(state.join("kit-old")).unwrap();
+    let done = fx.assemble().unwrap();
+    assert!(!done.changed && done.kept.is_empty());
+    assert!(!fx.leftovers());
+    assert_eq!(fx.kept().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_kept_tree_never_follows_a_link_put_in_for_kit_extra() {
+    let fx = Fx::new();
+    fx.full_version();
+    fx.assemble().unwrap();
+    std::fs::write(fx.kit().join("mine.txt"), b"mine").unwrap();
+    let elsewhere = fx.tmp.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, fx.archive().join("kit-extra")).unwrap();
+    fx.host(b"host v2");
+    let err = format!("{:#}", fx.assemble().err().unwrap());
+    assert!(err.contains("not a plain directory"), "{err}");
+    assert_eq!(files(&elsewhere), Vec::<String>::new());
+    // The new kit is in; the old one waits in kit-old for a kit-extra/ it can go to.
+    assert_eq!(std::fs::read(fx.kit().join(HOST)).unwrap(), b"host v2");
+    let old = fx.archive().join(".state/kit-old");
+    assert_eq!(std::fs::read(old.join("mine.txt")).unwrap(), b"mine");
+    std::fs::remove_file(fx.archive().join("kit-extra")).unwrap();
+    let done = fx.assemble().unwrap();
+    assert_eq!(done.kept.len(), 1);
+    assert_eq!(
+        std::fs::read(done.kept[0].join("mine.txt")).unwrap(),
+        b"mine"
+    );
+    assert!(!fx.leftovers());
+}
+
+#[test]
+fn a_stop_while_waiting_for_the_kit_lock_ends_the_run_with_the_old_kit() {
+    let fx = Fx::new();
+    fx.full_version();
+    fx.assemble().unwrap();
+    let before = files(&fx.kit());
+    let kit_toml = std::fs::read(fx.kit().join("KIT.toml")).unwrap();
+    fx.host(b"host v2");
+    let stopped = || -> Result<File> {
+        status::lock_or_stop(&fx.lock(), &|| true)?.ok_or_else(|| anyhow!("stopped"))
+    };
+    let run = |tick: &mut dyn FnMut() -> io::Result<()>| {
+        assemble_with(
+            &fx.archive(),
+            &set(),
+            &fx.bins(),
+            &stopped,
+            Timestamp::now(),
+            tick,
+        )
+    };
+    // Before the build, and with the build done, before the swap.
+    let held = status::lock(&fx.lock()).unwrap();
+    let err = run(&mut || Ok(())).err().unwrap().to_string();
+    assert_eq!(err, "stopped");
+    drop(held);
+    let mut held = None;
+    let err = run(&mut || {
+        held.get_or_insert_with(|| status::lock(&fx.lock()).unwrap());
+        Ok(())
+    })
+    .err()
+    .unwrap()
+    .to_string();
+    assert_eq!(err, "stopped");
+    drop(held);
+    assert_eq!(files(&fx.kit()), before);
+    assert_eq!(std::fs::read(fx.kit().join("KIT.toml")).unwrap(), kit_toml);
+    assert!(!fx.leftovers());
+    assert!(fx.assemble().unwrap().changed);
 }
 
 #[test]
@@ -710,6 +794,15 @@ fn removal_never_follows_a_link_put_in_for_a_directory() {
     std::os::unix::fs::symlink(&tree, tmp.path().join("via")).unwrap();
     assert!(platform::remove_beneath(&tmp.path().join("via"), "d", false).is_err());
     assert!(std::fs::symlink_metadata(tree.join("d")).is_ok());
+    // Nor climbs out of the base.
+    std::fs::create_dir_all(tree.join("sub")).unwrap();
+    for rel in ["sub/../../outside/f", "../outside/f", "sub//f", "./sub"] {
+        assert!(
+            platform::remove_beneath(&tree, rel, false).is_err(),
+            "{rel}"
+        );
+    }
+    assert_eq!(std::fs::read(outside.join("f")).unwrap(), b"outside");
 }
 
 #[cfg(unix)]

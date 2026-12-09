@@ -346,12 +346,15 @@ pub(crate) fn prepare(
         prior = read_set_file(&prior_dir.join("SET.toml"));
         prior_sums = read_sums(&prior_dir.join("SHA256SUMS"));
         // A file deleted from the version (the kit drops an input that no longer matches its
-        // SHA256SUMS) makes the same plan fetch it again.
+        // SHA256SUMS) makes the same plan fetch it again, a side file (a `.proof`, a sums
+        // file) as much as an entry: the version's SHA256SUMS lists both.
         let whole = || {
             prior
                 .entries
                 .iter()
-                .all(|e| plain_file(&prior_dir, &format!("{}/{}", e.source, e.name)))
+                .map(|e| format!("{}/{}", e.source, e.name))
+                .chain(prior_sums.keys().cloned())
+                .all(|rel| plain_file(&prior_dir, &rel))
         };
         if prior.plan == plan && whole() {
             return Ok(Prepared::Unchanged(newest.clone()));
@@ -387,18 +390,23 @@ pub(crate) fn prepare(
                 .flatten()
                 .collect();
             let entry = PlanEntry::new(&src.name, it);
+            let prior_main = prior_dir.join(&src.name).join(&it.name);
+            // A file whose side file is gone from the version is not carried: fetched again
+            // (or adopted from the version by its hash), it is verified with fresh side files.
+            let sides_there = sides.iter().all(|url| {
+                std::fs::symlink_metadata(side(&prior_main, url)).is_ok_and(|m| m.is_file())
+            });
             let carried = prior
                 .entries
                 .iter()
                 .find(|p| p.same_file(&entry))
                 .zip(prior_sums.get(&rel))
-                .filter(|_| !dst.exists())
-                .filter(|_| link_or_copy(&prior_dir.join(&src.name).join(&it.name), &dst))
+                .filter(|_| sides_there && !dst.exists())
+                .filter(|_| link_or_copy(&prior_main, &dst))
                 .map(|(p, sum)| (p.verify.clone(), sum.clone()));
             if carried.is_some() {
                 for url in &sides {
-                    let from = side(&prior_dir.join(&src.name).join(&it.name), url);
-                    side_links.push((from, side(&dst, url)));
+                    side_links.push((side(&prior_main, url), side(&dst, url)));
                 }
             } else {
                 let fetch_main = !dst.exists();

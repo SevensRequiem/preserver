@@ -145,6 +145,20 @@ impl Fake {
         self.tmp.path().join("run/preserver-kit.lock")
     }
 
+    fn assemble(
+        &self,
+        set: &crate::catalog::Set,
+        bins: &[crate::kit::Bin],
+    ) -> Result<crate::kit::Done> {
+        crate::kit::assemble(
+            &self.primary().join("preserver"),
+            set,
+            bins,
+            &|| crate::status::lock(&self.kit_lock()),
+            jiff::Timestamp::now(),
+        )
+    }
+
     fn job(&self, target: Target, sets: &[&str]) -> Job {
         let cat = Catalog::embedded().unwrap();
         let tokens: Vec<String> = sets.iter().map(ToString::to_string).collect();
@@ -276,21 +290,67 @@ fn kit_goes_as_a_tar_on_exfat() {
     assert!(!f.dst().join("public/keys").exists());
 }
 
-#[test]
-fn an_assembled_kit_copies_whole_as_a_tree_and_as_a_tar() {
-    let f = Fake::new();
-    let archive = f.primary().join("preserver");
-    std::fs::remove_dir_all(archive.join("kit")).unwrap();
+/// A kit set with no sources and a host binary: what assembly needs to build a kit.
+fn kit_inputs(f: &Fake) -> (crate::catalog::Set, [crate::kit::Bin; 1]) {
     let host = f.tmp.path().join("host");
     write(&host, b"host binary");
-    let set: crate::catalog::Set =
+    let set =
         toml::from_str("name = \"kit\"\ntitle = \"Kit\"\npriority = 0\nestimate = 0.1\nkeep = 1\n")
             .unwrap();
     let bins = [crate::kit::Bin {
         name: "preserver-test".into(),
         path: host,
     }];
-    crate::kit::assemble(&archive, &set, &bins, &f.kit_lock(), jiff::Timestamp::now()).unwrap();
+    (set, bins)
+}
+
+#[test]
+fn a_file_a_copy_put_in_a_targets_kit_survives_the_kit_being_replaced() {
+    let f = Fake::new();
+    // A file of a person's in the primary's kit/, where kit format 1 kept them in extra/.
+    write(&f.primary().join("preserver/kit/extra/howto.txt"), b"howto");
+    assert_eq!(f.copy(&["kit"]).state, JobState::Done);
+    assert_eq!(read(&f.dst().join("kit/extra/howto.txt")), "howto");
+
+    let (set, bins) = kit_inputs(&f);
+    let done = f.assemble(&set, &bins).unwrap();
+    assert_eq!(done.kept.len(), 1);
+    let kept = done.kept[0]
+        .strip_prefix(f.primary().join("preserver"))
+        .unwrap()
+        .to_path_buf();
+    assert!(kept.starts_with("kit-extra"), "{}", kept.display());
+
+    let job = f.copy(&["kit"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert!(f.dst().join("kit/KIT.toml").is_file());
+    assert!(!f.dst().join("kit/extra").exists());
+    // Still on the target, not on the primary alone.
+    assert_eq!(read(&f.dst().join(&kept).join("extra/howto.txt")), "howto");
+    assert_eq!(read(&f.dst().join(&kept).join("README")), "read me");
+}
+
+#[test]
+fn a_copy_without_the_kit_never_waits_on_the_kit_lock() {
+    let f = Fake::new();
+    let held = crate::status::lock(&f.kit_lock()).unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| tx.send(f.copy(&["keys"])).unwrap());
+        let job = rx.recv_timeout(Duration::from_secs(60));
+        drop(held);
+        let job = job.expect("the copy waited on the kit lock");
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    });
+}
+
+#[test]
+fn an_assembled_kit_copies_whole_as_a_tree_and_as_a_tar() {
+    let f = Fake::new();
+    let archive = f.primary().join("preserver");
+    std::fs::remove_dir_all(archive.join("kit")).unwrap();
+    let (set, bins) = kit_inputs(&f);
+    f.assemble(&set, &bins).unwrap();
     let want: Vec<(String, Vec<u8>)> = ["KIT.toml", "SHA256SUMS", "scripts/restore.sh"]
         .iter()
         .map(|r| {
@@ -315,7 +375,7 @@ fn an_assembled_kit_copies_whole_as_a_tree_and_as_a_tar() {
     let f = Fake::new();
     let archive = f.primary().join("preserver");
     std::fs::remove_dir_all(archive.join("kit")).unwrap();
-    crate::kit::assemble(&archive, &set, &bins, &f.kit_lock(), jiff::Timestamp::now()).unwrap();
+    f.assemble(&set, &bins).unwrap();
     *f.fstype.lock().unwrap() = "exfat".into();
     let job = f.copy(&["kit"]);
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);

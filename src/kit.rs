@@ -1,21 +1,21 @@
 //! The recovery kit, `<archive>/kit/`, wholly generated: a person's own files belong in the
-//! sibling `kit-extra/`, which assembly never reads, writes or deletes. Each assembly builds
+//! sibling `kit-extra/`, which assembly never reads or deletes from. Each assembly builds
 //! `.state/kit-new/` from the newest verified `.state/kit/<version>/` (copies, each checked
 //! against that version's `SHA256SUMS`), the embedded scripts and README, and the running binary.
 //! The build's `SHA256SUMS` goes in first and `KIT.toml` last, so a build holds only names its
 //! sums list and a tree with `KIT.toml` is complete. Under the kit lock, which the copy lane
 //! takes too, the old tree is renamed to `.state/kit-old/` and the new one into place. The old
 //! tree is deleted name by name only while it holds nothing but what its own sums list;
-//! anything else is renamed whole to `kit-kept-<time>/` beside it.
+//! anything else is renamed whole to `kit-extra/kit-kept-<time>/`, the one thing assembly
+//! adds there, so every copy carries it before it replaces a target's `kit/`.
 
 use crate::catalog::Set;
-use crate::copy::exec::{ensure_dir, plain_file, safe_rel};
+use crate::copy::exec::{ensure_dir, plain_file};
 use crate::keys;
 use crate::mirror::generation::valid_path;
 use crate::platform;
 use crate::public::versioned::{SetFile, plain_dirs, read_meta, version_dirs};
 use crate::resolve::hex;
-use crate::status;
 use anyhow::{Context, Result, anyhow, bail};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -348,7 +348,7 @@ fn listed(tree: &Path) -> Option<Listed> {
     let mut files = BTreeMap::new();
     for line in sums.lines() {
         let (h, rel) = line.split_once("  ")?;
-        if !is_sha256(h) || !safe_rel(rel) || rel == "SHA256SUMS" {
+        if !is_sha256(h) || !valid_path(rel) || rel == "SHA256SUMS" {
             return None;
         }
         files.insert(rel.to_string(), h.to_string());
@@ -425,10 +425,13 @@ fn remove_listed(tree: &Path, l: &Listed) -> io::Result<()> {
 }
 
 /// Removes a tree that holds only what the assembler wrote, and for a tree that was `kit/`
-/// (`ours`) a `KIT.toml` it wrote too. Anything else is renamed whole, one rename, to
-/// `kit-kept-<UTC time>` beside `kit/`, and that path comes back.
+/// (`ours`) a `KIT.toml` it wrote too; an empty one too, which is what `remove_listed` cut
+/// short before its `remove_dir` leaves. Anything else is renamed whole, one rename, to
+/// `kit-extra/kit-kept-<UTC time>`, and that path comes back. In `kit-extra/` the copy lane
+/// carries it under the personal rules before it replaces a target's `kit/`, so a person's
+/// file that a copy put in a target's old `kit/` is never left on the primary alone.
 fn dispose(archive: &Path, tree: &Path, ours: bool) -> Result<Option<PathBuf>> {
-    if std::fs::symlink_metadata(tree).is_err() {
+    if std::fs::symlink_metadata(tree).is_err() || std::fs::remove_dir(tree).is_ok() {
         return Ok(None);
     }
     if let Some(l) = listed(tree).filter(|l| !ours || !l.inputs.is_empty()) {
@@ -437,16 +440,21 @@ fn dispose(archive: &Path, tree: &Path, ours: bool) -> Result<Option<PathBuf>> {
             Err(e) => tracing::warn!("kit: deleting {}: {e}; keeping the rest", tree.display()),
         }
     }
+    let extra = ensure_dir(archive, "kit-extra")?;
     let stamp = Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string();
-    let mut to = archive.join(format!("kit-kept-{stamp}"));
+    let mut to = extra.join(format!("kit-kept-{stamp}"));
     let mut n = 1;
     while std::fs::symlink_metadata(&to).is_ok() {
         n += 1;
-        to = archive.join(format!("kit-kept-{stamp}-{n}"));
+        to = extra.join(format!("kit-kept-{stamp}-{n}"));
     }
     std::fs::rename(tree, &to)
         .with_context(|| format!("keeping {} as {}", tree.display(), to.display()))?;
+    platform::sync_dir(&extra)?;
     platform::sync_dir(archive)?;
+    if let Some(from) = tree.parent() {
+        platform::sync_dir(from)?;
+    }
     tracing::warn!(
         "kit: {} held files the assembler did not write; kept whole as {}",
         tree.display(),
@@ -459,7 +467,7 @@ fn dispose(archive: &Path, tree: &Path, ours: bool) -> Result<Option<PathBuf>> {
 pub(crate) fn kept_note(kept: &[PathBuf]) -> String {
     let names: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
     format!(
-        "kept {} whole: kit/ is generated, move your own files into kit-extra/",
+        "kept {} whole: kit/ is generated, keep your own files in kit-extra/",
         names.join(", ")
     )
 }
@@ -494,13 +502,16 @@ pub(crate) struct Done {
 
 type Tick<'a> = &'a mut dyn FnMut() -> io::Result<()>;
 
+/// Takes the kit lock the copy lane holds while it reads `kit/`, or fails when the job is
+/// stopped while it waits.
+pub(crate) type Lock<'a> = &'a dyn Fn() -> Result<File>;
+
 /// Brings `<archive>/kit/` up to date with the newest verified inputs, this binary and `bins`.
-/// `lock` is the kit lock the copy lane takes while it reads `kit/`.
 pub(crate) fn assemble(
     archive: &Path,
     set: &Set,
     bins: &[Bin],
-    lock: &Path,
+    lock: Lock,
     now: Timestamp,
 ) -> Result<Done> {
     assemble_with(archive, set, bins, lock, now, &mut || Ok(()))
@@ -510,7 +521,7 @@ fn assemble_with(
     archive: &Path,
     set: &Set,
     bins: &[Bin],
-    lock: &Path,
+    lock: Lock,
     now: Timestamp,
     tick: Tick,
 ) -> Result<Done> {
@@ -526,7 +537,7 @@ fn run(
     archive: &Path,
     set: &Set,
     bins: &[Bin],
-    lock: &Path,
+    lock: Lock,
     now: Timestamp,
     tick: Tick,
     kept: &mut Vec<PathBuf>,
@@ -539,7 +550,7 @@ fn run(
     );
     plain_dirs(&[archive, &state, &state.join("kit"), &kit, &new, &old])?;
     {
-        let _lock = status::lock(lock)?;
+        let _lock = lock()?;
         kept.extend(recover(archive, &kit, &new, &old)?);
     }
     let version = newest(&state.join("kit"))?;
@@ -578,16 +589,27 @@ fn run(
         .and_then(|()| platform::sync_fs(&new).with_context(|| new.display().to_string()))
         .and_then(|()| Ok(tick()?));
     if let Err(e) = built {
-        kept.extend(dispose(archive, &new, false)?);
-        return Err(e);
+        return Err(discard(archive, &new, kept, e));
     }
-    let _lock = status::lock(lock)?;
-    let swapped = swap(archive, &kit, &new, &old, tick, kept);
-    // With `kit/` renamed aside and not put back, `recover` needs the new tree.
-    if swapped.is_err() && std::fs::symlink_metadata(&kit).is_ok() {
-        kept.extend(dispose(archive, &new, false)?);
+    let _lock = match lock() {
+        Ok(l) => l,
+        Err(e) => return Err(discard(archive, &new, kept, e)),
+    };
+    match swap(archive, &kit, &new, &old, tick, kept) {
+        // With `kit/` renamed aside and not put back, `recover` needs the new tree.
+        Err(e) if std::fs::symlink_metadata(&kit).is_ok() => Err(discard(archive, &new, kept, e)),
+        r => r.map(|()| true),
     }
-    swapped.map(|()| true)
+}
+
+/// Disposes of a build that will not go in and gives back the error that stopped it, not one
+/// of the cleanup's.
+fn discard(archive: &Path, new: &Path, kept: &mut Vec<PathBuf>, e: anyhow::Error) -> anyhow::Error {
+    match dispose(archive, new, false) {
+        Ok(k) => kept.extend(k),
+        Err(d) => tracing::warn!("kit: cleaning up {}: {d:#}", new.display()),
+    }
+    e
 }
 
 /// Where a file of the new tree comes from.
@@ -761,7 +783,7 @@ fn copy_input(v: &Version, rel: &str, dst: &mut File, want: &str) -> Result<Stri
     if got == want {
         return Ok(got);
     }
-    let removed = match std::fs::remove_file(&path) {
+    let removed = match platform::remove_beneath(&v.dir, rel, false) {
         Ok(()) => "deleted it, so the next fetch downloads it again".to_string(),
         Err(e) => format!("deleting it failed too: {e}"),
     };
