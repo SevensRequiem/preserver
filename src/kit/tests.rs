@@ -1100,10 +1100,27 @@ fn restore_bat_runs_from_its_checked_copy() {
     let at = |l: &str| lines.iter().position(|x| *x == l).unwrap();
     let chain = lines
         .iter()
-        .position(|l| l.starts_with(r#"call "%RUN%\restore.bat" "#))
+        .position(|l| l.starts_with(r#"call "%%PRESERVER_KIT_RUN%%\restore.bat" & "#))
         .expect("no chain to the copy");
     let copied = at(":copied");
     assert!(chain < copied);
+    // The copy is called with no arguments, so it must find its branch before the usage check.
+    assert!(
+        at(r#"if defined PRESERVER_KIT_RUN if /i "%~dp0"=="%PRESERVER_KIT_RUN%\" goto copied"#)
+            < at(r#"if "%~2"=="" ("#)
+    );
+    for (from, to) in [
+        (
+            r#"set "PRESERVER_KIT_FILE=%~f1""#,
+            r#"set "FILE=%PRESERVER_KIT_FILE%""#,
+        ),
+        (
+            r#"set "PRESERVER_KIT_DEST=%~f2""#,
+            r#"set "DEST=%PRESERVER_KIT_DEST%""#,
+        ),
+    ] {
+        assert!(at(from) < chain && copied < at(to), "{from} -> {to}");
+    }
     // The drive file's run ends on the chain's own line, parsed before the copy runs, both when
     // the copy returns and when it cannot start (RUN, which the copy removes, is still there).
     let l = lines[chain];
@@ -1113,7 +1130,7 @@ fn restore_bat_runs_from_its_checked_copy() {
             && l.ends_with(" else exit /b"),
         "{l}"
     );
-    assert!(at(r#"call :fetch "scripts/restore.bat" "%RUN%\restore.bat" || ("#) < chain);
+    assert!(at(r#"call :fetch "scripts/restore.bat" restore.bat || ("#) < chain);
     // Before the chain nothing waits for the person, and after it the drive's SHA256SUMS is gone.
     for (i, l) in lines.iter().enumerate() {
         if l.contains(r"%KIT%\SHA256SUMS") {
@@ -1128,7 +1145,7 @@ fn restore_bat_runs_from_its_checked_copy() {
     assert!(
         lines
             .iter()
-            .any(|l| l.contains(r#"findstr /l /c:"  %~1" "%RUN%\SHA256SUMS""#))
+            .any(|l| l.contains(r#"findstr /l /c:"  %~1" "%%RUN%%\SHA256SUMS""#))
     );
     // The copy deletes itself with RUN: the exit must be on the same line, already parsed.
     let rd: Vec<&&str> = lines[copied..]
@@ -1142,12 +1159,62 @@ fn restore_bat_runs_from_its_checked_copy() {
         lines[fix + 1],
         r#"if "%DEST:~-2,1%"==":" (set "DEST=%DEST%.") else set "DEST=%DEST:~0,-1%""#
     );
-    assert!(at(r#"set "DEST=%~f2""#) < fix);
+    assert!(at(r#"set "DEST=%PRESERVER_KIT_DEST%""#) < fix);
     let run = lines
         .iter()
         .position(|l| l.contains(r#"preserver.exe" restore -- "%FILE%" "%DEST%""#))
         .unwrap();
     assert!(fix < run);
+}
+
+// call parses its command a second time, doubling every caret and expanding percent signs again,
+// and a for /f command runs in a cmd /c that expands them again too: a path expanded before that
+// (C:\a^b, C:\100%x\, a profile path holding either) arrives changed. Such a path may only be
+// named as %%VAR%%, which the second pass expands.
+#[test]
+fn restore_bat_never_reparses_a_path() {
+    let (_, bat) = EMBEDDED
+        .iter()
+        .find(|(rel, _)| *rel == "scripts/restore.bat")
+        .unwrap();
+    let paths = [
+        "%RUN%",
+        "%KIT%",
+        "%FILE%",
+        "%DEST%",
+        "%D%",
+        "%ID%",
+        "%OUT%",
+        "%LOCALAPPDATA%",
+        "%PRESERVER_KIT",
+        "%~f",
+        "%~d",
+        "%~p",
+    ];
+    let mut seen = 0;
+    for l in bat.lines().map(str::trim).filter(|l| !l.starts_with("rem")) {
+        let reparsed = [
+            l.find("call ").map(|i| {
+                let call = &l[i..];
+                let end = [" & ", " || "]
+                    .iter()
+                    .filter_map(|sep| call.find(sep))
+                    .min();
+                &call[..end.unwrap_or(call.len())]
+            }),
+            l.find("in ('")
+                .map(|i| l[i..].split("')").next().unwrap_or_default()),
+        ];
+        for part in reparsed.into_iter().flatten() {
+            seen += 1;
+            // %%NAME%% is expanded by the second pass itself; only a single % was expanded before.
+            let single = part.replace("%%", "\u{0}");
+            for p in paths {
+                assert!(!single.contains(p), "{p} is parsed twice: {l}");
+            }
+        }
+    }
+    assert!(seen >= 8, "{seen}");
 }
 
 #[test]

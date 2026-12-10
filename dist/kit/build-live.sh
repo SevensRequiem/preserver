@@ -98,6 +98,21 @@ for c in preserver/release/preserver-$a-unknown-linux-musl "$kit"/preserver/host
 done
 [ -n "$bin" ] || die "no preserver in the kit runs on this machine"
 
+# The image's kit is a copy in the run dir, made here: root's cp -R in the %post walks the paths it
+# copies by name, so a folder on the drive swapped for a link while it runs would carry whatever
+# that link names on this machine into the image, and a file the SHA256SUMS copy does not list
+# would go in unchecked. Only the names the SHA256SUMS copy lists are copied, each checked.
+mkdir -- "$run/kit"
+cp -- "$run/SHA256SUMS" "$run/kit/SHA256SUMS"
+sed -n 's/^[0-9a-f]\{64\}  //p' "$run/SHA256SUMS" >"$run/kit.list"
+while IFS= read -r f; do
+	case /$f/ in
+	*/../* | */./* | *//*) die "the kit's SHA256SUMS lists $f, which is not a plain path in the kit; refused" ;;
+	esac
+	case $f in */*) mkdir -p -- "$run/kit/${f%/*}" ;; esac
+	fetch "$f" "$run/kit/$f" || exit 1
+done <"$run/kit.list"
+
 # q (common.sh) quotes for the kickstart; on_drive and this refuse control characters.
 case $run in
 *[[:cntrl:]]*) die "the run directory's path holds a control character; refused" ;;
@@ -156,7 +171,7 @@ release=$(q "$release")
 updates=$(q "$updates")
 key=$(q "$run/fedora.gpg")
 bin=$(q "$bin")
-kit=$(q "$kit")
+kit=$(q "$run/kit")
 sums=$(q "$run/SHA256SUMS")
 k=\$(mktemp -d)
 trap 'rm -rf "\$k"' EXIT
@@ -192,19 +207,20 @@ mkdir -p "\$root/usr/local/bin" "\$root/usr/local/share/preserver"
 cp -- "\$bin" "\$root/usr/local/bin/preserver"
 chmod 755 "\$root/usr/local/bin/preserver"
 dst=\$root/usr/local/share/preserver/kit
+# The kit comes from the run dir, never the drive: build-live copied the names its SHA256SUMS copy
+# lists there and checked each before the prompt. The image's copy is held to the same: that
+# SHA256SUMS, only files and folders, every listed file matching and nothing else.
 cp -R -- "\$kit" "\$dst"
-# cp -R keeps links and special files as they are, and this runs on the host, where a link still
-# reads the file it names: a kit swapped for links during the long build would pass the checks
-# below and land in the image as dangling links or device nodes. Only files and folders go in, and
-# every check reads the copy in the image, never the drive.
 odd=\$(find "\$dst" ! -type f ! -type d | head -n 3)
 [ -z "\$odd" ] ||
-	{ echo "the kit on the drive holds something other than files and folders (\$odd); not putting it in the image" >&2; exit 1; }
-# The kit is copied long after the prompt: its SHA256SUMS must be the one build-live took at the
-# start before it vouches for the rest.
+	{ echo "the kit copy holds something other than files and folders (\$odd); not putting it in the image" >&2; exit 1; }
 [ "\$(sha256sum <"\$sums")" = "\$(sha256sum <"\$dst/SHA256SUMS")" ] ||
-	{ echo "the kit's SHA256SUMS on the drive changed after build-live started; not putting it in the image" >&2; exit 1; }
+	{ echo "the kit copy's SHA256SUMS is not the one build-live took at the start; not putting it in the image" >&2; exit 1; }
 (cd "\$dst" && sha256sum -c --quiet SHA256SUMS)
+listed=\$(sed -n 's/^[0-9a-f]\{64\}  //p' "\$dst/SHA256SUMS" | sort -u | wc -l)
+held=\$(cd "\$dst" && find . -type f ! -path ./SHA256SUMS | wc -l)
+[ "\$listed" -eq "\$held" ] ||
+	{ echo "the kit copy holds files its SHA256SUMS does not list; not putting it in the image" >&2; exit 1; }
 %end
 EOF
 } >"$run/live.ks"

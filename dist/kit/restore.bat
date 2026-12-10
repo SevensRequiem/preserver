@@ -13,13 +13,21 @@ rem while preserver or age waits for the password. The copy is called on one lin
 rem drive file's run with exit /b, so cmd never reads another line of the drive's file, and every
 rem later check reads the SHA256SUMS copy, so the kit counts as it was when the person started the
 rem script.
+rem
+rem No path goes on a call line as text: call parses its line a second time, doubling every caret
+rem (quoted ones too) and expanding percent signs again, so C:\a^b or C:\100%x\ would arrive
+rem changed. Paths travel in variables that the called code reads, and the copy's own path is
+rem written %%PRESERVER_KIT_RUN%%, expanded only in call's second pass, after the doubling. For the
+rem same reason a for /f command names RUN as %%RUN%%: its cmd /c expands percent signs again.
+rem The kit names a call line does carry can only fail their SHA256SUMS lookup when call changes
+rem them.
 setlocal EnableExtensions DisableDelayedExpansion
+if defined PRESERVER_KIT_RUN if /i "%~dp0"=="%PRESERVER_KIT_RUN%\" goto copied
 if "%~2"=="" (
   echo usage: restore.bat FILE DEST
   echo   FILE is a .bundle.age or .tar.zst.age on the drive; identity.age is found above it
   exit /b 2
 )
-if defined PRESERVER_KIT_RUN if /i "%~dp0"=="%PRESERVER_KIT_RUN%\" goto copied
 for %%k in ("%~dp0..") do set "KIT=%%~fk"
 if not defined LOCALAPPDATA (
   echo LOCALAPPDATA is not set
@@ -39,25 +47,29 @@ copy /y /b "%KIT%\SHA256SUMS" "%RUN%\SHA256SUMS" >nul || (
   rd /s /q "%RUN%" 2>nul
   exit /b 1
 )
-call :fetch "scripts/restore.bat" "%RUN%\restore.bat" || (
+call :fetch "scripts/restore.bat" restore.bat || (
   rd /s /q "%RUN%" 2>nul
   exit /b 1
 )
 set "PRESERVER_KIT=%KIT%"
 set "PRESERVER_KIT_RUN=%RUN%"
+set "PRESERVER_KIT_FILE=%~f1"
+set "PRESERVER_KIT_DEST=%~f2"
 rem One line, parsed whole before it runs: whatever the copy does, even when it cannot start, the
 rem drive file's run ends here without cmd reading another line of it. The copy removes RUN when
 rem it ends; RUN still there means it never got that far. exit /b alone keeps the copy's
 rem errorlevel.
-call "%RUN%\restore.bat" "%~f1" "%~f2" & if exist "%RUN%\restore.bat" (echo the checked copy "%RUN%\restore.bat" did not start or did not finish; nothing more runs from the drive & rd /s /q "%RUN%" 2>nul & exit /b 1) else exit /b
+call "%%PRESERVER_KIT_RUN%%\restore.bat" & if exist "%RUN%\restore.bat" (echo the checked copy "%RUN%\restore.bat" did not start or did not finish; nothing more runs from the drive & rd /s /q "%RUN%" 2>nul & exit /b 1) else exit /b
 
 :copied
 set "KIT=%PRESERVER_KIT%"
 set "RUN=%PRESERVER_KIT_RUN%"
+set "FILE=%PRESERVER_KIT_FILE%"
+set "DEST=%PRESERVER_KIT_DEST%"
 set "PRESERVER_KIT="
 set "PRESERVER_KIT_RUN="
-set "FILE=%~f1"
-set "DEST=%~f2"
+set "PRESERVER_KIT_FILE="
+set "PRESERVER_KIT_DEST="
 rem A DEST ending in a backslash (D:\ or .\out\) would reach preserver.exe as a path ending in a
 rem quote, since the C runtime reads \" as a literal one: the backslash goes, or a drive root
 rem gets a dot after it.
@@ -93,7 +105,7 @@ if not defined AGE (
   set "RC=1"
   goto cleanup
 )
-call :fetch "age/%AGE%" "%RUN%\age.zip" || (
+call :fetch "age/%AGE%" age.zip || (
   set "RC=1"
   goto cleanup
 )
@@ -104,7 +116,8 @@ powershell -NoProfile -NonInteractive -Command "Expand-Archive -LiteralPath $env
   goto cleanup
 )
 set "ID="
-for %%d in ("%FILE%\..") do call :findid "%%~fd"
+for %%d in ("%FILE%\..") do set "D=%%~fd"
+call :findid
 if not defined ID (
   echo no identity.age found above "%FILE%"
   set "RC=1"
@@ -134,7 +147,7 @@ rem try REL: copies kit\REL into the run dir as preserver.exe, checks it, and ru
 :try
 set "R=%~1"
 if not exist "%KIT%\%R:/=\%" exit /b 1
-call :fetch "%~1" "%RUN%\preserver.exe" || exit /b 1
+call :fetch "%~1" preserver.exe || exit /b 1
 "%RUN%\preserver.exe" --version >nul 2>&1 || (
   echo %~1: cannot run here, trying the next
   del /q "%RUN%\preserver.exe"
@@ -143,30 +156,29 @@ call :fetch "%~1" "%RUN%\preserver.exe" || exit /b 1
 set "BIN=%~1"
 exit /b 0
 
-rem fetch REL OUT: copies kit\REL to OUT and checks the copy against the run dir's copy of the
-rem kit's SHA256SUMS, taken when the script started.
+rem fetch REL NAME: copies kit\REL to RUN\NAME and checks the copy against the run dir's copy of
+rem the kit's SHA256SUMS, taken when the script started.
 :fetch
 set "WANT="
 set "GOT="
 set "R=%~1"
-for /f "tokens=1,2" %%a in ('findstr /l /c:"  %~1" "%RUN%\SHA256SUMS"') do if "%%b"=="%~1" if not defined WANT set "WANT=%%a"
+for /f "tokens=1,2" %%a in ('findstr /l /c:"  %~1" "%%RUN%%\SHA256SUMS"') do if "%%b"=="%~1" if not defined WANT set "WANT=%%a"
 if not defined WANT (
   echo %~1: not listed in the kit's SHA256SUMS
   exit /b 1
 )
-copy /y /b "%KIT%\%R:/=\%" "%~2" >nul || exit /b 1
-for /f "skip=1 delims=" %%h in ('certutil -hashfile "%~2" SHA256') do if not defined GOT set "GOT=%%h"
+copy /y /b "%KIT%\%R:/=\%" "%RUN%\%~2" >nul || exit /b 1
+for /f "skip=1 delims=" %%h in ('certutil -hashfile "%%RUN%%\%~2" SHA256') do if not defined GOT set "GOT=%%h"
 set "GOT=%GOT: =%"
 if /i not "%GOT%"=="%WANT%" (
   echo %~1: does not match the kit's SHA256SUMS, refused ^(damaged or altered drive^)
-  del /q "%~2"
+  del /q "%RUN%\%~2"
   exit /b 1
 )
 exit /b 0
 
-rem findid DIR: the identity.age stored with a backup, up to four levels above it.
+rem findid: the identity.age stored with a backup, up to four levels above the folder D.
 :findid
-set "D=%~f1"
 for /l %%i in (1,1,4) do call :findid1
 exit /b 0
 :findid1

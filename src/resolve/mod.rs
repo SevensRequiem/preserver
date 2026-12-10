@@ -77,13 +77,15 @@ fn size(n: u64) -> Option<u64> {
     (n > 0).then_some(n)
 }
 
-/// Whether a HEAD failed because the server does not answer HEAD for this URL at all (405,
-/// 501). It says so on every run, so the file keeps the label "static" from run to run. Any
-/// other failure (a stop, a 5xx after retries, a 403, no answer) may pass by the next run,
-/// whose HEAD then labels the file by its validator; a label that changes makes the file a new
-/// set version, downloaded again, so those fail the resolve instead.
+/// Whether a HEAD was refused with a status the server gives the same way on every run: any
+/// that `Downloader` does not retry (405, a CDN's 403, a dynamic endpoint's 404 or 400), and
+/// 501. The file then keeps the label "static" from run to run and the GET reports what is
+/// wrong with it. A stop, no answer, 408, 429 and the other 5xx may pass by the next run, whose
+/// HEAD then labels the file by its validator; a label that changes makes the file a new set
+/// version, downloaded again, so those fail the resolve instead.
 fn no_head(e: &anyhow::Error) -> bool {
-    matches!(e.downcast_ref::<HttpStatus>(), Some(HttpStatus(405 | 501)))
+    matches!(e.downcast_ref::<HttpStatus>(),
+        Some(HttpStatus(s)) if *s == 501 || !matches!(s, 408 | 429 | 500..=599))
 }
 
 /// A URL as an error names it, cut to 200 bytes: errors reach logs, job files and the dry
@@ -778,15 +780,29 @@ pub(crate) mod tests {
         assert_eq!(items[1].version, "static");
         assert_ne!(items[0].version, "static");
 
-        // Any other failure may pass, and the next run's label would differ: no "static".
-        srv.set(|b| {
-            b.replies.insert("a/2.pdf".into(), (403, String::new()));
-        });
-        let err = resolver(&dl, "").resolve(&s).unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<HttpStatus>(),
-            Some(&HttpStatus(403)),
-            "{err:#}"
-        );
+        // So does one that refuses HEAD with a status it gives every time (a WAF's 403, a
+        // dynamic endpoint's 404): the GET may well work, and the set must not fail for it.
+        for status in [403, 404, 400] {
+            srv.set(|b| {
+                b.replies.insert("a/2.pdf".into(), (status, String::new()));
+            });
+            let items = resolver(&dl, "").resolve(&s).unwrap();
+            assert_eq!(items[1].version, "static", "{status}");
+        }
+    }
+
+    #[test]
+    fn only_a_head_failure_that_may_pass_fails_the_resolve() {
+        let status = |s| anyhow::Error::new(HttpStatus(s)).context("https://h/f via https://h/f");
+        for s in [400, 401, 403, 404, 405, 410, 451, 501] {
+            assert!(no_head(&status(s)), "{s}");
+        }
+        for s in [408, 429, 500, 502, 503, 504] {
+            assert!(!no_head(&status(s)), "{s}");
+        }
+        assert!(!no_head(&anyhow::Error::new(Stopped)));
+        assert!(!no_head(&anyhow::anyhow!(
+            "https://h/f: io: Connection refused"
+        )));
     }
 }

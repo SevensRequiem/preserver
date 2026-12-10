@@ -59,7 +59,7 @@ impl Resolver<'_> {
     fn page_links(&self, url: &str) -> Result<(Vec<Link>, Vec<u8>)> {
         let body = self.get(url, PAGE_LIMIT)?;
         let links = href::links(&String::from_utf8_lossy(&body), MAX_LINKS)
-            .with_context(|| url.to_string())?;
+            .with_context(|| super::shown(url))?;
         Ok((links, body))
     }
 
@@ -158,7 +158,8 @@ impl Resolver<'_> {
             if let [only] = s.assets.as_slice() {
                 if items.len() != 1 {
                     bail!(
-                        "{page}: {} links match, but assets names a single file",
+                        "{}: {} links match, but assets names a single file",
+                        super::shown(page),
                         items.len()
                     );
                 }
@@ -166,6 +167,7 @@ impl Resolver<'_> {
             }
             return Ok(items);
         }
+        let pages: Vec<String> = pages.iter().map(|p| super::shown(p)).collect();
         bail!("{}: no link matches {}", pages.join(", "), s.pattern)
     }
 
@@ -180,8 +182,9 @@ impl Resolver<'_> {
     /// fails the resolve: a cut-off tree must not become a version. A linked file that answers
     /// 404 or 410 is a dead link, left out with a warning: the catalog has no way to exclude
     /// it, so failing would stop the source until upstream fixes the page. `publish` names it
-    /// among the files the tree lost. A HEAD refused with 405 or 501 keeps the label "static";
-    /// any other failed HEAD fails the resolve (`no_head`).
+    /// among the files the tree lost. A HEAD refused with a status the server gives every time
+    /// (405, 403, ...) keeps the label "static"; any other failed HEAD fails the resolve
+    /// (`no_head`).
     pub(super) fn crawl(&self, s: &Source) -> Result<Vec<Item>> {
         let prefix = dir_url(&s.url).to_string();
         let mut seen: HashSet<String> = HashSet::from([s.url.clone()]);
@@ -215,8 +218,8 @@ impl Resolver<'_> {
                     Err(e) if dead(&e) => continue,
                     Err(e) if super::no_head(&e) => {}
                     // No answer at all, or a stop: up to `max_pages` more HEADs, each with its
-                    // full timeout and retries, would hold the download lane for hours. Any
-                    // other status may pass by the next run and change the label (`no_head`).
+                    // full timeout and retries, would hold the download lane for hours. A 408,
+                    // 429 or 5xx may pass by the next run and change the label (`no_head`).
                     Err(e) => return Err(e),
                 }
                 items.push(it);
@@ -646,26 +649,18 @@ mod tests {
         let paths: Vec<_> = srv.hits().into_iter().map(|h| h.path).collect();
         assert!(!paths.iter().any(|p| p == "t/f2.pdf"), "{paths:?}");
 
-        // A refusal with a status (HEAD not allowed) leaves the label for the download.
+        // A refusal with a status the server gives every time (HEAD not allowed, a WAF's 403)
+        // leaves the label for the download.
         let srv = flat_tree(2);
-        srv.set(|b| {
-            b.replies.insert("t/f0.pdf".into(), (405, String::new()));
-        });
-        let items = r.resolve(&crawl(srv.url("t/index.html"))).unwrap();
-        let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, ["index.html", "f0.pdf", "f1.pdf"]);
-        assert_eq!(items[1].version, "static");
-
-        // Any other status may pass by the next run, whose label would differ: no "static".
-        srv.set(|b| {
-            b.replies.insert("t/f0.pdf".into(), (403, String::new()));
-        });
-        let err = r.resolve(&crawl(srv.url("t/index.html"))).unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<HttpStatus>(),
-            Some(&HttpStatus(403)),
-            "{err:#}"
-        );
+        for status in [405, 403] {
+            srv.set(|b| {
+                b.replies.insert("t/f0.pdf".into(), (status, String::new()));
+            });
+            let items = r.resolve(&crawl(srv.url("t/index.html"))).unwrap();
+            let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
+            assert_eq!(names, ["index.html", "f0.pdf", "f1.pdf"], "{status}");
+            assert_eq!(items[1].version, "static", "{status}");
+        }
     }
 
     #[test]

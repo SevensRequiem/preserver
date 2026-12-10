@@ -23,7 +23,7 @@ esac
 # base: the tools the scripts may use, without age and git; gitbin adds git.
 mkdir -p "$t/base" "$t/gitbin" "$t/agebin"
 for c in sh bash cat cp mv rm mkdir mktemp chmod ls dirname uname awk grep tr sed sort find xargs \
-	head tail env sha256sum tar gzip zstd od du sync date chown touch; do
+	head tail env sha256sum tar gzip zstd od du sync date chown touch wc; do
 	p=$(command -v "$c") || fail "$c is needed for this test"
 	ln -s "$p" "$t/base/$c"
 done
@@ -982,36 +982,54 @@ bl && fail "built over an existing ISO"
 grep -q "already exists" "$t/out" && no_root "existing ISO" && ok "an existing ISO of the day is refused" || fail "no refusal"
 rm "$live"
 
-# The %post copies the kit long after the prompt: a kit file changed on the drive together with
-# its SHA256SUMS line while the prompt waits keeps the kit out of the image and fails the build.
+# The image's kit is the run dir's copy, taken and checked before the prompt, never the drive: a
+# kit file changed on the drive together with its SHA256SUMS line while the prompt waits does not
+# reach the image.
+ik=$t/sysroot/usr/local/share/preserver/kit
 at_prompt "$dk" offline/keys/fedora.gpg "other keys"
-bl && fail "build-live with the kit changed together with its SHA256SUMS at the prompt"
+bl || fail "build-live with the kit changed together with its SHA256SUMS at the prompt: $(cat "$t/out")"
 rm "$ROOTLOG.hook"
 [ "$(cat "$dk/offline/keys/fedora.gpg")" = "other keys" ] || fail "the hook did not change the kit"
-grep -q "the kit's SHA256SUMS on the drive changed after build-live started" "$t/post.out" &&
-	grep -q "livemedia-creator failed" "$t/out" && [ ! -e "$live" ] || fail "no refusal of a kit changed at the prompt: $(cat "$t/post.out")"
+[ "$(cat "$ik/offline/keys/fedora.gpg")" = "fedora keys" ] && [ "$(sha256sum <"$ik/SHA256SUMS")" = "$(sha256sum <"$t/kit-sums.bak")" ] ||
+	fail "the kit as changed at the prompt reached the image"
 cp "$t/kit-sums.bak" "$dk/SHA256SUMS"
 cp "$t/kit-key.bak" "$dk/offline/keys/fedora.gpg"
-rm -rf "$mnt"/preserver/builds/.live-*
+rm "$live"
 clean_run "build-live with the kit changed"
 ok "a kit changed on the drive with its SHA256SUMS while build-live's prompt waits never goes into the image"
 
-# cp -R keeps a link as a link, and on the host the %post runs on it still reads what it names: a
-# kit file swapped for a link to the same bytes while the prompt waits passes every hash, and
-# would land in the image dangling. Only files and folders may go in.
-cp "$dk/offline/keys/fedora.gpg" "$t/keys.elsewhere"
-printf '#!/bin/sh\nrm %s && ln -s %s %s\n' "'$dk/offline/keys/fedora.gpg'" "'$t/keys.elsewhere'" "'$dk/offline/keys/fedora.gpg'" >"$ROOTLOG.hook"
+# Root's cp -R walks paths by name and follows a folder swapped for a link while it copies, and
+# copies files nothing lists. A file the drive adds, and a kit folder swapped for a link to this
+# machine's files while the prompt waits, never reach the image: only the names the SHA256SUMS
+# copy lists go in, from the run dir.
+mkdir -p "$dk/x" "$t/host-etc/keys"
+echo secret >"$dk/x/ssh_host_ed25519_key"
+echo secret >"$t/host-etc/keys/fedora.gpg"
+printf '#!/bin/sh\nmv %s %s && ln -s %s %s\n' "'$dk/offline'" "'$t/offline.away'" "'$t/host-etc'" "'$dk/offline'" >"$ROOTLOG.hook"
 chmod +x "$ROOTLOG.hook"
-bl && fail "build-live with a link in the kit"
+bl || fail "build-live with a kit folder swapped for a link at the prompt: $(cat "$t/out")"
 rm "$ROOTLOG.hook"
-[ -h "$dk/offline/keys/fedora.gpg" ] || fail "the hook did not swap in a link"
-grep -q "the kit on the drive holds something other than files and folders" "$t/post.out" &&
-	grep -q "livemedia-creator failed" "$t/out" && [ ! -e "$live" ] || fail "no refusal of a link in the kit: $(cat "$t/post.out")"
-rm "$dk/offline/keys/fedora.gpg"
-cp "$t/kit-key.bak" "$dk/offline/keys/fedora.gpg"
-rm -rf "$mnt"/preserver/builds/.live-* "$t/keys.elsewhere"
-clean_run "build-live with a link in the kit"
-ok "a kit file swapped for a link while build-live's prompt waits never goes into the image"
+[ -h "$dk/offline" ] || fail "the hook did not swap in a link"
+[ ! -e "$ik/x" ] && [ ! -h "$ik/offline" ] && [ "$(cat "$ik/offline/keys/fedora.gpg")" = "fedora keys" ] && ! grep -rq secret "$ik" ||
+	fail "drive content past the SHA256SUMS copy reached the image: $(find "$ik")"
+rm "$dk/offline"
+mv "$t/offline.away" "$dk/offline"
+rm -r "$dk/x" "$t/host-etc" "$live"
+clean_run "build-live with a kit folder swapped for a link"
+ok "an unlisted kit file, and a kit folder swapped for a link while build-live's prompt waits, never go into the image"
+
+# A SHA256SUMS line naming a path out of the kit is refused before root is asked.
+s=$(sha256sum <"$dk/offline/keys/fedora.gpg")
+printf '%s  ../evil\n' "${s%% *}" >>"$dk/SHA256SUMS"
+cp "$dk/offline/keys/fedora.gpg" "$mnt/preserver/evil"
+bl && fail "build-live with ../evil in the kit's SHA256SUMS"
+grep -q "the kit's SHA256SUMS lists ../evil, which is not a plain path in the kit; refused" "$t/out" && no_root "../evil" ||
+	fail "no refusal of ../evil: $(cat "$t/out")"
+cp "$t/kit-sums.bak" "$dk/SHA256SUMS"
+rm "$mnt/preserver/evil"
+rm -rf "$mnt"/preserver/builds/.live-*
+clean_run "build-live with ../evil"
+ok "a kit SHA256SUMS line naming a path outside the kit is refused before root"
 
 touch "$t/lmc-fail"
 bl && fail "build-live after livemedia-creator failed"
