@@ -435,14 +435,15 @@ fn a_connection_ends_after_its_share_of_requests() {
 }
 
 #[test]
-fn ipv6_peers_share_by_their_64() {
+fn each_lan_host_has_its_own_share() {
     let k = |s: &str| peer_key(s.parse().unwrap());
-    assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff:eeee:dddd:cccc"));
-    assert_eq!(k("2001:db8:1:2:3:4:5:6"), k("2001:db8:1:2::"));
-    assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
+    // Hosts on one segment share its /64; each still gets its own share.
+    assert_ne!(k("fe80::1"), k("fe80::2"));
+    assert_ne!(k("fd00::10"), k("fd00::11"));
+    assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff:eeee:dddd:cccc"));
+    assert_eq!(k("fd00::10"), k("fd00::10"));
     assert_eq!(k("::ffff:192.168.1.7"), k("192.168.1.7"));
     assert_ne!(k("192.168.1.7"), k("192.168.1.8"));
-    assert_eq!(k("fe80::1"), k("fe80::2"));
 }
 
 #[test]

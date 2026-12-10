@@ -633,6 +633,50 @@ fn a_file_a_person_listed_in_the_kits_sums_is_kept_whole() {
 }
 
 #[test]
+fn a_kit_before_format_3_keeps_every_listed_file_when_kept() {
+    let fx = Fx::new();
+    fx.full_version();
+    fx.assemble().unwrap();
+    let kit = fx.kit();
+    let generated = files(&kit);
+    // A format 2 kit has no `listed` digest, so its KIT.toml matching its own line proves
+    // nothing about the other lines: howto.txt's was added by a person.
+    let mut old = fx.kit_file();
+    old.format = 2;
+    old.listed.clear();
+    let text = toml::to_string(&old).unwrap();
+    std::fs::write(kit.join("KIT.toml"), &text).unwrap();
+    std::fs::write(kit.join("howto.txt"), b"howto").unwrap();
+    let mut sums = String::new();
+    for line in std::fs::read_to_string(kit.join("SHA256SUMS"))
+        .unwrap()
+        .lines()
+    {
+        match line.split_once("  ") {
+            Some((_, "KIT.toml")) => writeln!(sums, "{}  KIT.toml", sha256_hex(text.as_bytes())),
+            _ => writeln!(sums, "{line}"),
+        }
+        .unwrap();
+    }
+    writeln!(sums, "{}  howto.txt", sha256_hex(b"howto")).unwrap();
+    std::fs::write(kit.join("SHA256SUMS"), sums).unwrap();
+    std::fs::write(kit.join("notes.txt"), b"mine").unwrap();
+    std::fs::write(kit.join(".DS_Store"), b"finder").unwrap();
+    fx.host(b"host v2");
+    let done = fx.assemble().unwrap();
+    assert_eq!(done.kept.len(), 1);
+    let kept = &done.kept[0];
+    assert_eq!(std::fs::read(kept.join("howto.txt")).unwrap(), b"howto");
+    assert_eq!(std::fs::read(kept.join("notes.txt")).unwrap(), b"mine");
+    // Only the litter went.
+    let mut want = generated;
+    want.extend(["howto.txt".to_string(), "notes.txt".to_string()]);
+    want.sort();
+    assert_eq!(files(kept), want);
+    assert_sums(&kit);
+}
+
+#[test]
 fn a_kit_that_appears_while_the_first_one_is_built_is_kept_whole() {
     let fx = Fx::new();
     fx.full_version();

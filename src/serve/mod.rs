@@ -598,17 +598,12 @@ fn linger(mut s: TcpStream) {
     }
 }
 
-/// The peer a connection's share and parking count against: an IPv4 address, or the /64 an
-/// IPv6 address is in, since one host may hold every address of its /64 (privacy addresses
-/// alone give it many). An IPv4-mapped IPv6 address is the IPv4 host it maps.
+/// The peer a connection's share and parking count against: its whole address, the IPv4 host
+/// for an IPv4-mapped one. Not the IPv6 /64: every host on a LAN segment shares one (all of
+/// link-local is `fe80::/64`), so that would be one share for the whole LAN. A host that cycles
+/// through addresses of its /64 is still held to `conns` threads and `conns` parked.
 fn peer_key(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V4(_) => ip,
-        IpAddr::V6(a) => match a.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6((u128::from(a) & !u128::from(u64::MAX)).into()),
-        },
-    }
+    ip.to_canonical()
 }
 
 /// `--bind ADDR[:PORT]`: one LAN address, never every interface; port 0 (the default) picks

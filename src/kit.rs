@@ -432,9 +432,10 @@ fn parse_sums(sums: &str) -> Option<BTreeMap<String, String>> {
     Some(files)
 }
 
-/// The `KIT.toml` in `tree` as the assembler wrote it for the sums `files`: its inputs hash,
-/// or empty. Format 2 kits predate `listed`; their own sums are all there is to go by.
-fn own_inputs(tree: &Path, files: &BTreeMap<String, String>) -> String {
+/// The `KIT.toml` in `tree` if the assembler wrote it for the sums `files`. Kits before format
+/// 3 predate `listed`, so for them it only says the file is the assembler's, never that every
+/// line of `files` is.
+fn own_kit(tree: &Path, files: &BTreeMap<String, String>) -> Option<KitFile> {
     let built = sums_digest(files.iter().filter(|(r, _)| *r != "KIT.toml"));
     read_meta(&tree.join("KIT.toml"))
         .ok()
@@ -442,8 +443,6 @@ fn own_inputs(tree: &Path, files: &BTreeMap<String, String>) -> String {
         .and_then(|t| toml::from_str::<KitFile>(&t).ok())
         .filter(|k| k.format > 0 && !k.inputs.is_empty())
         .filter(|k| k.format < 3 || k.listed == built)
-        .map(|k| k.inputs)
-        .unwrap_or_default()
 }
 
 /// Reads `tree` as the assembler leaves it: a `SHA256SUMS` of `<sha256>  <path>` lines and,
@@ -462,7 +461,7 @@ fn listed(tree: &Path) -> Option<Listed> {
     };
     let files = parse_sums(&sums)?;
     let mut l = Listed {
-        inputs: own_inputs(tree, &files),
+        inputs: own_kit(tree, &files).map(|k| k.inputs).unwrap_or_default(),
         files,
         dirs: Vec::new(),
         litter: Vec::new(),
@@ -575,12 +574,12 @@ fn remove_listed(tree: &Path, l: &Listed) -> io::Result<()> {
 
 /// Thins a tree `dispose` keeps down to what no assembly can write again. OS litter goes.
 /// Listed files go only while the sums are provably the assembler's (its `KIT.toml` matches
-/// its line and records the digest of the rest), since a line a person added names their own
-/// file: then each listed file whose bytes match its line goes, and so do the directories
-/// leading to listed names that this leaves empty. `SHA256SUMS` and `KIT.toml` stay as the
-/// record of which kit this was, unless nothing else is left. Only ever deletes beneath
-/// `tree`, through `remove_beneath`, reading through `open_beneath`; a failure only keeps
-/// more. True when nothing is left and `tree` is gone.
+/// its line and records the digest of the rest, which only format 3 on does), since a line a
+/// person added names their own file: then each listed file whose bytes match its line goes,
+/// and so do the directories leading to listed names that this leaves empty. `SHA256SUMS`
+/// and `KIT.toml` stay as the record of which kit this was, unless nothing else is left. Only
+/// ever deletes beneath `tree`, through `remove_beneath`, reading through `open_beneath`; a
+/// failure only keeps more. True when nothing is left and `tree` is gone.
 fn prune(tree: &Path) -> bool {
     let files = read_meta(&tree.join("SHA256SUMS"))
         .ok()
@@ -589,7 +588,7 @@ fn prune(tree: &Path) -> bool {
         .unwrap_or_default();
     let proven = files.get("KIT.toml").is_some_and(|h| {
         read_meta(&tree.join("KIT.toml")).is_ok_and(|b| sha256_hex(&b) == *h)
-            && !own_inputs(tree, &files).is_empty()
+            && own_kit(tree, &files).is_some_and(|k| k.format >= 3)
     });
     let files = if proven { files } else { BTreeMap::new() };
     prune_dir(tree, "", &files);
