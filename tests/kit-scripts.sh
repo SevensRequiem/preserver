@@ -23,7 +23,7 @@ esac
 # base: the tools the scripts may use, without age and git; gitbin adds git.
 mkdir -p "$t/base" "$t/gitbin" "$t/agebin"
 for c in sh bash cat cp mv rm mkdir mktemp chmod ls dirname uname awk grep tr sed sort find xargs \
-	head tail env sha256sum tar gzip zstd od du sync date chown touch wc; do
+	head tail env sha256sum tar gzip zstd od du df sync date chown touch wc; do
 	p=$(command -v "$c") || fail "$c is needed for this test"
 	ln -s "$p" "$t/base/$c"
 done
@@ -889,10 +889,12 @@ vr /dev/sdb "$sdb_id" || fail "the root half on the confirmed disk"
 grep -q -- "-I /dev/sdb$" "$vlog" && ok "the root half checks the disk's identity and use again" || fail "no Ventoy2Disk.sh run"
 target
 
-# build-live.sh: fakes for rpm, rpmkeys and livemedia-creator. The fake livemedia-creator runs
-# the kickstart's %post --nochroot as anaconda would, against an empty image root, with the fake
-# rpm listing the packages in $t/pkgs as installed.
-sed "s|__T__|$t|" >"$fakes/rpm" <<'RPM'
+# build-live.sh: fakes for rpm, rpmkeys, dnf, df, createrepo_c and livemedia-creator. The fake
+# livemedia-creator runs the kickstart's %post --nochroot as anaconda would, against an empty image
+# root, with the fake rpm listing the packages in $t/pkgs as installed. dnf, rpmkeys --checksig,
+# createrepo_c, the sudo hook and livemedia-creator append to $t/order, so the order of resolving,
+# checking, indexing and asking for root shows.
+sed "s|__T__|$t|g" >"$fakes/rpm" <<'RPM'
 #!/bin/sh
 case $1 in
 -q) [ "$2 $3" = "--quiet --" ] || exit 64
@@ -904,29 +906,94 @@ case $1 in
 *) exit 64 ;;
 esac
 RPM
-cat >"$fakes/rpmkeys" <<'RPMKEYS'
+# A package holding "unsigned" has no signature, one holding "otherkey" a key outside the ring.
+sed "s|__T__|$t|g" >"$fakes/rpmkeys" <<'RPMKEYS'
 #!/bin/sh
 [ "$1 $3" = "--dbpath --define" ] && [ -d "$2" ] || exit 64
 case $5 in
 --import) [ "$(cat -- "$6")" = "fedora keys" ] && touch "$2/imported" ;;
 --checksig) [ "$6" = -- ] && [ -f "$2/imported" ] || exit 64
-	if grep -q unsigned -- "$7"; then echo "$7: digests OK"; else echo "$7: digests signatures OK"; fi ;;
+	echo check >>__T__/order
+	if grep -q unsigned -- "$7"; then echo "$7: digests OK"
+	elif grep -q otherkey -- "$7"; then echo "$7: digests SIGNATURES NOT OK"; exit 1
+	else echo "$7: digests signatures OK"; fi ;;
 *) exit 64 ;;
 esac
 RPMKEYS
+# dnf download --url: one line per "<n> <path>" line of $t/live-pkgs, under the nth repo given,
+# then $FAKE_DNF_EXTRA. Refuses the host's repo files, a repo id other build-live scripts could
+# define, a repo that is not file://, and the kickstart's exclusion asked for by name.
+sed "s|__T__|$t|g" >"$fakes/dnf" <<'DNF'
+#!/bin/sh
+{ printf '%s\n' "$@"; echo --; } >>__T__/live-dnf.args
+echo download >>__T__/order
+printf '%s\n' "$@" | grep -qx -- --setopt=reposdir=/dev/null || exit 64
+printf '%s\n' "$@" | grep -qx -- --setopt=excludepkgs=dracut-config-rescue || exit 64
+case " $* " in *" download --resolve --alldeps "*" --url -- "*) ;; *) exit 64 ;; esac
+urls= names=
+for a; do
+	case $a in
+	--repofrompath=preserver-live,file:///* | --repofrompath=preserver-live-updates,file:///*) urls="$urls ${a#*,}" ;;
+	--repofrompath=*) echo "repo $a" >&2; exit 65 ;;
+	--) names=1 ;;
+	dracut-config-rescue) [ -z "$names" ] || { echo "asked for the excluded $a" >&2; exit 66; } ;;
+	esac
+done
+set -- $urls
+while read -r n rel; do
+	eval "u=\${$n}"
+	printf '%s/%s\n' "$u" "$rel"
+done <__T__/live-pkgs
+[ -z "${FAKE_DNF_EXTRA:-}" ] || printf '%s\n' "$FAKE_DNF_EXTRA"
+DNF
+sed "s|__T__|$t|g" >"$fakes/createrepo_c" <<'CREATEREPO'
+#!/bin/sh
+echo createrepo >>__T__/order
+[ "$1 $2 $4" = "--quiet --groupfile --" ] && [ -f "$3" ] && [ -d "$5/Packages" ] || exit 64
+grep -q '<id>core</id>' "$3" || exit 65
+ls "$5/Packages" >__T__/createrepo.pkgs
+mkdir -p "$5/repodata" && echo repomd >"$5/repodata/repomd.xml"
+CREATEREPO
+# FAKE_DF: the KiB df reports free, one word per call of a run, the last one for every later call;
+# each call's path goes to $t/df.paths.
+sed "s|__T__|$t|g" >"$fakes/df" <<'DF'
+#!/bin/sh
+[ -n "${FAKE_DF:-}" ] || exec __T__/base/df "$@"
+[ "$1 $2" = "-Pk --" ] && [ $# -eq 3 ] || exit 64
+printf '%s\n' "$3" >>__T__/df.paths
+n=$(($(wc -l <__T__/df.paths)))
+set -- $FAKE_DF
+[ "$n" -le $# ] || n=$#
+eval "k=\${$n}"
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfake 1 1 %s 100%% /\n' "$k"
+DF
 sed "s|__T__|$t|g" >"$fakes/livemedia-creator" <<'LMC'
 #!/bin/sh
 printf '%s\n' "$@" >__T__/lmc.args
+echo lmc >>__T__/order
 while [ $# -gt 0 ]; do
 	case $1 in
 	--ks) ks=$2; shift ;;
 	--resultdir) res=$2; shift ;;
+	--logfile) log=$2; shift ;;
 	--iso-name) name=$2; shift ;;
 	esac
 	shift
 done
-[ ! -e __T__/lmc-fail ] || exit 1
+cp -- "$ks" __T__/last.ks
+# The logs livemedia-creator writes as root: its log file, and program.log and anaconda/ beside it.
+echo lmc-log >"$log"
+echo program-log >"${log%/*}/program.log"
+mkdir -p "${log%/*}/anaconda"
+echo anaconda-log >"${log%/*}/anaconda/anaconda.log"
+if [ -e __T__/lmc-fail ]; then
+	mkdir -p "$res" && echo partial >"$res/partial"
+	exit 1
+fi
 [ ! -e "$res" ] || exit 2
+# anaconda reads the repo the url line names: it must be indexed by now.
+u=$(sed -n 's|^url --url=file://||p' "$ks")
+[ -f "$u/repodata/repomd.xml" ] || exit 3
 rm -rf __T__/sysroot
 mkdir -p __T__/sysroot
 awk '/^%post --nochroot/ { p = 1; next } /^%end/ { p = 0 } p' "$ks" >__T__/post.sh
@@ -939,45 +1006,121 @@ chmod +x "$fakes"/*
 # CARRY an f for files and an s per script); the last is an imported key, as rpm 6.1 lists one.
 printf 'bash %s -fss bash-5.3-1.fc45.%s H1\nkernel %s -fs kernel-6.18-1.fc45.%s H2\ngpg-pubkey (none) - gpg-pubkey-abcd-1.(none) X\n' \
 	"$arch" "$arch" "$arch" "$arch" >"$t/pkgs"
-# pkgs DRIVE: the two packages, in DRIVE's Fedora 45 release and updates repos.
+# The release repo's comps, zstd-compressed and named by repomd's group entry as Fedora's is: core
+# has a mandatory, a default the kickstart excludes, an optional and a conditional member; another
+# group's member must not be asked for.
+cat >"$t/comps.xml" <<'COMPS'
+<?xml version="1.0" encoding="UTF-8"?>
+<comps>
+  <group>
+    <id>other</id>
+    <packagelist>
+      <packagereq type="mandatory">nope</packagereq>
+    </packagelist>
+  </group>
+  <group>
+    <id>core</id>
+    <name>Core</name>
+    <packagelist>
+      <packagereq type="mandatory">bash</packagereq>
+      <packagereq type="default">dracut-config-rescue</packagereq>
+      <packagereq type="optional">zsh</packagereq>
+      <packagereq requires="x" type="conditional">cond-pkg</packagereq>
+    </packagelist>
+  </group>
+</comps>
+COMPS
+# $t/live-pkgs: what the fake dnf resolves, "<repo> <path>": 1 is the release repo, 2 updates.
+printf '1 Packages/b/bash-5.3-1.fc45.%s.rpm\n2 Packages/k/kernel-6.18-1.fc45.%s.rpm\n' "$arch" "$arch" >"$t/live-pkgs"
+# pkgs DRIVE: the two packages, in DRIVE's Fedora 45 release and updates repos, and the comps.
 pkgs() {
 	local f=$1/preserver/public/repo-fedora/fedora
-	mkdir -p "$f/releases/45/Everything/$arch/os/Packages/b" "$f/updates/45/Everything/$arch/Packages/k"
-	echo hdr:H1 >"$f/releases/45/Everything/$arch/os/Packages/b/bash-5.3-1.fc45.$arch.rpm"
+	local r=$f/releases/45/Everything/$arch/os
+	mkdir -p "$r/Packages/b" "$f/updates/45/Everything/$arch/Packages/k"
+	echo hdr:H1 >"$r/Packages/b/bash-5.3-1.fc45.$arch.rpm"
 	echo hdr:H2 >"$f/updates/45/Everything/$arch/Packages/k/kernel-6.18-1.fc45.$arch.rpm"
+	zstd -q -f "$t/comps.xml" -o "$r/repodata/c0ffee-comps-Everything.$arch.xml.zst"
+	printf '<repomd>\n  <data type="primary">\n    <location href="repodata/aa-primary.xml.zst"/>\n  </data>\n  <data type="group">\n    <location href="repodata/c0ffee-comps-Everything.%s.xml.zst"/>\n  </data>\n</repomd>\n' \
+		"$arch" >"$r/repodata/repomd.xml"
 }
 pkgs "$mnt"
 live="$mnt/preserver/builds/live-$(date -u +%Y-%m-%d).iso"
 bl() {
 	: >"$ROOTLOG"
+	rm -f "$t/order" "$t/live-dnf.args" "$t/createrepo.pkgs" "$t/last.ks" "$t/df.paths"
+	: >"$t/udisks.log"
 	PATH=$fakes:$base "$t/base/sh" "$FAKE_MNT/preserver/kit/scripts/build-live.sh" "$@" >"$t/out" 2>&1
 }
 
 bl --out x && fail "build-live took an argument"
 grep -q "usage:" "$t/out" && no_root usage || fail "no usage message"
-FAKE_MISSING="lorax-lmc-novirt pykickstart" bl && fail "build-live without lorax-lmc-novirt"
-grep -qF "sudo dnf install lorax-lmc-novirt pykickstart" "$t/out" && grep -qF "sudo dnf --repo='preserver-offline*' install lorax-lmc-novirt pykickstart" "$t/out" &&
-	no_root "missing packages" && ok "missing host packages are named with the dnf command, nothing installed" || fail "no package message"
+FAKE_MISSING="lorax-lmc-novirt pykickstart createrepo_c" bl && fail "build-live without lorax-lmc-novirt"
+grep -qF "sudo dnf install lorax-lmc-novirt pykickstart createrepo_c" "$t/out" &&
+	grep -qF "sudo dnf --repo='preserver-offline*' install lorax-lmc-novirt pykickstart createrepo_c" "$t/out" &&
+	no_root "missing packages" && [ ! -e "$t/order" ] &&
+	ok "missing host packages (createrepo_c too) are named with the dnf command, nothing installed" || fail "no package message"
 
 # livemedia-creator reads the kickstart once the prompt closes and runs its %post --nochroot as
-# root on the host, so while the prompt waits no kickstart may be on the drive to be swapped.
-printf '#!/bin/sh\nfind %s -name "*.ks" >>%s\n' "'$mnt/preserver/builds'" "'$t/ks-on-drive'" >"$ROOTLOG.hook"
+# root on the host, so while the prompt waits no kickstart may be on the drive to be swapped. It
+# also writes its results and logs as root, following links, so no folder it writes to may be on
+# the drive either: a drive writer could plant a link there to any file on the host.
+printf '#!/bin/sh\necho sudo >>%s\nfind %s -name "*.ks" -o -name ".live-*" >>%s\n' "'$t/order'" "'$mnt/preserver/builds'" "'$t/ks-on-drive'" >"$ROOTLOG.hook"
 chmod +x "$ROOTLOG.hook"
 : >"$t/ks-on-drive"
 bl || fail "build-live"
 rm "$ROOTLOG.hook"
-[ ! -s "$t/ks-on-drive" ] || fail "a kickstart was on the drive at the prompt: $(cat "$t/ks-on-drive")"
+[ ! -s "$t/ks-on-drive" ] || fail "a kickstart or work dir was on the drive at the prompt: $(cat "$t/ks-on-drive")"
 [ "$(wc -l <"$ROOTLOG")" -eq 1 ] &&
-	grep -q "^sudo -- /.*/sh ${runroot}build-live\.sh --as-root ${runroot%scripts/}live\.ks $mnt/preserver/builds/\.live-[^/ ]* 45 1000:1000$" "$ROOTLOG" ||
-	fail "not one sudo call with the run dir's kickstart: $(cat "$ROOTLOG")"
+	grep -q "^sudo -- /.*/sh ${runroot}build-live\.sh --as-root ${runroot%scripts/}live\.ks ${runroot%scripts/}lmc 45 1000:1000$" "$ROOTLOG" ||
+	fail "not one sudo call with the run dir's kickstart and work dir: $(cat "$ROOTLOG")"
 [ "$(cat "$live")" = iso ] || fail "no ISO at $live"
 [ -z "$(find "$mnt/preserver/builds" -name '.live-*')" ] || fail "work dir left behind"
-for a in --make-iso --no-virt --ks --resultdir; do grep -qx -- "$a" "$t/lmc.args" || fail "livemedia-creator without $a"; done
+for a in --make-iso --no-virt --ks --resultdir --logfile; do grep -qx -- "$a" "$t/lmc.args" || fail "livemedia-creator without $a"; done
+grep -A1 -x -- --resultdir "$t/lmc.args" | grep -qx "${runroot%scripts/}lmc/out" &&
+	grep -A1 -x -- --logfile "$t/lmc.args" | grep -qx "${runroot%scripts/}lmc/livemedia\.log" ||
+	fail "livemedia-creator writes outside the run dir: $(cat "$t/lmc.args")"
 grep -q "^2 packages checked against the Fedora keys$" "$t/post.out" || fail "packages not checked: $(cat "$t/post.out")"
 cmp -s "$t/sysroot/usr/local/bin/preserver" "$mnt/preserver/kit/preserver/release/preserver-$arch-unknown-linux-musl" || fail "preserver not in the image"
 (cd "$t/sysroot/usr/local/share/preserver/kit" && sha256sum -c --quiet SHA256SUMS) || fail "kit not in the image"
+# The copy on the drive is written out before it takes the ISO's name, and the rename after.
+[ "$(sed 's|/\.live-[A-Za-z0-9]*$|/.live-X|' "$t/udisks.log")" = "$(printf 'sync -f -- %s\nsync -f -- %s' "$mnt/preserver/builds/.live-X" "$mnt/preserver/builds")" ] ||
+	fail "the ISO was not written out around its rename: $(cat "$t/udisks.log")"
 clean_run build-live
 ok "build-live runs livemedia-creator once through sudo, checks every package, puts preserver and the kit in, and moves the ISO to builds/"
+
+# order: the steps of the last run, a step repeated in a row written once.
+order() { awk '$0 != p { printf "%s%s", s, $0; s = " "; p = $0 }' "$t/order"; }
+# Every package is resolved, copied, checked and indexed before root is asked; the %post checks
+# them again inside livemedia-creator.
+[ "$(order)" = "download check createrepo sudo lmc check" ] || fail "order: $(order)"
+[ "$(grep -c '^check$' "$t/order")" -eq 4 ] || fail "not every package checked twice: $(cat "$t/order")"
+[ "$(cat "$t/createrepo.pkgs")" = "$(printf 'bash-5.3-1.fc45.%s.rpm\nkernel-6.18-1.fc45.%s.rpm' "$arch" "$arch")" ] ||
+	fail "createrepo_c indexed: $(cat "$t/createrepo.pkgs")"
+ok "build-live resolves, copies and checks every package, then indexes the checked copies, all before it asks for root"
+# anaconda reads only the run dir's checked repo: one url line, no repo line, and nothing in the
+# kickstart names the drive.
+lks=$t/last.ks
+[ "$(grep -c '^url ' "$lks")" -eq 1 ] && grep -qx "url --url=file://$XDG_CACHE_HOME/preserver/kit-run\.[A-Za-z0-9]*/live" "$lks" ||
+	fail "url: $(grep '^url' "$lks")"
+! grep -q '^repo ' "$lks" && ! grep -qF 'My Drive' "$lks" && ! grep -qF 'My%20Drive' "$lks" ||
+	fail "the kickstart names the drive or another repo: $(grep -n 'Drive\|^repo ' "$lks")"
+for p in @core -dracut-config-rescue kernel dracut-live firewalld chrony age zstd; do
+	grep -qx -- "$p" "$lks" || fail "%packages without $p"
+done
+ok "the kickstart's only repo is the checked one in the run dir; nothing in it names the drive"
+# dnf resolved twice from the drive's two repos alone (exact ids, the host's repo files left out),
+# together and name by name, asking for core's mandatory, default and conditional members and the
+# kickstart's names, never an optional member, another group's or the exclusion.
+da=$t/live-dnf.args
+[ "$(grep -cx -- --setopt=reposdir=/dev/null "$da")" -eq 2 ] && [ "$(grep -cx -- --together "$da")" -eq 1 ] &&
+	[ "$(grep -cx -- --alldeps "$da")" -eq 2 ] && [ "$(grep -cx -- "--arch=$arch" "$da")" -eq 2 ] ||
+	fail "dnf runs: $(cat "$da")"
+grep -qx -- "--repofrompath=preserver-live,$fed/releases/45/Everything/$arch/os" "$da" &&
+	grep -qx -- "--repofrompath=preserver-live-updates,$fed/updates/45/Everything/$arch" "$da" &&
+	[ "$(grep -c -- '^--repofrompath=' "$da")" -eq 4 ] || fail "dnf repos: $(grep repofrompath "$da")"
+for n in bash cond-pkg age kernel grub2-tools; do grep -qx -- "$n" "$da" || fail "dnf not asked for $n"; done
+for n in zsh nope dracut-config-rescue; do ! grep -qx -- "$n" "$da" || fail "dnf asked for $n"; done
+ok "dnf resolves @core from the drive's comps and the kickstart's names from the drive's repos only"
 bl && fail "built over an existing ISO"
 grep -q "already exists" "$t/out" && no_root "existing ISO" && ok "an existing ISO of the day is refused" || fail "no refusal"
 rm "$live"
@@ -1005,7 +1148,8 @@ ok "a kit changed on the drive with its SHA256SUMS while build-live's prompt wai
 mkdir -p "$dk/x" "$t/host-etc/keys"
 echo secret >"$dk/x/ssh_host_ed25519_key"
 echo secret >"$t/host-etc/keys/fedora.gpg"
-printf '#!/bin/sh\nmv %s %s && ln -s %s %s\n' "'$dk/offline'" "'$t/offline.away'" "'$t/host-etc'" "'$dk/offline'" >"$ROOTLOG.hook"
+# The hook runs on the fake sudo's PATH, which has no ln: the scripts may not use it.
+printf '#!/bin/sh\nmv %s %s && %s -s %s %s\n' "'$dk/offline'" "'$t/offline.away'" "'$(command -v ln)'" "'$t/host-etc'" "'$dk/offline'" >"$ROOTLOG.hook"
 chmod +x "$ROOTLOG.hook"
 bl || fail "build-live with a kit folder swapped for a link at the prompt: $(cat "$t/out")"
 rm "$ROOTLOG.hook"
@@ -1034,36 +1178,146 @@ ok "a kit SHA256SUMS line naming a path outside the kit is refused before root"
 touch "$t/lmc-fail"
 bl && fail "build-live after livemedia-creator failed"
 rm "$t/lmc-fail"
-grep -q "livemedia-creator failed; its logs and the kickstart are in" "$t/out" && [ ! -e "$live" ] || fail "no failure"
+grep -q "livemedia-creator failed; its logs and the kickstart are in" "$t/out" && grep -q "stops the build by design" "$t/out" &&
+	[ ! -e "$live" ] || fail "no failure"
 lks=$(find "$mnt/preserver/builds" -path '*/.live-*/live.ks' | head -n 1)
 [ -n "$lks" ] || fail "no work dir kept"
-grep -qx "url --url=$fed/releases/45/Everything/$arch/os" "$lks" || fail "url: $(grep '^url' "$lks")"
-grep -qx "repo --name=preserver-updates --baseurl=$fed/updates/45/Everything/$arch" "$lks" || fail "repo line"
+# The logs come along, copied by the user half; the partial result dir stays behind.
+lwd=${lks%/live.ks}
+[ "$(cat "$lwd/livemedia.log")" = lmc-log ] && [ "$(cat "$lwd/program.log")" = program-log ] &&
+	[ "$(cat "$lwd/anaconda/anaconda.log")" = anaconda-log ] && [ ! -e "$lwd/out" ] ||
+	fail "logs not kept: $(find "$lwd")"
+clean_run "failed livemedia-creator"
+
+# br WORK: the root half, called directly with WORK, the run's last kickstart and a release.
+br() {
+	rm -f "$t/order"
+	PATH=$fakes:$base "$t/base/sh" "$mnt/preserver/kit/scripts/build-live.sh" --as-root "$t/last.ks" "$1" 45 1000:1000 >"$t/out" 2>&1
+}
+# livemedia-creator follows links as root wherever it writes, so the root half refuses a work dir
+# that holds anything (a planted log link) or is itself a link.
+mkdir -p "$t/lw-full" "$t/lw-real"
+ln -s "$t/host-shadow" "$t/lw-full/livemedia.log"
+ln -s "$t/lw-real" "$t/lw-link"
+br "$t/lw-full" && fail "the root half ran with a link in its work dir"
+grep -q "an empty directory, not a link" "$t/out" && [ ! -e "$t/order" ] && [ ! -e "$t/host-shadow" ] ||
+	fail "no refusal of a link in the work dir: $(cat "$t/out")"
+br "$t/lw-link" && fail "the root half ran with a linked work dir"
+grep -q "an empty directory, not a link" "$t/out" && [ ! -e "$t/order" ] && [ -z "$(ls -A "$t/lw-real")" ] ||
+	fail "no refusal of a linked work dir: $(cat "$t/out")"
+rm -r "$t/lw-full" "$t/lw-link" "$t/lw-real"
+ok "a failed livemedia-creator's logs are copied to builds/ by the user; the root half refuses a work dir that is a link or not empty"
+grep -qx "url --url=file://$XDG_CACHE_HOME/preserver/kit-run\.[A-Za-z0-9]*/live" "$lks" && ! grep -q '^repo ' "$lks" ||
+	fail "url: $(grep '^url\|^repo ' "$lks")"
 ! grep -Eq '^(clearpart|autopart|zerombr|reqpart|ignoredisk|text|graphical|cmdline)' "$lks" || fail "the live kickstart has a disk or display command"
 grep -q '^%post --nochroot --erroronfail$' "$lks" &&
-	ok "a failed livemedia-creator keeps its work dir; the kickstart's repos are percent-encoded file:// URLs with no disk command" || fail "no erroronfail"
+	ok "a failed livemedia-creator keeps its work dir and says a package outside the checked repo fails by design; no disk command" ||
+	fail "no erroronfail"
 rm -rf "$mnt"/preserver/builds/.live-*
 
-# check_bad WHAT: a build whose package check fails leaves no ISO.
+# refused_early WHAT TEXT: the run stops before root with TEXT said, no checked repo made and
+# no work dir on the drive.
+refused_early() {
+	bl && fail "built with $1"
+	grep -qF "$2" "$t/out" && no_root "$1" && [ ! -e "$t/createrepo.pkgs" ] && [ ! -e "$live" ] &&
+		[ -z "$(find "$mnt/preserver/builds" -name '.live-*' 2>/dev/null)" ] || fail "$1: $(cat "$t/out")"
+	clean_run "$1"
+}
+b="$mnt/preserver/public/repo-fedora/fedora/releases/45/Everything/$arch/os/Packages/b/bash-5.3-1.fc45.$arch.rpm"
+# A swapped package never reaches anaconda: it is refused in the user half, before any prompt.
+printf 'hdr:H1\nunsigned\n' >"$b"
+refused_early "an unsigned package" "bash-5.3-1.fc45.$arch.rpm in the drive's Fedora repos is not signed by a Fedora key in kit/offline/keys/fedora.gpg; refused before asking for root"
+printf 'hdr:H1\notherkey\n' >"$b"
+refused_early "a package signed by another key" "bash-5.3-1.fc45.$arch.rpm in the drive's Fedora repos is not signed by a Fedora key"
+[ "$(order)" = "download check" ] || fail "checked past the bad package or went on: $(order)"
+echo hdr:H1 >"$b"
+ok "an unsigned package or one signed by another key is refused before root, before createrepo_c"
+# 64 KiB of padding, so du counts the package as more than nothing on any filesystem.
+printf 'hdr:H1\n%065536d\n' 0 >"$b"
+FAKE_DF=0 refused_early "a full run dir" "the image's 2 packages need more than the 0 MiB free in $XDG_CACHE_HOME/preserver/kit-run."
+grep -q "kit-run\.[A-Za-z0-9]*; refused$" "$t/out" && [ "$(order)" = download ] ||
+	fail "space: $(order) $(cat "$t/out")"
+echo hdr:H1 >"$b"
+ok "the summed package sizes are held to the run dir's free space before anything is copied"
+# A sparse package near 2^63 bytes: its KiB, rounded up as (s + 1023) / 1024, wrapped the sum
+# negative and passed the check, and head -c then wrote zeros into the run dir until it filled.
+# Only filesystems with 2^63-byte files (tmpfs, btrfs, XFS) can hold one.
+if truncate -s 9223372036854775000 "$b" 2>/dev/null; then
+	refused_early "a sparse package near 2^63 bytes" "the image's 2 packages need more than the"
+	[ "$(order)" = download ] || fail "sparse: $(order)"
+	ok "a package length near 2^63 does not wrap the room check"
+else
+	echo "skip: $t holds no file near 2^63 bytes"
+fi
+echo hdr:H1 >"$b"
+
+# not_built WHAT TEXT: the run stops after the packages were checked and indexed but before root,
+# with TEXT said, no ISO and no work dir on the drive.
+not_built() {
+	bl && fail "built with $1"
+	grep -qF "$2" "$t/out" && no_root "$1" && [ "$(order)" = "download check createrepo" ] && [ ! -e "$live" ] &&
+		[ -z "$(find "$mnt/preserver/builds" -name '.live-*' 2>/dev/null)" ] || fail "$1: $(order) $(cat "$t/out")"
+	clean_run "$1"
+}
+rd="$XDG_CACHE_HOME/preserver/kit-run."
+FAKE_DF="1000000 0" not_built "no room for the ISO in the run dir" "the ISO is built in $rd"
+grep -q "takes about their 1 MiB, and that filesystem has 0 MiB left; refused$" "$t/out" &&
+	[ "$(sed -n 2p "$t/df.paths")" = "$(sed -n 1p "$t/df.paths")" ] && case $(sed -n 2p "$t/df.paths") in "$rd"*) ;; *) false ;; esac ||
+	fail "run dir ISO room: $(cat "$t/df.paths") $(cat "$t/out")"
+FAKE_DF="1000000 1000000 0" not_built "no room for the ISO on the drive" "the ISO goes to $mnt/preserver/builds and takes about its packages' 1 MiB, and the drive has 0 MiB free; refused"
+[ "$(sed -n 3p "$t/df.paths")" = "$mnt/preserver/builds" ] || fail "drive ISO room: $(cat "$t/df.paths")"
+ok "room for the ISO, its packages' size, is checked in the run dir beside the copies and on the drive before root"
+
+# kept_iso WHAT TEXT: livemedia-creator ran but the drive did not take its ISO: TEXT is said, and
+# the ISO is kept in the user's cache, outside the run dir, under the name it would have had.
+kept_iso() {
+	bl && fail "built with $1"
+	[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -qF "$2" "$t/out" && [ ! -e "$live" ] &&
+		[ -z "$(find "$mnt/preserver/builds" -name '.live-*')" ] || fail "$1: $(cat "$t/out")"
+	local k
+	k=$(sed -n "s|.*The ISO is kept in \($XDG_CACHE_HOME/preserver/live-[A-Za-z0-9]*/${live##*/}\); move it to $mnt/preserver/builds once there is room$|\1|p" "$t/out")
+	[ -n "$k" ] && [ "$(cat "$k")" = iso ] || fail "$1: ISO not kept: $(cat "$t/out")"
+	rm -r "${k%/*}"
+	clean_run "$1"
+}
+FAKE_DF="1000000 1000000 1000000 0" kept_iso "a drive filled during the build" "the ISO takes 1 MiB, and the drive has 0 MiB free in $mnt/preserver/builds."
+[ "$(sed -n 4p "$t/df.paths")" = "$mnt/preserver/builds" ] && [ ! -s "$t/udisks.log" ] || fail "drive room after the build: $(cat "$t/df.paths")"
+touch "$t/sync-fail"
+kept_iso "a drive that fails write-back" "writing the ISO to $live failed."
+rm "$t/sync-fail"
+ok "an ISO the drive has no room for or fails to write is kept in the user's cache and named"
+for u in 'file:///etc/passwd' "$fed/releases/45/Everything/$arch/os/Packages/b/../../../../../../etc/x.rpm" \
+	"$fed/releases/45/Everything/$arch/os/repodata/x.rpm" "$fed/releases/45/Everything/$arch/os/Packages/b/a%2Fb.rpm"; do
+	FAKE_DNF_EXTRA=$u refused_early "dnf naming $u" "which is not a package in the drive's Fedora repos; refused"
+done
+ok "a URL dnf names outside the drive's two Packages trees is refused before anything is copied"
+rp=$mnt/preserver/public/repo-fedora/fedora/releases/45/Everything/$arch/os/repodata/repomd.xml
+cp "$rp" "$t/repomd.bak"
+sed -i 's/type="group"/type="other"/g' "$rp"
+refused_early "no comps" "the drive's Fedora 45 repo has no comps"
+sed 's/type="other"/type="group"/g; s|repodata/c0ffee|repodata/../c0ffee|g' "$t/repomd.bak" >"$rp"
+refused_early "comps outside repodata" "the drive's repomd names its comps as repodata/../c0ffee"
+cp "$t/repomd.bak" "$rp"
+ok "comps the drive's repomd does not name, or names outside repodata/, is refused"
+
+# check_bad WHAT: a build whose %post check fails leaves no ISO.
 check_bad() {
 	bl && fail "built with $1"
 	grep -q "livemedia-creator failed" "$t/out" && [ ! -e "$live" ] || fail "no failure for $1"
 	rm -rf "$mnt"/preserver/builds/.live-*
 }
-b="$mnt/preserver/public/repo-fedora/fedora/releases/45/Everything/$arch/os/Packages/b/bash-5.3-1.fc45.$arch.rpm"
-echo hdr:HX >"$b"
-check_bad "a package that is not the drive's"
-grep -q "is not the drive's" "$t/post.out" || fail "no header message"
-printf 'hdr:H1\nunsigned\n' >"$b"
-check_bad "an unsigned package"
-grep -q "is not signed by a Fedora key" "$t/post.out" || fail "no signature message"
-echo hdr:H1 >"$b"
+# The %post holds the image to the checked copies: a package that differs from its copy, or that
+# the checked repo lacks, fails the build (anaconda could only have read it from elsewhere).
 cp "$t/pkgs" "$t/pkgs.bak"
-echo "zsh $arch -fs zsh-5.9-1.fc45.$arch H3" >>"$t/pkgs"
-check_bad "a package not in the repos"
-grep -q "not in the drive's repos" "$t/post.out" || fail "no missing-package message"
+sed -i 's/ H1$/ HX/' "$t/pkgs"
+check_bad "a package that is not the checked copy"
+grep -q "in the image is not the checked copy" "$t/post.out" || fail "no header message"
 cp "$t/pkgs.bak" "$t/pkgs"
-ok "a package not from the drive, unsigned, or missing from its repos fails the build"
+echo "zsh $arch -fs zsh-5.9-1.fc45.$arch H3" >>"$t/pkgs"
+check_bad "a package not in the checked repo"
+grep -q "is in the image but not in the checked repo" "$t/post.out" || fail "no missing-package message"
+cp "$t/pkgs.bak" "$t/pkgs"
+ok "an image package that is not its checked copy, or not in the checked repo, fails the build"
 
 # bad_pkg LINE WHAT: a build whose image also holds LINE fails, with WHAT in %post's output.
 bad_pkg() {
@@ -1072,10 +1326,10 @@ bad_pkg() {
 	check_bad "$1"
 	grep -qF "$2" "$t/post.out" || fail "$1: $(cat "$t/post.out")"
 }
-bad_pkg "gpg-pubkey-x $arch -fs gpg-pubkey-x-1-1.$arch H9" "gpg-pubkey-x-1-1.$arch is in the image but not in the drive's repos"
-bad_pkg "gpg-pubkey (none) -s gpg-pubkey-beef-1.(none) H9" "gpg-pubkey-beef-1.(none) is in the image but not in the drive's repos"
-bad_pkg "gpg-pubkey (none) -f gpg-pubkey-beef-1.(none) H9" "gpg-pubkey-beef-1.(none) is in the image but not in the drive's repos"
-bad_pkg "gpg-pubkey x86_64 - gpg-pubkey-beef-1.x86_64 H9" "gpg-pubkey-beef-1.x86_64 is in the image but not in the drive's repos"
+bad_pkg "gpg-pubkey-x $arch -fs gpg-pubkey-x-1-1.$arch H9" "gpg-pubkey-x-1-1.$arch is in the image but not in the checked repo"
+bad_pkg "gpg-pubkey (none) -s gpg-pubkey-beef-1.(none) H9" "gpg-pubkey-beef-1.(none) is in the image but not in the checked repo"
+bad_pkg "gpg-pubkey (none) -f gpg-pubkey-beef-1.(none) H9" "gpg-pubkey-beef-1.(none) is in the image but not in the checked repo"
+bad_pkg "gpg-pubkey x86_64 - gpg-pubkey-beef-1.x86_64 H9" "gpg-pubkey-beef-1.x86_64 is in the image but not in the checked repo"
 bad_pkg "gpg-pubkey (none) - gpg-pubkey (none) - gpg-pubkey (none)-1-1.(none) H9" "rpm listed an unreadable package line"
 mv "$t/pkgs.bak" "$t/pkgs"
 ok "only an imported key (gpg-pubkey, no arch, no files, no scripts) is skipped; a package named like one is checked"
@@ -1090,7 +1344,14 @@ pkgs "$odd"
 FAKE_MNT=$odd bl || fail "build-live on a mount point with odd characters"
 [ -f "$odd/preserver/builds/live-$(date -u +%Y-%m-%d).iso" ] && grep -q "^2 packages checked" "$t/post.out" &&
 	[ -x "$t/sysroot/usr/local/bin/preserver" ] || fail "odd mount: $(cat "$t/out")"
-ok "quotes, \$, % and ; in the mount point survive into the kickstart's %post"
+# The kickstart names no drive path any more: what an odd mount point reaches is dnf's
+# --repofrompath URL, percent-encoded, and the matching and decoding of the URLs dnf prints back.
+grep -q -- "^--repofrompath=preserver-live,file://.*/%24releasever%20%2541%20q%27%22%5Bx%5D%23%3B%3D%5C/preserver/" "$t/live-dnf.args" &&
+	! grep -- '^--repofrompath=' "$t/live-dnf.args" | grep -qF '$releasever' ||
+	fail "odd mount dnf repos: $(grep repofrompath "$t/live-dnf.args")"
+[ "$(cat "$t/createrepo.pkgs")" = "$(printf 'bash-5.3-1.fc45.%s.rpm\nkernel-6.18-1.fc45.%s.rpm' "$arch" "$arch")" ] ||
+	fail "odd mount packages: $(cat "$t/createrepo.pkgs")"
+ok "quotes, \$, % and ; in the mount point reach dnf percent-encoded, and its URLs map back to the drive's packages"
 
 # rebuild-srpm.sh: fakes for id (user "tester", groups from FAKE_GROUPS, the group database from
 # FAKE_DB_GROUPS), dnf, mock, rpmbuild and usermod, ahead of the fakes above. The root half's
