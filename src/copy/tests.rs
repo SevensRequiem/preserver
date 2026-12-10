@@ -815,6 +815,55 @@ fn fat32_skips_files_over_4_gib_and_says_so() {
 }
 
 #[test]
+fn vfat_skips_a_short_name_shape_that_would_replace_another_file() {
+    let f = Fake::new();
+    *f.fstype.lock().unwrap() = "vfat".into();
+    f.version(
+        "keys",
+        "2026-11-14",
+        &[
+            ("fedora-keys/INSTALLATION.TXT", b"long"),
+            ("fedora-keys/INSTAL~1.TXT", b"alias"),
+        ],
+    );
+    let job = f.copy(&["keys"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    let said = f.said.lock().unwrap().clone();
+    assert!(
+        said.contains("INSTAL~1.TXT") && said.contains("8.3 short name"),
+        "{said}"
+    );
+    let t = f.dst().join("public/keys/2026-11-14");
+    assert_eq!(read(&t.join("fedora-keys/INSTALLATION.TXT")), "long");
+    assert!(!t.join("fedora-keys/INSTAL~1.TXT").exists());
+    assert!(!read(&t.join("SHA256SUMS")).contains("INSTAL~1.TXT"));
+}
+
+#[test]
+fn a_kept_kit_file_in_a_short_name_shape_fails_a_vfat_copy() {
+    let f = Fake::new();
+    *f.fstype.lock().unwrap() = "vfat".into();
+    write(
+        &f.primary().join("preserver/kit-extra/INSTALLATION.TXT"),
+        b"long",
+    );
+    write(
+        &f.primary().join("preserver/kit-extra/INSTAL~1.TXT"),
+        b"alias",
+    );
+    let job = f.copy(&["kit"]);
+    assert_eq!(job.state, JobState::Failed, "{job:?}");
+    let err = job.error.unwrap_or_default();
+    assert!(err.contains("kit-extra/INSTAL~1.TXT"), "{err}");
+    assert_eq!(
+        read(&f.dst().join("kit-extra/INSTALLATION.TXT")),
+        "long",
+        "the rest of personal is still copied"
+    );
+    assert!(!f.dst().join("kit-extra/INSTAL~1.TXT").exists());
+}
+
+#[test]
 fn an_interrupted_copy_leaves_the_old_version_whole() {
     let f = Fake::new();
     assert_eq!(f.copy(&["keys"]).state, JobState::Done);

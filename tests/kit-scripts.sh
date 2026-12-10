@@ -23,7 +23,7 @@ esac
 # base: the tools the scripts may use, without age and git; gitbin adds git.
 mkdir -p "$t/base" "$t/gitbin" "$t/agebin"
 for c in sh bash cat cp mv rm mkdir mktemp chmod ls dirname uname awk grep tr sed sort find xargs \
-	head tail env sha256sum tar gzip zstd od du df sync date chown touch wc; do
+	head tail env sha256sum tar gzip zstd od du df sync date chown touch wc flock; do
 	p=$(command -v "$c") || fail "$c is needed for this test"
 	ln -s "$p" "$t/base/$c"
 done
@@ -543,7 +543,8 @@ safe_ks "$odd/preserver/kit-extra/ks-1234-ABCD.cfg" && ok "make-ks works under a
 # at a path with blanks, fails as already mounted after mounting while $t/mount-race exists (an
 # automount landing just before it) and, while $t/lossy exists, empties the stick's ISOs on
 # unmount, as a stick that kept only what the page cache had would; a sync that logs to
-# udisks.log, so the order of writing out and remounting shows, and fails while $t/sync-fail exists.
+# udisks.log, so the order of writing out and remounting shows, and fails while $t/sync-fail exists
+# or on the one directory $t/sync-fail-at names.
 devs=$t/devs stick="$t/run media/Ventoy stick"
 mkdir -p "$devs"
 disk() {
@@ -621,11 +622,15 @@ if [ "$1" = mount ] && [ -e __T__/mount-race ]; then
 	exit 1
 fi
 UDISKS
-sed "s|__T__|$t|" >"$fakes/sync" <<'SYNC'
+sed "s|__T__|$t|g" >"$fakes/sync" <<'SYNC'
 #!/bin/sh
 echo "sync $*" >>__T__/udisks.log
 [ $# -eq 3 ] && [ "$1 $2" = "-f --" ] && [ -d "$3" ] || exit 64
 [ ! -e __T__/sync-fail ] || { echo "sync: error syncing '$3': Input/output error" >&2; exit 1; }
+if [ -e __T__/sync-fail-at ] && [ "$3" = "$(cat __T__/sync-fail-at)" ]; then
+	echo "sync: error syncing '$3': Input/output error" >&2
+	exit 1
+fi
 SYNC
 mkdir -p "$t/vt/ventoy-1.0.99/boot"
 echo boot >"$t/vt/ventoy-1.0.99/boot/boot.img"
@@ -955,18 +960,32 @@ ls "$5/Packages" >__T__/createrepo.pkgs
 mkdir -p "$5/repodata" && echo repomd >"$5/repodata/repomd.xml"
 CREATEREPO
 # FAKE_DF: the KiB df reports free, one word per call of a run, the last one for every later call;
-# each call's path goes to $t/df.paths.
+# each call's path goes to $t/df.paths. The word "gone" fails that call as df on a drive that went
+# away does, with nothing on stdout.
 sed "s|__T__|$t|g" >"$fakes/df" <<'DF'
 #!/bin/sh
 [ -n "${FAKE_DF:-}" ] || exec __T__/base/df "$@"
 [ "$1 $2" = "-Pk --" ] && [ $# -eq 3 ] || exit 64
-printf '%s\n' "$3" >>__T__/df.paths
+d=$3
+printf '%s\n' "$d" >>__T__/df.paths
 n=$(($(wc -l <__T__/df.paths)))
 set -- $FAKE_DF
 [ "$n" -le $# ] || n=$#
 eval "k=\${$n}"
+[ "$k" != gone ] || { echo "df: $d: Transport endpoint is not connected" >&2; exit 1; }
 printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfake 1 1 %s 100%% /\n' "$k"
 DF
+# rm refuses the ISO's work dir on the drive while $t/rm-fail exists, as on a drive that remounted
+# read-only or went away during the copy; every other call is the real rm.
+sed "s|__T__|$t|g" >"$fakes/rm" <<'RM'
+#!/bin/sh
+if [ -e __T__/rm-fail ]; then
+	for a; do
+		case $a in */builds/.live-*) echo "rm: cannot remove '$a': Read-only file system" >&2; exit 1 ;; esac
+	done
+fi
+exec __T__/base/rm "$@"
+RM
 sed "s|__T__|$t|g" >"$fakes/livemedia-creator" <<'LMC'
 #!/bin/sh
 printf '%s\n' "$@" >__T__/lmc.args
@@ -1124,6 +1143,22 @@ ok "dnf resolves @core from the drive's comps and the kickstart's names from the
 bl && fail "built over an existing ISO"
 grep -q "already exists" "$t/out" && no_root "existing ISO" && ok "an existing ISO of the day is refused" || fail "no refusal"
 rm "$live"
+# A dangling link of the day's name counts too: the rename would replace it.
+ln -s "$t/nowhere" "$live"
+bl && fail "built over a dangling link"
+grep -q "already exists" "$t/out" && no_root "dangling link" || fail "no refusal of a dangling link: $(cat "$t/out")"
+rm "$live"
+clean_run "dangling link"
+# Two runs on one day both found the name free, and the later one's rename replaced the earlier
+# one's ISO: a run holds builds/ locked from the name check to its end, and another is refused.
+exec 8<"$mnt/preserver/builds"
+flock -n 8 || fail "could not take the build lock"
+bl && fail "built while another build-live held the drive"
+exec 8<&-
+grep -qF "another build-live is building into $mnt/preserver/builds; wait for it to end" "$t/out" &&
+	no_root "a held build lock" && [ ! -e "$live" ] || fail "no refusal while locked: $(cat "$t/out")"
+clean_run "a held build lock"
+ok "a dangling link of the day's name is refused, and so is a second build-live while one runs"
 
 # The image's kit is the run dir's copy, taken and checked before the prompt, never the drive: a
 # kit file changed on the drive together with its SHA256SUMS line while the prompt waits does not
@@ -1272,8 +1307,12 @@ ok "room for the ISO, its packages' size, is checked in the run dir beside the c
 # the ISO is kept in the user's cache, outside the run dir, under the name it would have had.
 kept_iso() {
 	bl && fail "built with $1"
-	[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -qF "$2" "$t/out" && [ ! -e "$live" ] &&
-		[ -z "$(find "$mnt/preserver/builds" -name '.live-*')" ] || fail "$1: $(cat "$t/out")"
+	[ -z "$(find "$mnt/preserver/builds" -name '.live-*')" ] || fail "$1: work dir left behind: $(cat "$t/out")"
+	iso_kept "$1" "$2"
+}
+# iso_kept WHAT TEXT: kept_iso's checks of the run bl just made, apart from the work dir.
+iso_kept() {
+	[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -qF "$2" "$t/out" && [ ! -e "$live" ] || fail "$1: $(cat "$t/out")"
 	local k
 	k=$(sed -n "s|.*The ISO is kept in \($XDG_CACHE_HOME/preserver/live-[A-Za-z0-9]*/${live##*/}\); move it to $mnt/preserver/builds once there is room$|\1|p" "$t/out")
 	[ -n "$k" ] && [ "$(cat "$k")" = iso ] || fail "$1: ISO not kept: $(cat "$t/out")"
@@ -1282,10 +1321,42 @@ kept_iso() {
 }
 FAKE_DF="1000000 1000000 1000000 0" kept_iso "a drive filled during the build" "the ISO takes 1 MiB, and the drive has 0 MiB free in $mnt/preserver/builds."
 [ "$(sed -n 4p "$t/df.paths")" = "$mnt/preserver/builds" ] && [ ! -s "$t/udisks.log" ] || fail "drive room after the build: $(cat "$t/df.paths")"
+# df fails on a drive pulled, unmounted or whose FUSE mount died during the build: that is the drive
+# not taking the ISO, which is kept, not removed with the run dir.
+FAKE_DF="1000000 1000000 1000000 gone" kept_iso "a drive gone during the build" "cannot read the free space of $mnt/preserver/builds."
+[ ! -s "$t/udisks.log" ] || fail "wrote to a drive df could not read: $(cat "$t/udisks.log")"
 touch "$t/sync-fail"
 kept_iso "a drive that fails write-back" "writing the ISO to $live failed."
 rm "$t/sync-fail"
-ok "an ISO the drive has no room for or fails to write is kept in the user's cache and named"
+# Only the write-out of the rename fails: the ISO already carries its name on the drive, and loses
+# it again, since it was not confirmed written (and a file of that name stops the day's next build).
+printf '%s\n' "$mnt/preserver/builds" >"$t/sync-fail-at"
+kept_iso "a drive that fails to write out the rename" "writing the ISO to $live failed."
+rm "$t/sync-fail-at"
+[ "$(sed 's|/\.live-[A-Za-z0-9]*$|/.live-X|' "$t/udisks.log")" = "$(printf 'sync -f -- %s\nsync -f -- %s' "$mnt/preserver/builds/.live-X" "$mnt/preserver/builds")" ] ||
+	fail "the rename was not written out: $(cat "$t/udisks.log")"
+# A drive that failed the copy (remounted read-only, or gone) refuses the work dir's removal too;
+# the ISO is still kept.
+touch "$t/sync-fail" "$t/rm-fail"
+bl && fail "built with a drive that refuses removals"
+rm "$t/sync-fail" "$t/rm-fail"
+[ -n "$(find "$mnt/preserver/builds" -name '.live-*')" ] || fail "the work dir was removed despite rm-fail: $(cat "$t/out")"
+iso_kept "a drive that refuses removals after a failed write" "writing the ISO to $live failed."
+rm -r "$mnt"/preserver/builds/.live-*
+ok "an ISO the drive has no room for, cannot be read for room, or fails to write is kept in the user's cache and named, and never left under its name"
+# The lock keeps other runs off the day's name, not a person: a file that took it during the build
+# is left as it is (the rename would have replaced it), and the new ISO is kept.
+printf '#!/bin/sh\necho theirs >%s\n' "'$live'" >"$ROOTLOG.hook"
+chmod +x "$ROOTLOG.hook"
+bl && fail "built over a file that appeared during the build"
+rm "$ROOTLOG.hook"
+[ "$(cat "$live")" = theirs ] && [ -z "$(find "$mnt/preserver/builds" -name '.live-*')" ] ||
+	fail "a file that appeared during the build: $(cat "$t/out")"
+k=$(sed -n "s|^$live appeared during the build and is left as it is\. The ISO is kept in \($XDG_CACHE_HOME/preserver/live-[A-Za-z0-9]*/${live##*/}\); move it to $mnt/preserver/builds under another name$|\1|p" "$t/out")
+[ -n "$k" ] && [ "$(cat "$k")" = iso ] || fail "appeared: ISO not kept: $(cat "$t/out")"
+rm -r "${k%/*}" "$live"
+clean_run "a file that appeared during the build"
+ok "a file that takes the ISO's name during the build is left alone, and the ISO is kept"
 for u in 'file:///etc/passwd' "$fed/releases/45/Everything/$arch/os/Packages/b/../../../../../../etc/x.rpm" \
 	"$fed/releases/45/Everything/$arch/os/repodata/x.rpm" "$fed/releases/45/Everything/$arch/os/Packages/b/a%2Fb.rpm"; do
 	FAKE_DNF_EXTRA=$u refused_early "dnf naming $u" "which is not a package in the drive's Fedora repos; refused"
