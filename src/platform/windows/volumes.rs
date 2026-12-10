@@ -366,9 +366,11 @@ pub(crate) fn sync_fs(path: &Path) -> io::Result<()> {
     if meta.is_file() {
         return flush_file(path);
     }
-    if !meta.is_dir() {
+    let Some(top) = dir_to_flush(path, &meta) else {
         return Ok(());
-    }
+    };
+    // `read_dir` goes through a mount folder onto its volume. Below the top every directory is
+    // a plain one: a mount folder or junction there reads as a link and is not walked.
     let mut dirs = vec![path.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir)? {
@@ -380,8 +382,11 @@ pub(crate) fn sync_fs(path: &Path) -> io::Result<()> {
                 flush_file(&entry.path())?;
             }
         }
-        flush_dir(&dir);
+        if dir != path {
+            flush_dir(&dir);
+        }
     }
+    flush_dir(&top);
     Ok(())
 }
 
@@ -395,8 +400,11 @@ pub(crate) fn sync_paths(root: &Path, changed: &[PathBuf]) -> io::Result<()> {
     for p in changed {
         match std::fs::symlink_metadata(p) {
             Ok(m) if m.is_file() => flush_file(p)?,
-            Ok(m) if m.is_dir() => flush_dir(p),
-            Ok(_) => {}
+            Ok(m) => {
+                if let Some(d) = dir_to_flush(p, &m) {
+                    flush_dir(&d);
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -464,13 +472,27 @@ fn flush_file(p: &Path) -> io::Result<()> {
     }
 }
 
+/// The directory a flush of `p` (with its `symlink_metadata`) must open, or None when `p` is
+/// no directory. A mount point (a drive root, or a folder a volume is mounted in, such as a
+/// target's root) is its volume's GUID root: `flush_one` does not follow the reparse point, so
+/// the folder itself would be the directory on the volume that holds it. std reports a mount
+/// folder as a link, not a directory (its tag, `IO_REPARSE_TAG_MOUNT_POINT`, is a name
+/// surrogate), so a link is asked too; a junction has the same tag but names no volume, and is
+/// left alone like any other link.
+fn dir_to_flush(p: &Path, meta: &std::fs::Metadata) -> Option<PathBuf> {
+    if !meta.is_dir() && !meta.is_symlink() {
+        return None;
+    }
+    match volume_name(p) {
+        Ok(name) => Some(PathBuf::from(name)),
+        Err(_) => meta.is_dir().then(|| p.to_path_buf()),
+    }
+}
+
 /// Best effort: not every filesystem accepts a flush of a directory handle, so a refusal is
-/// logged and the caller goes on. A mount point (the target's root, which may be a mount
-/// folder) is flushed as its volume's root: `flush_one` does not follow the reparse point, so
-/// the folder itself would be the directory on the volume that holds it.
+/// logged and the caller goes on.
 fn flush_dir(p: &Path) {
-    let target = volume_name(p).map_or_else(|_| p.to_path_buf(), PathBuf::from);
-    if let Err(e) = flush_one(&target, true) {
+    if let Err(e) = flush_one(p, true) {
         tracing::debug!("directory flush of {}: {e}", p.display());
     }
 }
@@ -503,4 +525,57 @@ fn flush_volume(name: &str) -> io::Result<()> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .open(name.trim_end_matches('\\'))?
         .sync_all()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+    use windows_sys::Win32::Storage::FileSystem::{DeleteVolumeMountPointW, SetVolumeMountPointW};
+
+    /// Removes the mount point; declared after the `TempDir`, so it drops before that tree goes.
+    struct Mounted(Vec<u16>);
+
+    impl Drop for Mounted {
+        fn drop(&mut self) {
+            // SAFETY: the mount point is NUL-terminated and ends in `\`, as the call requires.
+            unsafe { DeleteVolumeMountPointW(self.0.as_ptr()) };
+        }
+    }
+
+    #[test]
+    fn a_volume_mounted_in_a_folder_is_flushed_through_its_guid_root() {
+        let tmp = TempDir::new();
+        let name = volume_name(&volume_root(tmp.path()).unwrap()).unwrap();
+        let folder = tmp.path().join("mnt");
+        std::fs::create_dir(&folder).unwrap();
+        let mut point = folder.clone().into_os_string();
+        point.push("\\");
+        let point = wide(&point);
+        let volume = wide(OsStr::new(&name));
+        // The volume holding the temp dir, mounted again in a folder on itself.
+        // SAFETY: both strings are NUL-terminated and end in `\`, as the call requires.
+        if unsafe { SetVolumeMountPointW(point.as_ptr(), volume.as_ptr()) } == 0 {
+            let e = io::Error::last_os_error();
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
+            eprintln!("skipped: mounting a volume needs an administrator");
+            return;
+        }
+        let _mounted = Mounted(point);
+
+        let meta = std::fs::symlink_metadata(&folder).unwrap();
+        assert_eq!(dir_to_flush(&folder, &meta), Some(PathBuf::from(&name)));
+
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        let meta = std::fs::symlink_metadata(&plain).unwrap();
+        assert_eq!(dir_to_flush(&plain, &meta), Some(plain.clone()));
+
+        let file = plain.join("f");
+        std::fs::write(&file, b"x").unwrap();
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert_eq!(dir_to_flush(&file, &meta), None);
+
+        sync_paths(tmp.path(), &[folder, plain, file]).unwrap();
+    }
 }
