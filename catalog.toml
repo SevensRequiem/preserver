@@ -302,10 +302,12 @@ url = "https://uefi.org/specifications"
 # The page (src/resolve/testdata/uefi-specifications.html, 2026-12-10) names its PDFs as it likes:
 # UEFI_Spec_Final_2.11, UEFI_Spec_2_10_A_Aug8, ACPI_Spec_6.6, ACPI_6_2_B_final_Jan30, %20 for
 # spaces. The version is major.minor, an optional third number of one or two digits and an
-# optional errata letter; a trailing date (Aug29, 2021_03_18) is left out, or it would outrank
-# an errata release. The PI specs (UEFI_PI_Spec_Final_Draft_1.9, an unversioned UEFI_PI_Spec.pdf)
-# are not taken.
-pattern = '^https://uefi\.org/sites/default/files/resources/(?P<f>UEFI|ACPI)(?:_|%20)(?:Spec(?:_|%20))?(?:Final(?:_|%20))?(?P<v>\d+[._]\d+(?:[._]\d{1,2})?(?:_?[A-Za-z])?)(?:(?:_|\.|%20)[A-Za-z0-9._%]*)?\.(?i:pdf)$'
+# optional errata letter (6.5a, 2_10_A, 6_0_Errata_A); a trailing date (Aug29, 2021_03_18) is
+# left out, or it would outrank an errata release. The errata letter ends the version, where
+# the resolver ranks it after the numbers whatever the separators. A space becomes _ in the
+# file name. The PI specs (UEFI_PI_Spec_Final_Draft_1.9, an unversioned UEFI_PI_Spec.pdf) are
+# not taken.
+pattern = '^https://uefi\.org/sites/default/files/resources/(?P<f>UEFI|ACPI)(?:_|%20)(?:Spec(?:_|%20))?(?:Final(?:_|%20))?(?P<v>\d+[._]\d+(?:[._]\d{1,2})?(?:(?:_|%20)(?i:errata)(?:_|%20)?[A-Za-z]|_?[A-Za-z])?)(?:(?:_|\.|%20)[A-Za-z0-9._%]*)?\.(?i:pdf)$'
 hosts = ["uefi.org"]
 license = "UEFI Forum (free to read)"
 est = 0.03
@@ -473,9 +475,10 @@ est = 0.036
 [[set.source]]
 name = "dbdesign"
 kind = "http"
+enabled = false
+todo = "the URL is Pressbooks' current-export alias, which redirects to the newest export file: the HEAD label follows that file while TOFU is keyed on the alias, so the first re-export makes a new books version whose download TOFU refuses, holding back the whole books set until the tofu line is deleted by hand. Find a URL per export (the timestamped export file, if the book page links it, as a scrape) so each export gets its own TOFU line"
 resolve = "static"
-# Pressbooks' export link from the book's page (opentextbc.ca/dbdesign01/, fetched 2026-12-10);
-# it redirects to the current PDF export, which TOFU then holds to its first bytes.
+# Pressbooks' export link from the book's page (opentextbc.ca/dbdesign01/, fetched 2026-12-10).
 urls = ["https://opentextbc.ca/dbdesign01/open/download?type=pdf"]
 assets = ["dbdesign-watt.pdf"]
 license = "CC-BY-4.0"

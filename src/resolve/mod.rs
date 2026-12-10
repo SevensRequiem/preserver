@@ -68,9 +68,11 @@ impl std::fmt::Display for NoRelease {
 
 /// A file name that is safe inside the staging directory.
 pub(crate) fn valid_file_name(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._+@~=,-".contains(&b))
+    s.starts_with(|c: char| c.is_ascii_alphanumeric()) && s.bytes().all(name_byte)
+}
+
+pub(super) fn name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"._+@~=,-".contains(&b)
 }
 
 fn size(n: u64) -> Option<u64> {

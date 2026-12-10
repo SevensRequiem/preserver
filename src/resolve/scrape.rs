@@ -4,7 +4,7 @@
 
 use super::href::{self, Link};
 use super::listing::{join, percent_decode, ver_less};
-use super::{Item, Resolver, dir_url, hex, url_base, valid_file_name};
+use super::{Item, Resolver, dir_url, hex, name_byte, url_base, valid_file_name};
 use crate::catalog::Source;
 use crate::net::download::HttpStatus;
 use anyhow::{Context, Result, bail};
@@ -20,24 +20,50 @@ const MAX_LINKS: usize = 50_000;
 /// list a draft yet.
 const DIR_TRIES: usize = 3;
 
-/// The numbers in a version, left to right, then the whole string: `2_10` and `2.11` compare
-/// by 2,10 against 2,11 whatever the separators.
+/// The numbers in a version, left to right, then the letters it ends in, then the whole
+/// string: `2_10` and `2.11` compare by 2,10 against 2,11 whatever the separators, and an
+/// errata letter outranks none and an earlier one (`6_5` < `6.5a`, `2_8_A` < `2.8B`,
+/// `6_0_Errata_A` < `6_0_Errata_B`) without the separators' bytes deciding. A percent escape
+/// is a separator: the 20 of `2_6%20Errata%20A` is no number.
 fn newer(a: &str, b: &str) -> Ordering {
+    fn plain(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(c) = rest.chars().next() {
+            let escape = rest.as_bytes().get(..3).is_some_and(|e| {
+                e[0] == b'%' && e[1].is_ascii_hexdigit() && e[2].is_ascii_hexdigit()
+            });
+            let n = if escape { 3 } else { c.len_utf8() };
+            out.push(if escape { '_' } else { c });
+            rest = &rest[n..];
+        }
+        out
+    }
     fn nums(s: &str) -> Vec<u64> {
         s.split(|c: char| !c.is_ascii_digit())
             .filter(|d| !d.is_empty())
             .map(|d| d.parse().unwrap_or(u64::MAX))
             .collect()
     }
-    nums(b).cmp(&nums(a)).then_with(|| {
-        if ver_less(b, a) {
-            Ordering::Less
-        } else if ver_less(a, b) {
-            Ordering::Greater
-        } else {
-            Ordering::Equal
-        }
-    })
+    fn letters(s: &str) -> String {
+        s.rsplit(|c: char| !c.is_ascii_alphabetic())
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+    }
+    let (pa, pb) = (plain(a), plain(b));
+    nums(&pb)
+        .cmp(&nums(&pa))
+        .then_with(|| letters(&pb).cmp(&letters(&pa)))
+        .then_with(|| {
+            if ver_less(b, a) {
+                Ordering::Less
+            } else if ver_less(a, b) {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
 }
 
 /// `scheme://authority`'s authority, lower-cased; `None` with userinfo, which would put the
@@ -143,7 +169,18 @@ impl Resolver<'_> {
                 .or_else(|| g.get(1))
                 .map_or("", |m| m.as_str())
                 .to_string();
-            let Some(name) = percent_decode(url_base(&u)) else {
+            // A space (`%20`) or any other byte a file name may not hold becomes `_`, so a
+            // newest file named that way is not refused by `resolve`, failing the whole set.
+            // A name still invalid (not starting with a letter or digit) is left for `resolve`
+            // to refuse.
+            let Some(name) = percent_decode(url_base(&u)).map(|n| {
+                n.chars()
+                    .map(|c| match u8::try_from(c) {
+                        Ok(b) if name_byte(b) => c,
+                        _ => '_',
+                    })
+                    .collect::<String>()
+            }) else {
                 continue;
             };
             cands.push((
@@ -359,6 +396,71 @@ mod tests {
         );
         assert_eq!(newer("5008", "4950"), Ordering::Less);
         assert_eq!(newer("99999999999999999999999", "1"), Ordering::Less);
+        // Equal numbers: the errata letter decides, never the separator's byte ('.' < '_').
+        for (later, earlier) in [
+            ("6.5a", "6_5"),
+            ("2.8B", "2_8_A"),
+            ("2.8B", "2_8"),
+            ("6.6_Errata_A", "6.6"),
+            ("2_6_Errata_B", "2_6%20Errata%20A"),
+            ("6_5A", "6.5"),
+        ] {
+            assert_eq!(newer(later, earlier), Ordering::Less, "{later} > {earlier}");
+            assert_eq!(
+                newer(earlier, later),
+                Ordering::Greater,
+                "{later} > {earlier}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_name_a_file_cannot_hold_is_mapped_not_refused() {
+        let page = br#"<a href="/res/UEFI_Spec_2_11.pdf">a</a>
+            <a href="/res/UEFI%20Spec%202_12%20Jan%202027.pdf">b</a>"#;
+        let srv = serve(&[("specifications", page)]);
+        let dl = downloader();
+        let r = resolver(&dl, "");
+        let pattern = r"/res/UEFI(?:_|%20)Spec(?:_|%20)(?P<v>\d+_\d+)[^/]*\.pdf$";
+        let s = scrape(srv.url("specifications"), &host(&srv), pattern);
+        let items = r.resolve(&s).unwrap();
+        let got: Vec<_> = items
+            .iter()
+            .map(|i| (i.name.as_str(), i.version.as_str()))
+            .collect();
+        assert_eq!(got, [("UEFI_Spec_2_12_Jan_2027.pdf", "2_12")]);
+        assert_eq!(
+            items[0].url,
+            srv.url("res/UEFI%20Spec%202_12%20Jan%202027.pdf")
+        );
+
+        // A non-ASCII character is one `_`; a name still invalid, or two links that map to
+        // one name, fail the resolve.
+        for (page, want) in [
+            (
+                br#"<a href="/res/UEFI_Spec_2_13%E2%80%93x.pdf">a</a>"#.as_slice(),
+                Ok("UEFI_Spec_2_13_x.pdf"),
+            ),
+            (
+                br#"<a href="/res/UEFI_Spec_2_13_x.pdf">a</a> <a href="/res/UEFI%20Spec%202_13%20x.pdf">b</a>"#,
+                Err("duplicate file name"),
+            ),
+        ] {
+            let srv = serve(&[("specifications", page)]);
+            let s = scrape(srv.url("specifications"), &host(&srv), pattern);
+            match (r.resolve(&s), want) {
+                (Ok(items), Ok(name)) => assert_eq!(items[0].name, name),
+                (Err(e), Err(want)) => assert!(format!("{e:#}").contains(want), "{e:#}"),
+                (got, _) => panic!("{:?}", got.map(|i| i[0].name.clone())),
+            }
+        }
+        let srv = serve(&[("p", br#"<a href="/res/%20x.pdf">a</a>"#.as_slice())]);
+        let s = scrape(srv.url("p"), &host(&srv), r"/res/(?P<v>.*x)\.pdf$");
+        let err = format!("{:#}", r.resolve(&s).unwrap_err());
+        assert!(
+            err.contains("bad or duplicate file name \"_x.pdf\""),
+            "{err}"
+        );
     }
 
     #[test]
@@ -638,6 +740,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// uefi.org's naming as its page has it: the errata wins over its base whatever the
+    /// separators, each errata letter counts, and a `%20` name is a file name.
+    #[test]
+    fn catalog_uefi_acpi_ranks_errata_and_maps_spaces() {
+        let cat = Catalog::embedded().unwrap();
+        let dl = downloader();
+        let r = Resolver {
+            plain_http: false,
+            ..resolver(&dl, "")
+        };
+        let uefi = cat
+            .sets
+            .iter()
+            .flat_map(|s| &s.sources)
+            .find(|s| s.name == "uefi-acpi")
+            .unwrap();
+        let re = Regex::new(&uefi.pattern).unwrap();
+        let newest = |files: &[&str], extra: &str| {
+            let page = files.iter().fold(extra.to_string(), |mut p, f| {
+                let _ = write!(
+                    p,
+                    r#"<a href="https://uefi.org/sites/default/files/resources/{f}">x</a>"#
+                );
+                p
+            });
+            let links = href::links(&page, MAX_LINKS).unwrap();
+            let items = r.pick(uefi, &re, None, &uefi.url, &links).unwrap();
+            items
+                .into_iter()
+                .map(|i| {
+                    assert!(super::super::valid_file_name(&i.name), "{}", i.name);
+                    (i.name, i.version)
+                })
+                .collect::<Vec<_>>()
+        };
+        for (files, want) in [
+            (
+                &["ACPI_Spec_6_5_Aug29.pdf", "ACPI_Spec_6.5a_Final.pdf"][..],
+                ("ACPI_Spec_6.5a_Final.pdf", "6.5a"),
+            ),
+            (
+                &[
+                    "UEFI_Spec_2_8_final.pdf",
+                    "UEFI_Spec_2_8_A_Feb14.pdf",
+                    "UEFI%20Spec%202.8B%20May%202020.pdf",
+                ],
+                ("UEFI_Spec_2.8B_May_2020.pdf", "2.8B"),
+            ),
+            (
+                &["ACPI_Spec_6.6.pdf", "ACPI_Spec_6.6_Errata_A.pdf"],
+                ("ACPI_Spec_6.6_Errata_A.pdf", "6.6_Errata_A"),
+            ),
+            (
+                &[
+                    "UEFI%20Spec%202_6.pdf",
+                    "UEFI%20Spec%202_6%20Errata%20A%20final.pdf",
+                    "UEFI_Spec_2_6_Errata_B.pdf",
+                ],
+                ("UEFI_Spec_2_6_Errata_B.pdf", "2_6_Errata_B"),
+            ),
+        ] {
+            let got = newest(files, "");
+            assert_eq!(got, [(want.0.to_string(), want.1.to_string())], "{files:?}");
+        }
+        // The next release named the way 2.5 to 2.8B were, on the saved page.
+        let got = newest(
+            &["UEFI%20Spec%202_12%20Jan%202027.pdf"],
+            include_str!("testdata/uefi-specifications.html"),
+        );
+        let want = [
+            ("ACPI_Spec_6.6.pdf", "6.6"),
+            ("UEFI_Spec_2_12_Jan_2027.pdf", "2_12"),
+        ];
+        assert_eq!(got, want.map(|(n, v)| (n.to_string(), v.to_string())));
     }
 
     #[test]

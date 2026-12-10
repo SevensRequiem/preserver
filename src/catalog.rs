@@ -1349,6 +1349,21 @@ mod tests {
         }
     }
 
+    /// A static URL with a query is an endpoint that picks a file per request (Pressbooks'
+    /// `open/download?type=pdf` names the current export). TOFU is keyed on the URL, so the
+    /// next file it serves is refused, and the refusal holds back the whole set.
+    #[test]
+    fn no_enabled_static_url_has_a_query() {
+        let c = Catalog::embedded().unwrap();
+        for src in c.sets.iter().flat_map(|s| &s.sources) {
+            if src.on() && src.resolve == Some(Resolve::Static) {
+                for u in &src.urls {
+                    assert!(!u.contains('?'), "{}: {u}", src.name);
+                }
+            }
+        }
+    }
+
     /// Most scrape and crawl sources wait for a live check, so `validate` skips them; their
     /// configuration must still be one that loads once the todo is gone.
     #[test]
@@ -1405,7 +1420,16 @@ mod tests {
             ("ACPI_Spec_6_5_Aug29.pdf", "ACPI", "6_5"),
             ("ACPI_Spec_6.5a_Final.pdf", "ACPI", "6.5a"),
             ("ACPI_6_2_B_final_Jan30.pdf", "ACPI", "6_2_B"),
-            ("ACPI_6_0_Errata_A.PDF", "ACPI", "6_0"),
+            ("ACPI_6_0_Errata_A.PDF", "ACPI", "6_0_Errata_A"),
+            ("ACPI_Spec_6_1_Errata_A.pdf", "ACPI", "6_1_Errata_A"),
+            ("UEFI_Spec_2_6_Errata_B.pdf", "UEFI", "2_6_Errata_B"),
+            (
+                "UEFI%20Spec%202_6%20Errata%20A%20final.pdf",
+                "UEFI",
+                "2_6%20Errata%20A",
+            ),
+            ("UEFI%202_4_Errata_C.PDF", "UEFI", "2_4_Errata_C"),
+            ("UEFI_Spec_2_8_final.pdf", "UEFI", "2_8"),
         ] {
             let full = format!("https://uefi.org/sites/default/files/resources/{url}");
             let g = uefi.captures(&full).unwrap();
