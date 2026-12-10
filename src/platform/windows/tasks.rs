@@ -92,13 +92,21 @@ fn tn(task: &str) -> String {
 }
 
 /// The schtasks.exe calls, in order. Install ends the running tasks, so the new XML and binary
-/// take effect, and starts them again; ending or deleting a task that is not there is no error.
+/// take effect, and starts them again. `present(task)` says whether that task is registered:
+/// only those are deleted, and deleting one must succeed (a task registered from an elevated
+/// prompt refuses a plain user), so a removal is never reported that did not happen.
 /// `xml(task)` is where that task's XML was written.
-pub(crate) fn steps(uninstall: bool, xml: &dyn Fn(&str) -> OsString) -> Vec<Step> {
+pub(crate) fn steps(
+    uninstall: bool,
+    present: &dyn Fn(&str) -> bool,
+    xml: &dyn Fn(&str) -> OsString,
+) -> Vec<Step> {
     let mut out = Vec::new();
     let remove = |out: &mut Vec<Step>, t: &str| {
-        out.push(step(false, &["/End", "/TN", &tn(t)]));
-        out.push(step(false, &["/Delete", "/TN", &tn(t), "/F"]));
+        if present(t) {
+            out.push(step(false, &["/End", "/TN", &tn(t)]));
+            out.push(step(true, &["/Delete", "/TN", &tn(t), "/F"]));
+        }
     };
     if uninstall {
         for t in TASKS.iter().chain(&RETIRED) {
@@ -124,9 +132,38 @@ pub(crate) fn steps(uninstall: bool, xml: &dyn Fn(&str) -> OsString) -> Vec<Step
     out
 }
 
-/// `exe` as the task's command, refused when XML cannot carry it as text.
-pub(crate) fn exe_text(exe: &Path) -> Option<&str> {
-    exe.to_str().filter(|s| !s.chars().any(char::is_control))
+/// The task's command: `plain`, the installed binary's path as `%LOCALAPPDATA%` spells it,
+/// when the running binary is that file (`running` and `installed` are both canonical; NTFS
+/// compares names without case) and XML and Task Scheduler take its text literally: no
+/// control character, and no `%`, which Task Scheduler expands. A binary run from anywhere
+/// else (the kit's copy on a removable drive) would leave both tasks, the daemon's restarts
+/// included, starting whatever later sits at that path.
+pub(crate) fn task_command<'a>(
+    running: &Path,
+    installed: &Path,
+    plain: &'a Path,
+) -> Result<&'a str, String> {
+    let same = running
+        .to_str()
+        .zip(installed.to_str())
+        .is_some_and(|(r, i)| r.to_lowercase() == i.to_lowercase());
+    if !same {
+        return Err(format!(
+            "{} is not the installed preserver ({}): run install.bat, which installs it there \
+             and registers the tasks",
+            running.display(),
+            plain.display()
+        ));
+    }
+    plain
+        .to_str()
+        .filter(|s| !s.chars().any(|c| c.is_control() || c == '%'))
+        .ok_or_else(|| {
+            format!(
+                "{} cannot go into a task: it holds '%' or is not plain text",
+                plain.display()
+            )
+        })
 }
 
 #[cfg(windows)]
@@ -139,6 +176,15 @@ pub(crate) fn install(uninstall: bool) -> anyhow::Result<()> {
     let schtasks = Path::new(&root).join(r"System32\schtasks.exe");
     let dir = std::env::temp_dir();
     let file = |t: &str| dir.join(format!("preserver-{t}-{}.xml", std::process::id()));
+    let present = |t: &str| {
+        Command::new(&schtasks)
+            .args([OsString::from("/Query"), "/TN".into(), tn(t).into()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
     let mut written = Vec::new();
     let run = |written: &mut Vec<std::path::PathBuf>| -> anyhow::Result<()> {
         if !uninstall {
@@ -146,10 +192,20 @@ pub(crate) fn install(uninstall: bool) -> anyhow::Result<()> {
                 (Ok(d), Ok(u)) if !d.is_empty() && !u.is_empty() => format!(r"{d}\{u}"),
                 _ => bail!("USERDOMAIN and USERNAME must be set"),
             };
-            let exe = std::env::current_exe().context("locate preserver.exe")?;
-            let Some(exe_s) = exe_text(&exe) else {
-                bail!("{} cannot go into a task: not plain Unicode", exe.display());
+            let Some(lad) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) else {
+                bail!("LOCALAPPDATA is not set");
             };
+            let plain = Path::new(&lad).join(r"preserver\bin\preserver.exe");
+            let installed = std::fs::canonicalize(&plain).with_context(|| {
+                format!(
+                    "preserver is not installed at {}: run install.bat",
+                    plain.display()
+                )
+            })?;
+            let running = std::env::current_exe()
+                .and_then(std::fs::canonicalize)
+                .context("locate preserver.exe")?;
+            let exe_s = task_command(&running, &installed, &plain).map_err(anyhow::Error::msg)?;
             for t in TASKS {
                 let p = file(t);
                 // create_new: nothing planted under this name in %TEMP% is reused.
@@ -161,7 +217,7 @@ pub(crate) fn install(uninstall: bool) -> anyhow::Result<()> {
                     .with_context(|| p.display().to_string())?;
             }
         }
-        for s in steps(uninstall, &|t| file(t).into_os_string()) {
+        for s in steps(uninstall, &present, &|t| file(t).into_os_string()) {
             let mut cmd = Command::new(&schtasks);
             cmd.args(&s.args).stdin(Stdio::null()).stdout(Stdio::null());
             if !s.must {
@@ -180,7 +236,17 @@ pub(crate) fn install(uninstall: bool) -> anyhow::Result<()> {
     }
     result?;
     if uninstall {
-        println!(r"removed the tasks \preserver\{{tray,daemon,local,public}}");
+        // Asked again after the deletes, so success is said only when it holds.
+        let left: Vec<String> = TASKS
+            .iter()
+            .chain(&RETIRED)
+            .filter(|t| present(t))
+            .map(|t| tn(t))
+            .collect();
+        if !left.is_empty() {
+            bail!("still registered: {}", left.join(", "));
+        }
+        println!(r"no \preserver\ task is registered any more");
     } else {
         println!(
             r"tasks \preserver\tray and \preserver\daemon (at logon) are registered and started; backups run on the times under [schedule] in config.toml"
@@ -218,9 +284,23 @@ mod tests {
     }
 
     #[test]
-    fn exe_text_refuses_control_characters() {
-        assert_eq!(exe_text(Path::new("C:/p.exe")), Some("C:/p.exe"));
-        assert_eq!(exe_text(Path::new("C:/a\nb.exe")), None);
+    fn task_command_is_only_the_installed_binary() {
+        let p = |s: &str| Path::new(s).to_path_buf();
+        let installed = p(r"\\?\C:\Users\Ann\AppData\Local\preserver\bin\preserver.exe");
+        let plain = p(r"C:\Users\Ann\AppData\Local\preserver\bin\preserver.exe");
+        assert_eq!(
+            task_command(&installed, &installed, &plain),
+            Ok(plain.to_str().unwrap())
+        );
+        let other_case = p(r"\\?\C:\USERS\ann\AppData\Local\Preserver\bin\PRESERVER.EXE");
+        assert!(task_command(&other_case, &installed, &plain).is_ok());
+        let kit = p(r"\\?\E:\preserver\kit\preserver\release\preserver-x86_64-pc-windows-msvc.exe");
+        let err = task_command(&kit, &installed, &plain).unwrap_err();
+        assert!(err.contains("install.bat"), "{err}");
+        let pct = p(r"C:\Users\%x%\AppData\Local\preserver\bin\preserver.exe");
+        assert!(task_command(&installed, &installed, &pct).is_err());
+        let ctl = p("C:\\Users\\a\nb\\preserver.exe");
+        assert!(task_command(&installed, &installed, &ctl).is_err());
     }
 
     fn args(s: &Step) -> Vec<&str> {
@@ -229,8 +309,14 @@ mod tests {
 
     #[test]
     fn install_creates_both_tasks_and_retires_the_old_ones() {
-        let st = steps(false, &|t| format!("X:/{t}.xml").into());
-        let must: Vec<_> = st.iter().filter(|s| s.must).map(args).collect();
+        let xml = |t: &str| OsString::from(format!("X:/{t}.xml"));
+        let st = steps(false, &|_| true, &xml);
+        let must: Vec<_> = st
+            .iter()
+            .filter(|s| s.must)
+            .map(args)
+            .filter(|a| a[0] == "/Create")
+            .collect();
         assert_eq!(
             must,
             [
@@ -256,28 +342,45 @@ mod tests {
         let at = |a: &[&str]| all.iter().position(|s| s == a).unwrap();
         assert!(at(&["/End", "/TN", r"\preserver\daemon"]) < at(&must[1]));
         for t in RETIRED {
-            assert!(at(&["/Delete", "/TN", &tn(t), "/F"]) > at(&must[1]));
+            let del = at(&["/Delete", "/TN", &tn(t), "/F"]);
+            assert!(del > at(&must[1]));
+            assert!(
+                st[del].must,
+                "a retired task left registered fails the install"
+            );
         }
         assert_eq!(all.last().unwrap(), &["/Run", "/TN", r"\preserver\daemon"]);
+        let fresh = steps(false, &|t| TASKS.contains(&t), &xml);
+        assert!(
+            fresh
+                .iter()
+                .map(args)
+                .all(|a| !RETIRED.iter().any(|r| a[2] == tn(r)))
+        );
     }
 
     #[test]
-    fn uninstall_deletes_all_four_and_never_fails_on_a_missing_one() {
-        let st = steps(true, &|_| unreachable!("uninstall writes no XML"));
-        assert!(st.iter().all(|s| !s.must));
+    fn uninstall_must_delete_every_registered_task_and_skips_the_others() {
+        let no_xml = |_: &str| -> OsString { unreachable!("uninstall writes no XML") };
+        let st = steps(true, &|_| true, &no_xml);
         let deleted: Vec<_> = st
             .iter()
-            .map(args)
-            .filter(|a| a[0] == "/Delete")
-            .map(|a| a[2].to_string())
+            .filter(|s| args(s)[0] == "/Delete")
+            .map(|s| (args(s)[2].to_string(), s.must))
             .collect();
+        let want: Vec<_> = TASKS
+            .iter()
+            .chain(&RETIRED)
+            .map(|t| (tn(t), true))
+            .collect();
+        assert_eq!(deleted, want);
+        assert!(st.iter().filter(|s| args(s)[0] == "/End").all(|s| !s.must));
+        let only_tray = steps(true, &|t| t == "tray", &no_xml);
         assert_eq!(
-            deleted,
+            only_tray.iter().map(args).collect::<Vec<_>>(),
             [
-                r"\preserver\tray",
-                r"\preserver\daemon",
-                r"\preserver\local",
-                r"\preserver\public"
+                vec!["/End", "/TN", r"\preserver\tray"],
+                vec!["/Delete", "/TN", r"\preserver\tray", "/F"]
             ]
         );
     }

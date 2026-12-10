@@ -60,6 +60,19 @@ impl std::fmt::Display for TouchMissing {
 
 impl std::error::Error for TouchMissing {}
 
+/// `files` and the directories holding them, each once: the `sync_paths` list for files that
+/// were written and renamed into place.
+pub(crate) fn with_parents<'a>(files: impl IntoIterator<Item = &'a Path>) -> Vec<PathBuf> {
+    let mut out = std::collections::BTreeSet::new();
+    for f in files {
+        if let Some(dir) = f.parent() {
+            out.insert(dir.to_path_buf());
+        }
+        out.insert(f.to_path_buf());
+    }
+    out.into_iter().collect()
+}
+
 /// Writes an owner-only file through `<file>.tmp` and a rename, creating the parent directory.
 pub(crate) fn write_private(file: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
@@ -74,4 +87,19 @@ pub(crate) fn write_private(file: &Path, data: &[u8]) -> std::io::Result<()> {
     }
     private_file_new(tmp)?.write_all(data)?;
     std::fs::rename(tmp, file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_parents_lists_each_file_and_directory_once() {
+        let got = with_parents([Path::new("/t/a/x"), Path::new("/t/a/y"), Path::new("/t/z")]);
+        let want: Vec<PathBuf> = ["/t", "/t/a", "/t/a/x", "/t/a/y", "/t/z"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(got, want);
+    }
 }

@@ -92,16 +92,19 @@ echo install.bat: rolled back what the last install replaced: preserver and/or p
 exit /b 0
 
 :uninstall
-rem Without the binary (removed by hand, or an older install) the tasks are deleted here.
-if exist "%EXE%" (
-  "%EXE%" install --uninstall
-) else (
-  for %%t in (tray daemon local public) do (
-    schtasks /End /TN "\preserver\%%t" >nul 2>&1
-    schtasks /Delete /TN "\preserver\%%t" /F >nul 2>&1
-  )
+rem The binary removes the tasks. When it is gone, or fails (a build older than "install
+rem --uninstall", e.g. after /rollback), they are removed here; either way each is checked after.
+set "UNINSTALLED="
+if exist "%EXE%" "%EXE%" install --uninstall >nul 2>&1 && set "UNINSTALLED=1"
+if not defined UNINSTALLED for %%t in (tray daemon local public) do (
+  schtasks /End /TN "\preserver\%%t" >nul 2>&1
+  schtasks /Delete /TN "\preserver\%%t" /F >nul 2>&1
 )
+set "LEFT="
+for %%t in (tray daemon local public) do schtasks /Query /TN "\preserver\%%t" >nul 2>&1 && (echo install.bat: task \preserver\%%t is still registered: delete it in Task Scheduler 1>&2 & set "LEFT=1")
 del /f /q "%EXE%" "%PREV%" "%GUI%" "%GPREV%" "%LNK%" 2>nul
+for %%f in ("%EXE%" "%PREV%" "%GUI%" "%GPREV%") do if exist %%f (echo install.bat: could not delete %%f: is it still running? 1>&2 & set "LEFT=1")
+if defined LEFT exit /b 1
 echo install.bat: removed the binaries, their previous versions, the Start Menu shortcut and the tasks; config, keys, state and backups are untouched
 exit /b 0
 

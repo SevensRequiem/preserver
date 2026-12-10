@@ -5,9 +5,11 @@ mod drives;
 mod tasks;
 mod volumes;
 
+pub(crate) use drives::id_matches;
 pub(crate) use tasks::install;
 pub(crate) use volumes::{
-    block_size, disk_free, fs_type, list_filesystems, locate, mount, sync_fs, watch_drives,
+    block_size, disk_free, fs_type, list_filesystems, locate, mount, sync_dir, sync_fs, sync_paths,
+    watch_drives,
 };
 
 use crate::config::DriveId;
@@ -66,14 +68,6 @@ pub(crate) fn private_dir_new(path: &Path) -> io::Result<()> {
     reason = "same signature as the linux fn; ACLs come in phase 5"
 )]
 pub(crate) fn restrict_dir(_path: &Path) -> io::Result<()> {
-    Ok(())
-}
-
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "same signature as the linux fn; NTFS has no directory fsync"
-)]
-pub(crate) fn sync_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
 

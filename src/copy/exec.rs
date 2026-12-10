@@ -251,7 +251,8 @@ pub(crate) fn copy_personal(
         written.push((f.rel.clone(), h));
     }
     if !check.is_empty() {
-        platform::sync_fs(dst).with_context(|| dst.display().to_string())?;
+        let changed = platform::with_parents(check.iter().map(|(p, _)| p.as_path()));
+        platform::sync_paths(dst, &changed).with_context(|| dst.display().to_string())?;
         verify(&check)?;
     }
     Ok(written)
@@ -641,7 +642,7 @@ pub(crate) fn copy_kit_tar(
         }
     };
     std::fs::rename(&tmp, &dst).with_context(|| dst.display().to_string())?;
-    platform::sync_fs(archive)?;
+    platform::sync_paths(archive, &[dst.clone(), archive.to_path_buf()])?;
     verify(&[(dst, h)])?;
     plain_dirs(&[&archive.join("kit")])?;
     retire(&archive.join("kit"), &archive.join(".kit-old"))

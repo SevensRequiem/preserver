@@ -352,48 +352,23 @@ pub(crate) fn disk_free(path: &Path) -> io::Result<(u64, u64)> {
     Ok((avail, total))
 }
 
-/// The closest Windows has to `syncfs`. First the volume itself (`FlushFileBuffers` on the volume
-/// flushes everything on it, as syncfs does), which Windows allows only to an administrator, and
-/// sometimes on removable media. Otherwise every regular file under `path` (or `path` itself) is
-/// flushed, data and metadata, and then each directory where the filesystem accepts that. That
-/// covers what the callers wrote under `path`, but not a rename's old parent outside it, and a
-/// read-only file (which cannot be opened for writing) is left out. It costs one open and one
-/// device flush per file, so a large tree takes a while.
+/// The closest Windows has to `syncfs` for a tree the caller wrote (a stage, the kit, a git
+/// directory): the whole volume when `flush_whole` can, else every regular file under `path`
+/// (or `path` itself), data and metadata, then each directory. A read-only file (which cannot
+/// be opened for writing) is left out, and links and junctions are not followed. Without the
+/// volume flush it costs one open and one device flush per file, so a caller whose changes sit
+/// in a large tree (a copy target, an in-place mirror) lists them for `sync_paths` instead.
 pub(crate) fn sync_fs(path: &Path) -> io::Result<()> {
-    match flush_volume(path) {
-        Ok(()) => return Ok(()),
-        Err(e) => tracing::debug!(
-            "flush the volume of {}: {e}; flushing file by file",
-            path.display()
-        ),
+    if flush_whole(path) {
+        return Ok(());
     }
-    let flush = |p: &Path, dir: bool| -> io::Result<()> {
-        let flags = FILE_FLAG_OPEN_REPARSE_POINT | if dir { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
-        OpenOptions::new()
-            .write(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-            .custom_flags(flags)
-            .open(p)?
-            .sync_all()
-    };
-    let file = |p: &Path| match flush(p, false) {
-        Err(e)
-            if e.kind() == io::ErrorKind::PermissionDenied
-                && std::fs::symlink_metadata(p).is_ok_and(|m| m.permissions().readonly()) =>
-        {
-            tracing::debug!("not flushed, read-only: {}", p.display());
-            Ok(())
-        }
-        r => r,
-    };
     let meta = std::fs::symlink_metadata(path)?;
     if meta.is_file() {
-        return file(path);
+        return flush_file(path);
     }
     if !meta.is_dir() {
         return Ok(());
     }
-    // A link or junction is not followed: what it points at is not the caller's to flush.
     let mut dirs = vec![path.to_path_buf()];
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(&dir)? {
@@ -402,18 +377,101 @@ pub(crate) fn sync_fs(path: &Path) -> io::Result<()> {
             if kind.is_dir() {
                 dirs.push(entry.path());
             } else if kind.is_file() {
-                file(&entry.path())?;
+                flush_file(&entry.path())?;
             }
         }
-        if let Err(e) = flush(&dir, true) {
-            tracing::debug!("directory flush of {}: {e}", dir.display());
+        flush_dir(&dir);
+    }
+    Ok(())
+}
+
+/// The listed files and directories, each itself (a directory is not walked): the whole volume
+/// when `flush_whole` can, else one flush per path, so the work is what the caller changed. A
+/// path that is gone was deleted and has nothing left to flush.
+pub(crate) fn sync_paths(root: &Path, changed: &[PathBuf]) -> io::Result<()> {
+    if flush_whole(root) {
+        return Ok(());
+    }
+    for p in changed {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.is_file() => flush_file(p)?,
+            Ok(m) if m.is_dir() => flush_dir(p),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(())
 }
 
-fn flush_volume(path: &Path) -> io::Result<()> {
-    let root = wide(volume_root(path)?.as_os_str());
+/// The entries of `dir`, after renames into or out of it.
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    sync_paths(dir, &[dir.to_path_buf()])
+}
+
+/// Flushes everything on the volume holding `path` in one call when Windows allows it, and says
+/// whether it did. First `FlushFileBuffers` on the volume handle, which needs an administrator.
+/// Then, on FAT only, the root directory: fastfat answers a flush of its root directory with a
+/// flush of the volume (`FatCommonFlushBuffers` in Microsoft's fastfat source), and a FAT root
+/// has no ACL to refuse a user write access. exFAT and NTFS are not assumed to do the same.
+fn flush_whole(path: &Path) -> bool {
+    let root = match volume_root(path) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::debug!("volume of {}: {e}", path.display());
+            return false;
+        }
+    };
+    match flush_volume(&root) {
+        Ok(()) => return true,
+        Err(e) => tracing::debug!("flush the volume at {}: {e}", root.display()),
+    }
+    if !volume_info(&root).is_ok_and(|(_, fs, _)| drives::fs_name(&fs) == "vfat") {
+        return false;
+    }
+    match flush_one(&root, true) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::debug!("flush the FAT root {}: {e}", root.display());
+            false
+        }
+    }
+}
+
+fn flush_one(p: &Path, dir: bool) -> io::Result<()> {
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT | if dir { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
+    OpenOptions::new()
+        .write(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(flags)
+        .open(p)?
+        .sync_all()
+}
+
+fn flush_file(p: &Path) -> io::Result<()> {
+    match flush_one(p, false) {
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                && std::fs::symlink_metadata(p).is_ok_and(|m| m.permissions().readonly()) =>
+        {
+            tracing::debug!("not flushed, read-only: {}", p.display());
+            Ok(())
+        }
+        r => r,
+    }
+}
+
+/// Best effort: not every filesystem accepts a flush of a directory handle, so a refusal is
+/// logged and the caller goes on.
+fn flush_dir(p: &Path) {
+    if let Err(e) = flush_one(p, true) {
+        tracing::debug!("directory flush of {}: {e}", p.display());
+    }
+}
+
+/// `root` is a mount point ending in `\`, as `volume_root` returns it.
+fn flush_volume(root: &Path) -> io::Result<()> {
+    let root = wide(root.as_os_str());
     let mut name = [0u16; NAME_LEN];
     // SAFETY: `root` is a NUL-terminated mount point ending in `\`; `name` is writable for the
     // length passed, which fits a volume GUID path.

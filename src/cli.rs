@@ -194,7 +194,8 @@ fn drives(paths: &Paths, cfg: &Config) -> Result<()> {
     let filesystems = platform::list_filesystems().context("udisks2")?;
     println!("filesystems udisks2 sees (removable, primary or registered):");
     for f in filesystems {
-        let known = cfg.primary_uuid.matches(&f.id) || registered.iter().any(|d| d.id == f.id);
+        let known = platform::id_matches(&cfg.primary_uuid, &f.id)
+            || registered.iter().any(|d| d.id == f.id);
         if !f.removable && !known {
             continue;
         }

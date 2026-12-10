@@ -492,7 +492,18 @@ fn roll(tree: &Path, j: &Journal, exch: bool, tick: Tick) -> Result<()> {
         fs::rename(&staged_live, &live).with_context(|| live.display().to_string())?;
         platform::sync_dir(&book(tree))?;
     }
-    platform::sync_fs(tree).with_context(|| tree.display().to_string())?;
+    // What the swap renamed: each step's path and the directory holding it, the ancestors moved
+    // aside, and live.tsv's directory. The staged contents were flushed before the journal.
+    let mut moved: Vec<PathBuf> = j.steps.iter().map(|s| rel_path(tree, &s.path)).collect();
+    moved.extend(
+        j.steps
+            .iter()
+            .flat_map(|s| &s.replace)
+            .map(|a| rel_path(tree, a)),
+    );
+    let mut changed = platform::with_parents(moved.iter().map(PathBuf::as_path));
+    changed.push(book(tree));
+    platform::sync_paths(tree, &changed).with_context(|| tree.display().to_string())?;
     let tsv = read_tsv(&live)?;
     if tsv.torn
         || tsv.header.map(|h| h.generation).as_ref() != Some(&j.generation)
@@ -923,6 +934,9 @@ struct Want {
     /// directory, a file where a directory goes): the file lands in the stage's `incoming/`
     /// and is swapped in with the metadata.
     incoming: bool,
+    /// This generation writes the file at `dest`: it is not the previous live.tsv's, or a
+    /// fetch landed it. Only these need flushing before the swap.
+    lands: bool,
     have: Have,
 }
 
@@ -1170,6 +1184,18 @@ impl Gen {
         }
     }
 
+    /// The files this generation wrote into the live tree, with their directories: the
+    /// `sync_paths` list before the swap. Incoming files are in the stage.
+    fn landed(&self) -> Vec<PathBuf> {
+        let files: Vec<PathBuf> = self
+            .want
+            .iter()
+            .filter(|w| w.lands && !w.incoming)
+            .map(|w| self.dest(w))
+            .collect();
+        platform::with_parents(files.iter().map(PathBuf::as_path))
+    }
+
     fn whole(&self) -> Whole {
         let (files, bytes, files_done, bytes_done) = self.totals;
         Whole {
@@ -1236,6 +1262,7 @@ impl Gen {
         for &w in ok.iter().filter_map(|i| out.get(*i)) {
             let w = &mut self.want[w];
             w.have = Have::Yes;
+            w.lands = true;
             line_of(&mut lines, &w.entry);
             self.totals.2 += 1;
             self.totals.3 += w.entry.size;
@@ -1394,10 +1421,13 @@ impl Gen {
             let mut w = Want {
                 entry,
                 incoming,
+                lands: old.is_none(),
                 have: Have::No,
             };
             let dest = self.dest(&w);
             let known = done.contains(&w.entry);
+            // done.tsv goes at each commit, so a line in it is a fetch of this generation.
+            w.lands |= known;
             w.have = match fs::symlink_metadata(&dest) {
                 Ok(m) if m.is_file() && m.len() == w.entry.size => {
                     if (old.is_some() && !incoming) || known {
@@ -1639,7 +1669,11 @@ impl Gen {
             anchor_ts: self.anchor.ts.clone(),
         };
         write_tsv(&stage.join("live.tsv"), Some(&header), &entries)?;
-        platform::sync_fs(&self.tree).with_context(|| self.tree.display().to_string())?;
+        // The stage, and the files this generation landed in the live tree, must be on the disk
+        // before the journal names them; the rest of the tree is the previous generation's.
+        platform::sync_fs(&stage).with_context(|| stage.display().to_string())?;
+        platform::sync_paths(&self.tree, &self.landed())
+            .with_context(|| self.tree.display().to_string())?;
         if steps.is_empty() {
             remove_any(&stage)?;
         } else {
@@ -2308,6 +2342,37 @@ mod tests {
             snapshot(&book(tree)).into_keys().collect::<Vec<_>>(),
             ["live.tsv"]
         );
+    }
+
+    /// Windows flushes path by path, so the list before the swap must hold what this generation
+    /// wrote into the live tree and not the files it kept.
+    #[test]
+    fn only_landed_files_are_flushed_before_the_swap() {
+        let tmp = TempDir::new();
+        let tree = &tmp.path().join("tree");
+        let mut up = Up::default();
+        let a = up.publish(&AB, "1");
+        assert_eq!(drive(tree, a, &mut up), End::Committed);
+        let b = up.publish(&[AB[0], ("pool/b/c", b"xy"), ("pool/d/e", b"e")], "2");
+        let mut g = begin(tree, BASE, b).unwrap();
+        let mut ok = Vec::new();
+        loop {
+            match g.next(&ok, &mut test_walk, u64::MAX, "ext4").unwrap() {
+                Next::Batch(p) => {
+                    ok = up.serve(&p);
+                    assert_eq!(ok.len(), p.fetches.len());
+                }
+                Next::Ready => break,
+                Next::OverBudget { .. } => unreachable!(),
+            }
+        }
+        let want: Vec<PathBuf> = ["pool/d", "pool/d/e"]
+            .iter()
+            .map(|p| rel_path(tree, p))
+            .collect();
+        assert_eq!(g.landed(), want);
+        g.commit().unwrap();
+        assert_eq!(visible(tree)["pool/d/e"], b"e");
     }
 
     #[test]
