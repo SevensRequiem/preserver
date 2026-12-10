@@ -37,26 +37,142 @@ rundir() {
 	run=$(mktemp -d "$base/preserver/kit-run.XXXXXX")
 }
 
-# listed REL: the hash the kit's SHA256SUMS gives for REL, empty when it lists none.
+# listed REL [SUMS]: the hash SUMS (the kit's SHA256SUMS by default) gives for REL, empty when
+# it lists none.
 listed() {
-	awk -v f="$1" 'substr($0, 65, 2) == "  " && substr($0, 67) == f { print substr($0, 1, 64); exit }' "$kit/SHA256SUMS"
+	awk -v f="$1" 'substr($0, 65, 2) == "  " && substr($0, 67) == f { print substr($0, 1, 64); exit }' "${2:-$kit/SHA256SUMS}"
 }
 
-# fetch REL OUT: copies kit/REL to OUT and checks the copy, so what is checked is what runs.
+# fetch REL OUT [DIR]: copies DIR/REL (DIR is the kit by default) to OUT and checks the copy
+# against DIR/SHA256SUMS, so what is checked is what runs.
 fetch() {
-	want=$(listed "$1")
+	base=${3:-$kit}
+	sums_name="the kit's SHA256SUMS"
+	[ "$base" = "$kit" ] || sums_name=$base/SHA256SUMS
+	want=$(listed "$1" "$base/SHA256SUMS")
 	[ -n "$want" ] || {
-		printf '%s\n' "$1: not listed in $kit/SHA256SUMS" >&2
+		printf '%s\n' "$1: not listed in $base/SHA256SUMS" >&2
 		return 1
 	}
-	cp -- "$kit/$1" "$2"
+	cp -- "$base/$1" "$2"
 	got=$(sha256sum <"$2")
 	got=${got%% *}
 	if [ "$got" != "$want" ]; then
 		rm -f -- "$2"
-		printf '%s\n' "$1: does not match the kit's SHA256SUMS, refused (damaged or altered drive)" >&2
+		printf '%s\n' "$1: does not match $sums_name, refused (damaged or altered drive)" >&2
 		return 1
 	fi
+}
+
+# unescape: stdin's first line with the \xHH escapes findmnt -r and lsblk -r write decoded.
+unescape() {
+	awk 'NR == 1 {
+	s = $0; out = ""
+	while ((i = index(s, "\\x")) > 0) {
+		hi = index("0123456789abcdef", tolower(substr(s, i + 2, 1))) - 1
+		lo = index("0123456789abcdef", tolower(substr(s, i + 3, 1))) - 1
+		if (hi < 0 || lo < 0) { out = out substr(s, 1, i + 1); s = substr(s, i + 2); continue }
+		out = out substr(s, 1, i - 1) sprintf("%c", hi * 16 + lo)
+		s = substr(s, i + 4)
+	}
+	print out s
+}'
+}
+
+# on_drive: sets $drive to the mount point holding the kit and $archive to its preserver folder,
+# refusing a kit anywhere but <drive>/preserver/kit and paths with control characters, which
+# could not stand in a repo file, a kickstart or a message.
+on_drive() {
+	case $kit in
+	*[[:cntrl:]]*) die "the kit's path holds a control character; refused" ;;
+	esac
+	command -v findmnt >/dev/null 2>&1 || die "findmnt (util-linux) is needed to find the drive"
+	raw=$(findmnt -n -r -o TARGET -T "$kit") || die "findmnt found no mount holding $kit"
+	# findmnt -r writes blanks, backslashes and unprintable bytes as \xHH.
+	case $raw in
+	*[[:cntrl:]]* | *'\x'[01][0-9a-fA-F]* | *'\x7'[fF]*) die "the drive's mount point holds a control character; refused" ;;
+	esac
+	drive=$(printf '%s\n' "$raw" | unescape)
+	archive=${drive%/}/preserver
+	[ "$kit" = "$archive/kit" ] ||
+		die "this kit is at $kit, not in the preserver folder of the drive mounted at $drive; run the kit on the drive that holds the repos"
+}
+
+# drive_field FIELD: findmnt's FIELD (UUID, SOURCE, FSROOT) for the mount holding the kit.
+drive_field() {
+	findmnt -n -r -o "$1" -T "$kit" | unescape
+}
+
+# osval KEY: KEY's value in os-release (under PRESERVER_ETC, which tests set; default /etc).
+osval() {
+	awk -F= -v k="$1" '$1 == k { v = substr($0, length(k) + 2); sub(/^["\047]/, "", v); sub(/["\047]$/, "", v); print v }' "${PRESERVER_ETC:-/etc}/os-release" | tail -n 1
+}
+
+# fedora_repo VERSION ARCH: sets $release and $updates (empty when the drive has none) to the
+# drive's Fedora repos for VERSION and ARCH; returns 1, with $have naming the releases the drive
+# does hold, when it has no such release.
+fedora_repo() {
+	fed=$archive/public/repo-fedora/fedora
+	release=$fed/releases/$1/Everything/$2/os
+	updates=$fed/updates/$1/Everything/$2
+	[ -f "$updates/repodata/repomd.xml" ] || updates=
+	[ -f "$release/repodata/repomd.xml" ] && return 0
+	have=
+	for f in "$fed"/releases/*/Everything/*/os/repodata/repomd.xml; do
+		[ -f "$f" ] || continue
+		r=${f#"$fed"/releases/}
+		v=${r%%/*} r=${r#*/Everything/}
+		have="$have, Fedora $v ${r%%/*}"
+	done
+	have=${have#, }
+	return 1
+}
+
+# url PATH: a file:// URL with every byte but [A-Za-z0-9._~/-] percent-encoded, so neither the
+# ini syntax nor dnf's $variables can read anything into it.
+url() {
+	printf '%s' "$1" | od -An -v -tx1 | awk '
+	BEGIN { for (i = 32; i < 127; i++) { c = sprintf("%c", i); if (c ~ /[A-Za-z0-9._~\/-]/) keep[sprintf("%02x", i)] = c } }
+	{ for (i = 1; i <= NF; i++) out = out (($i in keep) ? keep[$i] : "%" toupper($i)) }
+	END { print "file://" out }'
+}
+
+# as_root SCRIPT WHAT ARGS...: kit/scripts/SCRIPT's root half (--as-root ARGS) as root, through
+# pkexec with a graphical session, else sudo; WHAT says what for.
+as_root() {
+	self=$kit/scripts/$1 what=$2
+	shift 2
+	sh=$(command -v sh)
+	case $sh in
+	/*) ;;
+	*) sh=/bin/sh ;;
+	esac
+	if [ "$(id -u)" = 0 ]; then
+		"$sh" "$self" --as-root "$@"
+	elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v pkexec >/dev/null 2>&1; then
+		echo "asking for root through pkexec to $what"
+		pkexec "$sh" "$self" --as-root "$@"
+	elif command -v sudo >/dev/null 2>&1; then
+		echo "asking for root through sudo to $what"
+		sudo -- "$sh" "$self" --as-root "$@"
+	else
+		die "root is needed to $what: run this from a desktop session (pkexec) or with sudo installed"
+	fi
+}
+
+# host_fedora: sets $ver and $arch to this machine's Fedora release and machine type, refusing
+# anything else.
+host_fedora() {
+	[ -f "${PRESERVER_ETC:-/etc}/os-release" ] || die "${PRESERVER_ETC:-/etc}/os-release is missing: cannot tell which Fedora this is"
+	os=$(osval ID) ver=$(osval VERSION_ID)
+	[ "$os" = fedora ] || die "this machine runs ${os:-an unknown system} (${PRESERVER_ETC:-/etc}/os-release); the drive's repos are Fedora's"
+	case $ver in
+	'' | *[!0-9]*) die "VERSION_ID '$ver' in ${PRESERVER_ETC:-/etc}/os-release is not a Fedora release number" ;;
+	esac
+	arch=$(uname -m)
+	case $arch in
+	'' | *[!a-z0-9_]*) die "unexpected machine type '$arch'" ;;
+	esac
 }
 
 # host_arch: x86_64 or aarch64, as release names spell it.

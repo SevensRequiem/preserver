@@ -52,6 +52,15 @@ const EMBEDDED: &[(&str, &str)] = &[
         "scripts/offline-dnf.sh",
         include_str!("../dist/kit/offline-dnf.sh"),
     ),
+    ("scripts/make-ks.sh", include_str!("../dist/kit/make-ks.sh")),
+    (
+        "scripts/ventoy-stick.sh",
+        include_str!("../dist/kit/ventoy-stick.sh"),
+    ),
+    (
+        "scripts/build-live.sh",
+        include_str!("../dist/kit/build-live.sh"),
+    ),
 ];
 
 /// The `gpgkey` of the offline dnf repo: the Fedora keyring compiled into this binary, never

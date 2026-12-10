@@ -233,12 +233,15 @@ fn assembles_the_layout_with_sums_and_kit_toml_last() {
             "preserver/release/SHA256SUMS",
             "preserver/release/SHA256SUMS.mldsa65",
             "preserver/release/preserver-x86_64-unknown-linux-musl",
+            "scripts/build-live.sh",
             "scripts/common.sh",
             "scripts/install-preserver.sh",
+            "scripts/make-ks.sh",
             "scripts/offline-dnf.sh",
             "scripts/restore-github.sh",
             "scripts/restore.bat",
             "scripts/restore.sh",
+            "scripts/ventoy-stick.sh",
         ]
     );
     assert_sums(&kit);
@@ -1114,6 +1117,9 @@ fn the_dry_run_layout_names_every_file() {
         "README.txt",
         "scripts/restore.sh",
         "scripts/offline-dnf.sh",
+        "scripts/make-ks.sh",
+        "scripts/ventoy-stick.sh",
+        "scripts/build-live.sh",
         FEDORA_KEY,
         AGE,
         "age/sigsum/trust-policy",
