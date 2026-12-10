@@ -487,6 +487,7 @@ fn folders(ui: &mut egui::Ui, d: &mut Draft) {
 mod tests {
     use super::*;
 
+    // UNC-shaped folder paths are absolute on Windows too, where `/d` is not.
     const TEXT: &str = "\
 # mine
 owners = [\"a\", \"b\"]
@@ -494,15 +495,15 @@ primary_uuid = \"0123abcd-2d54\"
 
 [[local]]
 name = \"docs\" # docs
-path = \"/d\"
+path = \"//nas/d\"
 
 [[local]]
 name = \"pics\"
-path = \"/p\"
+path = \"//nas/p\"
 
 [[local]]
 name = \"code\"
-path = \"/c\"
+path = \"//nas/c\"
 
 [schedule]
 personal = \"24:00:00\"
@@ -562,7 +563,7 @@ personal = \"24:00:00\"
         new.local.push(Folder {
             orig: None,
             name: "music".into(),
-            path: "/m".into(),
+            path: "//nas/m".into(),
             origin: String::new(),
         });
         let text = apply_all(TEXT, &edits(&old, &new).unwrap());

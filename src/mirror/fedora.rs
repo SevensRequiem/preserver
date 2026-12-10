@@ -845,6 +845,11 @@ mod tests {
                    ).unwrap();
                }
                xml += "</metadata>";
+               // Win32 strips a trailing dot, so `valid_path` refuses such a component there.
+               if cfg!(windows) && rows.iter().any(|(n, ..)| n.split('/').any(|c| c.ends_with('.'))) {
+                   proptest::prop_assert!(primary(xml.as_bytes()).is_err());
+                   return Ok(());
+               }
                let want: Vec<Entry> = rows
                    .into_iter()
                    .map(|(n, size, sum)| Entry {

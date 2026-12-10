@@ -242,8 +242,9 @@ mod tests {
 
         let a = drive_rule("0123-ABCD", "");
         let b = drive_rule("0123-ABCD", "backup/one");
+        // UNC-shaped: absolute on Windows too, where `/srv/copy` is not.
         let dir_target = Target::Dir {
-            path: "/srv/copy".into(),
+            path: "//nas/srv/copy".into(),
         };
         let c = Rule {
             id: rule_id(&dir_target),

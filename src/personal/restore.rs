@@ -49,7 +49,8 @@ pub(crate) fn restore_bundle(identities: &Identities, file: &Path, dir: &Path) -
     platform::private_dir_new(&scratch).with_context(|| scratch.display().to_string())?;
     let result = (|| {
         // Absolute, because the fetch below runs in `dir` and would resolve a relative path there.
-        let tmp = std::fs::canonicalize(&scratch)
+        // Not `canonicalize`: on Windows that gives a `\\?\C:\...` path, which git cannot open.
+        let tmp = std::path::absolute(&scratch)
             .with_context(|| scratch.display().to_string())?
             .join("repo.bundle");
         let sealed = std::fs::File::open(file).with_context(|| file.display().to_string())?;
