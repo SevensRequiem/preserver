@@ -1075,7 +1075,7 @@ fn restore_bat_never_takes_the_gui_for_the_cli() {
         .collect();
     assert_eq!(pats.len(), 1, "{pats:?}");
     for arch in ["x86_64", "aarch64"] {
-        let takes = |name: &str| pats.iter().any(|p| glob(&p.replace("%%a", arch), name));
+        let takes = |name: &str| pats.iter().any(|p| glob(&p.replace("%~1", arch), name));
         assert!(
             takes(&format!("preserver-{arch}-pc-windows-msvc.exe")),
             "{pats:?}"
@@ -1211,6 +1211,60 @@ fn restore_bat_never_reparses_a_path() {
             let single = part.replace("%%", "\u{0}");
             for p in paths {
                 assert!(!single.contains(p), "{p} is parsed twice: {l}");
+            }
+        }
+    }
+    assert!(seen >= 8, "{seen}");
+}
+
+// cmd expands percent signs in a whole for command before it runs, then scans the body again
+// for loop variables on every pass: a path expanded into a body (a nested for's in () set
+// included, which is the outer body) loses a %n or %~nn it holds to the loop value. A path may
+// only stand in the in () set of a for that is not itself inside a body.
+#[test]
+fn restore_bat_keeps_paths_out_of_for_bodies() {
+    let (_, bat) = EMBEDDED
+        .iter()
+        .find(|(rel, _)| *rel == "scripts/restore.bat")
+        .unwrap();
+    let paths = [
+        "%RUN%",
+        "%KIT%",
+        "%FILE%",
+        "%DEST%",
+        "%D%",
+        "%ID%",
+        "%OUT%",
+        "%LOCALAPPDATA%",
+        "%PRESERVER_KIT",
+        "%~f",
+        "%~d",
+        "%~p",
+    ];
+    let lines: Vec<&str> = bat
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with("rem"))
+        .collect();
+    let mut seen = 0;
+    for (i, l) in lines.iter().enumerate() {
+        let Some(at) = l
+            .match_indices("for ")
+            .map(|(at, _)| at)
+            .find(|&at| matches!(l.as_bytes().get(at + 4), Some(b'%' | b'/')))
+        else {
+            continue;
+        };
+        let (_, first) = l[at..].split_once(" do ").expect("a for without do");
+        let mut body = vec![first];
+        if first.ends_with('(') {
+            body.extend(lines[i + 1..].iter().take_while(|l| **l != ")"));
+        }
+        seen += 1;
+        for part in body {
+            let single = part.replace("%%", "\u{0}");
+            for p in paths {
+                assert!(!single.contains(p), "{p} is expanded into a for body: {l}");
             }
         }
     }

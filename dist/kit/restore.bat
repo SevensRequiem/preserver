@@ -20,7 +20,9 @@ rem changed. Paths travel in variables that the called code reads, and the copy'
 rem written %%PRESERVER_KIT_RUN%%, expanded only in call's second pass, after the doubling. For the
 rem same reason a for /f command names RUN as %%RUN%%: its cmd /c expands percent signs again.
 rem The kit names a call line does carry can only fail their SHA256SUMS lookup when call changes
-rem them.
+rem them. A for body is scanned for loop variables after percent signs were expanded into it, so
+rem a %n in a path there would become the loop value: paths stand only in the in () set of a for
+rem that is not inside another for's body, and a body sets the loop value alone.
 setlocal EnableExtensions DisableDelayedExpansion
 if defined PRESERVER_KIT_RUN if /i "%~dp0"=="%PRESERVER_KIT_RUN%\" goto copied
 if "%~2"=="" (
@@ -86,11 +88,8 @@ set "BIN="
 call :try "preserver/release/preserver-x86_64-pc-windows-msvc.exe"
 rem The arch is spelled out: preserver-*-pc-windows-* also matches preserver-gui-*, a window
 rem that ignores its arguments. Windows on ARM runs x86_64 builds too.
-set "ARCHS=x86_64"
-if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" set "ARCHS=aarch64 x86_64"
-for %%a in (%ARCHS%) do for %%h in ("%KIT%\preserver\host\preserver-%%a-pc-windows-*.exe") do (
-  if not defined BIN call :try "preserver/host/%%~nxh"
-)
+if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" call :hosts aarch64
+call :hosts x86_64
 if defined BIN (
   echo using the kit's %BIN%
   "%RUN%\preserver.exe" restore -- "%FILE%" "%DEST%"
@@ -127,7 +126,8 @@ if not exist "%DEST%" mkdir "%DEST%" || (
   set "RC=1"
   goto cleanup
 )
-for %%n in ("%FILE%") do set "OUT=%DEST%\%%~nn"
+for %%n in ("%FILE%") do set "BASE=%%~nn"
+set "OUT=%DEST%\%BASE%"
 echo age asks for the restore password of "%ID%"
 "%RUN%\age\age.exe" -d -i "%ID%" -o "%OUT%" -- "%FILE%" || (
   set "RC=1"
@@ -154,6 +154,12 @@ call :fetch "%~1" preserver.exe || exit /b 1
   exit /b 1
 )
 set "BIN=%~1"
+exit /b 0
+
+rem hosts ARCH: tries the kit's host builds for ARCH. A subroutine, so that KIT stands in the
+rem in () set of a for that is not inside another for's body.
+:hosts
+for %%h in ("%KIT%\preserver\host\preserver-%~1-pc-windows-*.exe") do if not defined BIN call :try "preserver/host/%%~nxh"
 exit /b 0
 
 rem fetch REL NAME: copies kit\REL to RUN\NAME and checks the copy against the run dir's copy of
