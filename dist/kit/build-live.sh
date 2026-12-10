@@ -109,7 +109,9 @@ flock -n -E 75 9 || case $? in
 75) die "another build-live is building into $builds; wait for it to end" ;;
 *) die "cannot lock $builds" ;;
 esac
-[ ! -e "$iso" ] && [ ! -h "$iso" ] || die "$iso already exists; move it aside to build another today"
+if [ -e "$iso" ] || [ -h "$iso" ]; then
+	die "$iso already exists; move it aside to build another today"
+fi
 
 # What goes into the image, checked against the kit's SHA256SUMS: the Fedora keys and the
 # release preserver for this machine, else the host build.

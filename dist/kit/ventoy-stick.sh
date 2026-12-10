@@ -160,7 +160,8 @@ fi
 # and size shown for confirmation, so the root half erases only the disk that was shown.
 type=$(lsblk -dn -o TYPE -- "$dev") || die "lsblk does not know $dev"
 [ "$type" = disk ] || die "$dev is a $type, not a whole disk; give the disk itself, such as /dev/sdb"
-src=$(drive_field SOURCE) && [ -n "$src" ] || die "findmnt cannot tell which device holds the drive at $drive"
+src=$(drive_field SOURCE) || src=
+[ -n "$src" ] || die "findmnt cannot tell which device holds the drive at $drive"
 tree=$(lsblk -nr -o PATH -- "$dev") || die "lsblk cannot read $dev"
 printf '%s\n' "$tree" | grep -qxF -- "$src" && die "$dev holds this preserver drive ($src); pick another disk"
 m=$(busy "$dev") || die "lsblk cannot read $dev"
