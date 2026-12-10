@@ -954,11 +954,18 @@ grep -q '<id>core</id>' "$3" || exit 65
 ls "$5/Packages" >__T__/createrepo.pkgs
 mkdir -p "$5/repodata" && echo repomd >"$5/repodata/repomd.xml"
 CREATEREPO
-# FAKE_DF: the KiB df reports free.
+# FAKE_DF: the KiB df reports free, one word per call of a run, the last one for every later call;
+# each call's path goes to $t/df.paths.
 sed "s|__T__|$t|g" >"$fakes/df" <<'DF'
 #!/bin/sh
 [ -n "${FAKE_DF:-}" ] || exec __T__/base/df "$@"
-printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfake 1 1 %s 100%% /\n' "$FAKE_DF"
+[ "$1 $2" = "-Pk --" ] && [ $# -eq 3 ] || exit 64
+printf '%s\n' "$3" >>__T__/df.paths
+n=$(($(wc -l <__T__/df.paths)))
+set -- $FAKE_DF
+[ "$n" -le $# ] || n=$#
+eval "k=\${$n}"
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\nfake 1 1 %s 100%% /\n' "$k"
 DF
 sed "s|__T__|$t|g" >"$fakes/livemedia-creator" <<'LMC'
 #!/bin/sh
@@ -1040,7 +1047,8 @@ pkgs "$mnt"
 live="$mnt/preserver/builds/live-$(date -u +%Y-%m-%d).iso"
 bl() {
 	: >"$ROOTLOG"
-	rm -f "$t/order" "$t/live-dnf.args" "$t/createrepo.pkgs" "$t/last.ks"
+	rm -f "$t/order" "$t/live-dnf.args" "$t/createrepo.pkgs" "$t/last.ks" "$t/df.paths"
+	: >"$t/udisks.log"
 	PATH=$fakes:$base "$t/base/sh" "$FAKE_MNT/preserver/kit/scripts/build-live.sh" "$@" >"$t/out" 2>&1
 }
 
@@ -1074,6 +1082,9 @@ grep -A1 -x -- --resultdir "$t/lmc.args" | grep -qx "${runroot%scripts/}lmc/out"
 grep -q "^2 packages checked against the Fedora keys$" "$t/post.out" || fail "packages not checked: $(cat "$t/post.out")"
 cmp -s "$t/sysroot/usr/local/bin/preserver" "$mnt/preserver/kit/preserver/release/preserver-$arch-unknown-linux-musl" || fail "preserver not in the image"
 (cd "$t/sysroot/usr/local/share/preserver/kit" && sha256sum -c --quiet SHA256SUMS) || fail "kit not in the image"
+# The copy on the drive is written out before it takes the ISO's name, and the rename after.
+[ "$(sed 's|/\.live-[A-Za-z0-9]*$|/.live-X|' "$t/udisks.log")" = "$(printf 'sync -f -- %s\nsync -f -- %s' "$mnt/preserver/builds/.live-X" "$mnt/preserver/builds")" ] ||
+	fail "the ISO was not written out around its rename: $(cat "$t/udisks.log")"
 clean_run build-live
 ok "build-live runs livemedia-creator once through sudo, checks every package, puts preserver and the kit in, and moves the ISO to builds/"
 
@@ -1223,11 +1234,58 @@ echo hdr:H1 >"$b"
 ok "an unsigned package or one signed by another key is refused before root, before createrepo_c"
 # 64 KiB of padding, so du counts the package as more than nothing on any filesystem.
 printf 'hdr:H1\n%065536d\n' 0 >"$b"
-FAKE_DF=0 refused_early "a full run dir" "the image's 2 packages need 1 MiB in $XDG_CACHE_HOME/preserver/kit-run."
-grep -q "and its filesystem has 0 MiB free; refused" "$t/out" && [ "$(order)" = download ] ||
+FAKE_DF=0 refused_early "a full run dir" "the image's 2 packages need more than the 0 MiB free in $XDG_CACHE_HOME/preserver/kit-run."
+grep -q "kit-run\.[A-Za-z0-9]*; refused$" "$t/out" && [ "$(order)" = download ] ||
 	fail "space: $(order) $(cat "$t/out")"
 echo hdr:H1 >"$b"
 ok "the summed package sizes are held to the run dir's free space before anything is copied"
+# A sparse package near 2^63 bytes: its KiB, rounded up as (s + 1023) / 1024, wrapped the sum
+# negative and passed the check, and head -c then wrote zeros into the run dir until it filled.
+# Only filesystems with 2^63-byte files (tmpfs, btrfs, XFS) can hold one.
+if truncate -s 9223372036854775000 "$b" 2>/dev/null; then
+	refused_early "a sparse package near 2^63 bytes" "the image's 2 packages need more than the"
+	[ "$(order)" = download ] || fail "sparse: $(order)"
+	ok "a package length near 2^63 does not wrap the room check"
+else
+	echo "skip: $t holds no file near 2^63 bytes"
+fi
+echo hdr:H1 >"$b"
+
+# not_built WHAT TEXT: the run stops after the packages were checked and indexed but before root,
+# with TEXT said, no ISO and no work dir on the drive.
+not_built() {
+	bl && fail "built with $1"
+	grep -qF "$2" "$t/out" && no_root "$1" && [ "$(order)" = "download check createrepo" ] && [ ! -e "$live" ] &&
+		[ -z "$(find "$mnt/preserver/builds" -name '.live-*' 2>/dev/null)" ] || fail "$1: $(order) $(cat "$t/out")"
+	clean_run "$1"
+}
+rd="$XDG_CACHE_HOME/preserver/kit-run."
+FAKE_DF="1000000 0" not_built "no room for the ISO in the run dir" "the ISO is built in $rd"
+grep -q "takes about their 1 MiB, and that filesystem has 0 MiB left; refused$" "$t/out" &&
+	[ "$(sed -n 2p "$t/df.paths")" = "$(sed -n 1p "$t/df.paths")" ] && case $(sed -n 2p "$t/df.paths") in "$rd"*) ;; *) false ;; esac ||
+	fail "run dir ISO room: $(cat "$t/df.paths") $(cat "$t/out")"
+FAKE_DF="1000000 1000000 0" not_built "no room for the ISO on the drive" "the ISO goes to $mnt/preserver/builds and takes about its packages' 1 MiB, and the drive has 0 MiB free; refused"
+[ "$(sed -n 3p "$t/df.paths")" = "$mnt/preserver/builds" ] || fail "drive ISO room: $(cat "$t/df.paths")"
+ok "room for the ISO, its packages' size, is checked in the run dir beside the copies and on the drive before root"
+
+# kept_iso WHAT TEXT: livemedia-creator ran but the drive did not take its ISO: TEXT is said, and
+# the ISO is kept in the user's cache, outside the run dir, under the name it would have had.
+kept_iso() {
+	bl && fail "built with $1"
+	[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -qF "$2" "$t/out" && [ ! -e "$live" ] &&
+		[ -z "$(find "$mnt/preserver/builds" -name '.live-*')" ] || fail "$1: $(cat "$t/out")"
+	local k
+	k=$(sed -n "s|.*The ISO is kept in \($XDG_CACHE_HOME/preserver/live-[A-Za-z0-9]*/${live##*/}\); move it to $mnt/preserver/builds once there is room$|\1|p" "$t/out")
+	[ -n "$k" ] && [ "$(cat "$k")" = iso ] || fail "$1: ISO not kept: $(cat "$t/out")"
+	rm -r "${k%/*}"
+	clean_run "$1"
+}
+FAKE_DF="1000000 1000000 1000000 0" kept_iso "a drive filled during the build" "the ISO takes 1 MiB, and the drive has 0 MiB free in $mnt/preserver/builds."
+[ "$(sed -n 4p "$t/df.paths")" = "$mnt/preserver/builds" ] && [ ! -s "$t/udisks.log" ] || fail "drive room after the build: $(cat "$t/df.paths")"
+touch "$t/sync-fail"
+kept_iso "a drive that fails write-back" "writing the ISO to $live failed."
+rm "$t/sync-fail"
+ok "an ISO the drive has no room for or fails to write is kept in the user's cache and named"
 for u in 'file:///etc/passwd' "$fed/releases/45/Everything/$arch/os/Packages/b/../../../../../../etc/x.rpm" \
 	"$fed/releases/45/Everything/$arch/os/repodata/x.rpm" "$fed/releases/45/Everything/$arch/os/Packages/b/a%2Fb.rpm"; do
 	FAKE_DNF_EXTRA=$u refused_early "dnf naming $u" "which is not a package in the drive's Fedora repos; refused"

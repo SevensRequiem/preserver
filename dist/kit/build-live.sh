@@ -4,9 +4,10 @@
 # The installer checks no signatures and runs every package's scriptlets as root on this machine,
 # so before root is asked the packages the image needs are copied off the drive into the run
 # directory, each checked against the Fedora keys in kit/offline/keys/fedora.gpg, and the checked
-# copies become the only repo the kickstart names. The ISO is built in the run directory, so its
-# filesystem needs room for it, then copied to <drive>/preserver/builds/live-<date>.iso, which
-# copies to other drives leave out.
+# copies become the only repo the kickstart names. The ISO is built in the run directory, then
+# copied to <drive>/preserver/builds/live-<date>.iso, which copies to other drives leave out; both
+# filesystems are checked for room for it before root is asked, and an ISO the drive does not take
+# is kept under ~/.cache/preserver.
 # Needs Fedora with the drive's release, and the packages lorax, lorax-lmc-novirt, pykickstart and
 # createrepo_c. Run it as: sh kit/scripts/build-live.sh
 set -eu
@@ -264,21 +265,28 @@ $0 == "" { next }
 }' "$run/live.urls" >"$run/live.list" || exit 1
 [ -s "$run/live.list" ] || die "dnf named no packages for the image"
 
+# free_kib PATH: sets free to the KiB df reports free on PATH's filesystem.
+free_kib() {
+	free=$(df -Pk -- "$1" | awk 'NR == 2 { print $4 }')
+	case $free in '' | *[!0-9]*) die "df gave no free space for $1" ;; esac
+}
 # Room for the copies, before any is made: the drive's files' lengths, against what the run dir's
 # filesystem has free (KiB). Each copy takes at most the length measured here, so a file that
-# grows or is swapped after this pass cannot write past the room checked.
-need=0 n=0
+# grows or is swapped after this pass cannot write past the room checked. A length is rounded up
+# as s / 1024 + 1, never s + 1023, which wraps negative for a (sparse) file near 2^63 bytes, and
+# the sum is held to free after every file, so it stays below free plus one file and cannot wrap.
+free_kib "$run"
+n=$(($(wc -l <"$run/live.list")))
+need=0
 while read -r r rel; do
 	if [ "$r" = release ]; then f=$release/$rel; else f=$updates/$rel; fi
 	if [ -h "$f" ] || [ ! -f "$f" ]; then die "$f is not a regular file; refused"; fi
 	s=$(($(wc -c <"$f")))
 	printf '%s %s %s\n' "$r" "$s" "$rel" >>"$run/live.sized"
-	need=$((need + (s + 1023) / 1024)) n=$((n + 1))
+	need=$((need + s / 1024 + 1))
+	[ "$need" -le "$free" ] ||
+		die "the image's $n packages need more than the $((free / 1024)) MiB free in $run; refused"
 done <"$run/live.list"
-free=$(df -Pk -- "$run" | awk 'NR == 2 { print $4 }')
-case $free in '' | *[!0-9]*) die "df gave no free space for $run" ;; esac
-[ "$free" -ge "$need" ] ||
-	die "the image's $n packages need $((need / 1024 + 1)) MiB in $run, and its filesystem has $((free / 1024)) MiB free; refused"
 echo "copying the image's $n packages ($((need / 1024 + 1)) MiB) off the drive to check them"
 while read -r r s rel; do
 	if [ "$r" = release ]; then f=$release/$rel; else f=$updates/$rel; fi
@@ -303,7 +311,17 @@ createrepo_c --quiet --groupfile "$run/comps.xml" -- "$run/live" >"$run/createre
 	die "createrepo_c could not index the checked packages:
 $(tail -n 5 -- "$run/createrepo.log")"
 
+# Room for the ISO, before root is asked: livemedia-creator writes it into the run dir, beside the
+# checked copies, and it is then copied to builds/ on the drive. Its packages' size stands in for
+# it (the image is their installed files, squashed), an estimate, not a bound: the drive is held to
+# the real ISO again before the copy, and the ISO outlives a failed copy (keep_iso).
+free_kib "$run"
+[ "$free" -ge "$need" ] ||
+	die "the ISO is built in $run beside the checked packages and takes about their $((need / 1024 + 1)) MiB, and that filesystem has $((free / 1024)) MiB left; refused"
 mkdir -p -- "$builds"
+free_kib "$builds"
+[ "$free" -ge "$need" ] ||
+	die "the ISO goes to $builds and takes about its packages' $((need / 1024 + 1)) MiB, and the drive has $((free / 1024)) MiB free; refused"
 lw=$run/lmc
 mkdir -- "$lw"
 {
@@ -420,12 +438,25 @@ if [ -h "$lw/out/live.iso" ] || [ ! -f "$lw/out/live.iso" ] || [ ! -s "$lw/out/l
 	keep_logs
 	die "livemedia-creator ended without an ISO; its logs are in $work"
 fi
-# Copied into a folder of its own on the drive, then renamed into place, so a partial copy never
-# carries the ISO's name.
-work=$(mktemp -d "$builds/.live-XXXXXX") || die "cannot make a folder in $builds for the ISO"
-if ! cp -- "$lw/out/live.iso" "$work/live.iso" || ! mv -- "$work/live.iso" "$iso"; then
+# keep_iso WHY: the drive did not take the ISO. It is moved out of the run dir, which goes when the
+# script ends, into a folder of its own beside it (same filesystem, so a rename), and said.
+keep_iso() {
+	kept=$(mktemp -d "${run%/*}/live-XXXXXX") && mv -- "$lw/out/live.iso" "$kept/${iso##*/}" ||
+		die "$1, and the ISO could not be kept out of the run directory, which goes now"
+	die "$1. The ISO is kept in $kept/${iso##*/}; move it to $builds once there is room"
+}
+isz=$(($(wc -c <"$lw/out/live.iso")))
+free_kib "$builds"
+[ "$free" -gt $((isz / 1024)) ] ||
+	keep_iso "the ISO takes $((isz / 1048576 + 1)) MiB, and the drive has $((free / 1024)) MiB free in $builds"
+# Copied into a folder of its own on the drive, written out (sync -f reports write-back errors),
+# then renamed into place and the rename written out, so a partial copy never carries the ISO's
+# name, also across a crash or a pulled drive.
+work=$(mktemp -d "$builds/.live-XXXXXX") || keep_iso "cannot make a folder in $builds for the ISO"
+if ! cp -- "$lw/out/live.iso" "$work/live.iso" || ! sync -f -- "$work" || ! mv -- "$work/live.iso" "$iso" ||
+	! sync -f -- "$builds"; then
 	rm -rf -- "$work"
-	die "cannot copy the ISO to $iso"
+	keep_iso "writing the ISO to $iso failed"
 fi
 rm -rf -- "$work"
 cat <<EOF
