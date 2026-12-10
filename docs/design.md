@@ -19,7 +19,7 @@ Crate versions and features were checked on crates.io. Dependency counts come fr
 | Hash midstate | **Persist it** at 64 MiB / 60 s checkpoints | Re-hashing a 30 GB partial on a USB HDD costs minutes on every resume |
 | Tray | `ksni` on Linux, raw `windows-sys` `Shell_NotifyIconW` on Windows | tray-icon is 92 deps on Linux, wraps ksni anyway, and wants an event-loop crate |
 | Windows scheduling | exec `schtasks.exe /Create /XML` with a generated task XML | No `windows` COM crate. Fixed system binary, no user data in args |
-| Drive events | udisks2 `InterfacesAdded` over zbus. Windows: `CM_Register_Notification` (needs no window) | Message-only windows don't get `WM_DEVICECHANGE` broadcasts |
+| Drive events | udisks2 `InterfacesAdded` over zbus. Windows: a 3 s poll of the mount manager's volume names and paths, diffed | Message-only windows don't get `WM_DEVICECHANGE` broadcasts, and `CM_Register_Notification` reports a volume before the mount manager gives it a letter, so it would still need to wait for the letter; the poll sees the letter whenever it comes and touches no disk |
 | par2 | exec `par2` when it is on PATH (Linux: dnf `par2cmdline`; Windows: user installs par2cmdline). Absent means skip with a status warning | The par2 crates are young (all under 17k downloads) |
 | Paths | **preserver's own names**, one tree per XDG base: `~/.config/preserver`, `~/.local/state/preserver`, `~/.cache/preserver`, `$XDG_RUNTIME_DIR/preserver` (shims) and `preserver-<job>.lock` locks, units `preserver-*`, and `<drive>/preserver/` on the drive. Windows uses `%APPDATA%\preserver` and `%LOCALAPPDATA%\preserver` | A new app has no state to inherit. The formats below are its own and are documented here. Backups made by other tools stay where they are and still restore (see §4) |
 | Platform abstraction | **No trait.** `src/platform/{linux,windows}/` export identical free-function signatures under `cfg`, and CI type-checks both | Only one implementation is ever compiled per target. A trait would have one impl per build |
@@ -158,7 +158,7 @@ src/scrub.rs           verify [--repair], rotating quarter, par2 exec
 src/tray_model.rs      platform-neutral tray state: labels, overdue (4 days), icon/status, menu items (unit-tested)
 src/platform/mod.rs    cfg re-export
 src/platform/linux/{udisks.rs, notify.rs, tray.rs (ksni), fs.rs}
-src/platform/windows/{volumes.rs, devnotify.rs, tray.rs (Shell_NotifyIcon + balloons + TaskbarCreated re-add), tasks.rs (schtasks XML), fs.rs}
+src/platform/windows/{volumes.rs (FFI: volumes, drive poll, sync_fs), drives.rs (pure: ids, diff), tray.rs (Shell_NotifyIcon + balloons + TaskbarCreated re-add), tasks.rs (schtasks XML), fs.rs}
 ```
 
 ### 3.1 Platform API (the same signatures in both cfg modules)
@@ -166,19 +166,21 @@ src/platform/windows/{volumes.rs, devnotify.rs, tray.rs (Shell_NotifyIcon + ball
 | fn | Linux | Windows |
 |---|---|---|
 | `list_filesystems() -> Vec<FsInfo{id, label, fstype, size, mount, removable}>` | udisks2 GetManagedObjects | FindFirstVolumeW + GetVolumePathNamesForVolumeNameW + GetVolumeInformationW + FSCTL_GET_NTFS_VOLUME_DATA |
-| `mount(&DriveId) -> PathBuf` | udisks `Filesystem.Mount` with `auth.no_user_interaction` (replaces the udisksctl exec). Called only for a person's action (CLI, tray) | resolve the volume path; no mount step |
-| `locate(&DriveId) -> DriveAt{Absent, Unmounted, Mounted(path)}` | udisks GetManagedObjects; never mounts, any error is Absent. What the lanes use | Absent (phase 5) |
-| `mount_added(object, wanted) -> Option<(DriveId, PathBuf)>` | mounts the filesystem just added at `object` only if its id is in `wanted`; the daemon's only mount | Ok(None) |
+| `mount(&DriveId) -> PathBuf` | udisks `Filesystem.Mount` with `auth.no_user_interaction` (replaces the udisksctl exec). Called only for a person's action (CLI, tray) | the volume's first path; no mount step, and an error naming Disk Management when it has no letter |
+| `locate(&DriveId) -> DriveAt{Absent, Unmounted, Mounted(path)}` | udisks GetManagedObjects; never mounts, any error is Absent. What the lanes use | the volume list: a volume with no path is Unmounted, any error is Absent. An NTFS id whose 64-bit serial the volume does not report matches a configured 16-digit id on its low 32 bits |
+| `mount_added(object, wanted) -> Option<(DriveId, PathBuf)>` | mounts the filesystem just added at `object` only if its id is in `wanted`; the daemon's only mount | Ok(None): Windows mounts a volume as it arrives |
 | `disk_free(&Path) -> (free, total)` | rustix statvfs | GetDiskFreeSpaceExW |
 | `is_mounted(&Path)` | st_dev differs from the parent's | volume root exists |
-| `watch_drives(on_event: impl Fn(DriveEvent))`, `DriveEvent{Added(object path), Changed}` | one match rule on udisks InterfacesAdded (a Filesystem interface gives Added) and Filesystem MountPoints changes (Changed), reconnecting every 30 s (Changed after a reconnect) | CM_Register_Notification on GUID_DEVINTERFACE_VOLUME |
+| `watch_drives(on_event: impl Fn(DriveEvent))`, `DriveEvent{Added(object path), Changed}` | one match rule on udisks InterfacesAdded (a Filesystem interface gives Added) and Filesystem MountPoints changes (Changed), reconnecting every 30 s (Changed after a reconnect) | every 3 s, the volume names and their paths: a volume that gains its first path is `Added(\\?\Volume{GUID}\)`, any other difference one `Changed`, and `Changed` after a failed poll |
 | `watch_queue(dir, on_change)` | inotify on the queue directory, firing for `wake` and `*.ctl` only | none yet: the daemon's 30 s tick |
 | `session_env()` | `systemctl --user show-environment`, filtered to DISPLAY, WAYLAND_DISPLAY, XAUTHORITY and SSH_AUTH_SOCK, read per job | empty |
 | `run_tray(TrayModel, Receiver<..>)` | ksni blocking | hidden top-level window + Shell_NotifyIconW |
 | `notify(Alert)` | org.freedesktop.Notifications with the "run" action | NIF_INFO balloon, where NIN_BALLOONUSERCLICK means run |
 | `open_path` | xdg-open | explorer.exe |
 | `ssh_program()`, `ssh_mux_args()` | `/usr/bin/ssh` + ControlMaster args, `SSH_ASKPASS=/usr/bin/ksshaskpass`, `SSH_ASKPASS_REQUIRE=force` | `%SystemRoot%\System32\OpenSSH\ssh.exe`, no mux args |
-| `install_schedule()` | none: `install.sh` installs the tray and daemon units from `dist/systemd/`; job times come from `[schedule]` in config.toml | schtasks XML: `\preserver\tray` and `\preserver\daemon` at logon (install.bat for now) |
+| `install_schedule()` | none: `install.sh` installs the tray and daemon units from `dist/systemd/`; job times come from `[schedule]` in config.toml | `preserver install [--uninstall]`: schtasks XML for `\preserver\tray` and `\preserver\daemon` at logon (the daemon with `RestartOnFailure` and a 5-minute repeat that `IgnoreNew` drops while it runs), schtasks.exe by absolute path with separate arguments; deletes the retired `\preserver\{local,public}`. `install.bat` places the binaries and calls it. On Linux `install` refuses and names `install.sh` |
+| `sync_fs(&Path)` | `syncfs` | `FlushFileBuffers` on the volume when Windows allows it (administrator), else on every regular file and then every directory under the path, links not followed. Weaker than syncfs: nothing outside the path, read-only files skipped, one device flush per file |
+| `fs_type`, `block_size` | statfs magic, statvfs `f_bsize` | GetVolumeInformationW name (`vfat`/`exfat`, else `ntfs`), GetDiskFreeSpaceW cluster |
 | `background_priority()` | none (the units set Nice and IOSchedulingClass=idle) | SetPriorityClass(PROCESS_MODE_BACKGROUND_BEGIN) |
 
 **`DriveId` newtype (an invariant).** It is normalized hex without dashes, upper case. udisks reports FAT as `XXXX-XXXX` and NTFS as a 16-hex serial, which are the same values Windows returns. So the same `drives.d/<id>.toml` matches on both OSes, and the existing ext4 UUID still works on Linux.
@@ -357,7 +359,7 @@ On the host: `~/.config/preserver/{config.toml,drives.d/,personal/{identity.age,
 | `copy TARGET [-t HH:MM:SS] [--sets a,b,-c] [--size 32G] [--dry-run] [--foreground]`, `copy --list`, `copy --remove ID` | copy to a drive (id or label) or a directory, fitted to its room (§3.6); `-t` keeps a rule the daemon runs; `--remove` takes a rule id or cancels a copy job |
 | `verify [--repair]` | phase 4 |
 | `drives`, `open`, `tray` | list drives, open the archive folder, run the tray |
-| `install` | Windows only: Task Scheduler tasks + tray at logon |
+| `install [--uninstall]` | Windows only: registers (or removes) the tray and daemon logon tasks; on Linux it names `install.sh` |
 | `serve --bind ADDR[:PORT] [--tree SET/SOURCE …] [--hours N]` | serves the drive's repo trees read-only over HTTP to the LAN until Ctrl-C (§3.8) |
 | `kit [--dry-run] [--foreground]` | queues the recovery kit job (§3.7); `public` with no set names queues it too. `--dry-run` prints the resolution and the layout |
 
@@ -414,7 +416,7 @@ Every phase ends with `fmt`, `clippy -D warnings`, `test`, `cargo deny`, then a 
 | Long git fetch is never yielded | A `Work::Run` job cannot be preempted, so a long fetch delays higher-priority sets until it finishes |
 | No redirects | A renamed upstream fails until the catalog changes. The dry-run probe catches it first |
 | By-hash entries vanish at the swap | Security's `Valid-Until` lapses about a week after the last sync |
-| No exchange on exFAT, vfat and Windows | A short 404 window during the swap. Windows `sync_fs` is a stub |
+| No exchange on exFAT, vfat and Windows | A short 404 window during the swap. Windows `sync_fs` flushes file by file without administrator rights (§3.1), unverified on Windows |
 | `pgp::release` departs from gpgv on purpose | The audit must confirm that |
 | linux-git stays disabled | Its closure check costs minutes to hours and its memory is unknown until H7 |
 | `live.tsv` on the drive is forgeable | Like `preserver-checked`, it carries the same trust as the data: anyone with write access to the drive can change it |

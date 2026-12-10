@@ -137,8 +137,12 @@ pub enum Command {
     Tray,
     /// Run the background service: the queue, config.toml schedules and copy rules, woken by drive events
     Daemon,
-    /// Install scheduled tasks (Windows)
-    Install,
+    /// Register the tray and daemon logon tasks (Windows; on Linux install.sh does it)
+    Install {
+        /// Remove the tasks instead
+        #[arg(long)]
+        uninstall: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -326,6 +330,6 @@ pub fn run(cli: Cli) -> Result<()> {
         }
         Command::Serve { bind, tree, hours } => serve::run(&bind, &tree, hours),
         Command::Verify { .. } => bail!("not implemented yet (phase 4)"),
-        Command::Install => bail!("not implemented yet (phase 5)"),
+        Command::Install { uninstall } => platform::install(uninstall),
     }
 }

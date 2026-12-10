@@ -13,6 +13,14 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::*;
 
+// The Windows modules with no FFI, so their tests run on Linux too.
+#[cfg(all(test, not(windows)))]
+#[path = "windows/drives.rs"]
+mod windows_drives;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/tasks.rs"]
+mod windows_tasks;
+
 #[derive(Debug)]
 pub(crate) struct FsInfo {
     pub device: String,
@@ -26,10 +34,6 @@ pub(crate) struct FsInfo {
 
 /// Where a drive is, as far as a lane may know: lanes locate drives and never mount them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    windows,
-    allow(dead_code, reason = "Windows drive lookup arrives in phase 5")
-)]
 pub(crate) enum DriveAt {
     Absent,
     Unmounted,
@@ -37,12 +41,8 @@ pub(crate) enum DriveAt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    windows,
-    allow(dead_code, reason = "Windows drive events arrive in phase 5")
-)]
 pub(crate) enum DriveEvent {
-    /// A filesystem appeared (a plug-in): its udisks object path.
+    /// A filesystem appeared (a plug-in): its udisks object path, on Windows its volume GUID path.
     Added(String),
     /// A mount changed, or events may have been missed.
     Changed,

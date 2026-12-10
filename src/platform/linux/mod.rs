@@ -39,6 +39,15 @@ pub(crate) fn open_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Task Scheduler entries are Windows only; on Linux `install.sh` installs the binary and the
+/// systemd units (design §3.1, `install_schedule`).
+pub(crate) fn install(_uninstall: bool) -> Result<()> {
+    bail!(
+        "on Linux, install.sh installs preserver and its systemd units: ./install.sh in a \
+         checkout, ./install.sh RELEASE_DIR for a release, ./install.sh --uninstall to remove them"
+    )
+}
+
 pub(crate) const SSH: &str = "/usr/bin/ssh";
 
 /// ssh on the run's one multiplexed connection, so the security key is touched once. The master

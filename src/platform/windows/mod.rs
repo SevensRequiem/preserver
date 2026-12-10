@@ -1,7 +1,16 @@
-//! Windows arrives in phase 5. Until then every call that needs the OS reports that.
+//! Windows, phase 5 in progress. Volumes, drive events, flushes and the task install are in
+//! place, checked by the cross compiler only; what still needs the OS reports `Unsupported`.
+
+mod drives;
+mod tasks;
+mod volumes;
+
+pub(crate) use tasks::install;
+pub(crate) use volumes::{
+    block_size, disk_free, fs_type, list_filesystems, locate, mount, sync_fs, watch_drives,
+};
 
 use crate::config::DriveId;
-use crate::platform::{DriveAt, DriveEvent, FsInfo};
 use anyhow::Result;
 use std::fs::File;
 use std::io;
@@ -15,31 +24,17 @@ fn unsupported() -> io::Error {
     )
 }
 
-pub(crate) fn list_filesystems() -> Result<Vec<FsInfo>> {
-    Err(unsupported().into())
-}
-
-pub(crate) fn mount(_id: &DriveId) -> Result<PathBuf> {
-    Err(unsupported().into())
-}
-
-pub(crate) fn locate(_id: &DriveId) -> DriveAt {
-    DriveAt::Absent
-}
-
+/// Windows mounts a volume itself as it arrives, so the daemon has nothing to do here; the
+/// drive event's pass finds it through `locate`.
 #[expect(
     clippy::unnecessary_wraps,
-    reason = "same signature as the linux fn; drive events come in phase 5"
+    reason = "same signature as the linux fn, which mounts and can fail"
 )]
 pub(crate) fn mount_added(
     _object: &str,
     _wanted: &[DriveId],
 ) -> Result<Option<(DriveId, PathBuf)>> {
     Ok(None)
-}
-
-pub(crate) fn watch_drives(_on_event: impl Fn(DriveEvent) + Send + 'static) {
-    tracing::warn!("drive events are not supported on Windows yet (phase 5)");
 }
 
 pub(crate) fn watch_queue(_dir: &Path, _on_change: impl Fn() + Send + 'static) {
@@ -52,14 +47,6 @@ pub(crate) fn session_env() -> Vec<(String, String)> {
 
 pub(crate) fn is_mounted(_path: &Path) -> bool {
     false
-}
-
-pub(crate) fn sync_fs(_path: &Path) -> io::Result<()> {
-    Err(unsupported())
-}
-
-pub(crate) fn disk_free(_path: &Path) -> io::Result<(u64, u64)> {
-    Err(unsupported())
 }
 
 pub(crate) fn private_file(path: &Path) -> io::Result<File> {
@@ -149,14 +136,6 @@ pub(crate) fn exec(mut cmd: Command) -> io::Error {
         Ok(status) => std::process::exit(status.code().unwrap_or(1)),
         Err(e) => e,
     }
-}
-
-pub(crate) fn fs_type(_path: &Path) -> io::Result<String> {
-    Err(unsupported())
-}
-
-pub(crate) fn block_size(_path: &Path) -> io::Result<u64> {
-    Err(unsupported())
 }
 
 #[expect(
