@@ -29,11 +29,6 @@ case $prefix in
 *) die "--prefix must be an absolute path" ;;
 esac
 
-# q TEXT: TEXT single-quoted for sh, for the lines printed to paste.
-q() {
-	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
-}
-
 # toolchain: sets $dir to the drive's newest toolchains version, $version to this recipe's source
 # version in its SET.toml, and $prefix (unless --prefix gave one) to ~/.local/opt/NAME-VERSION.
 # Only a kit at <drive>/preserver/kit runs: a set beside a kit extracted anywhere else (/tmp, say)

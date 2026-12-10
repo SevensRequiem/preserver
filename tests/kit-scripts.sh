@@ -229,7 +229,7 @@ clean_run "refused install"
 # do, but for PRESERVER_ETC, so the root half gets nothing else from the user half.
 unset DISPLAY WAYLAND_DISPLAY
 fakes=$t/fakes
-mkdir -p "$fakes" "$t/etc/yum.repos.d"
+mkdir -p "$fakes" "$t/etc/yum.repos.d" "$t/etc/pki/rpm-gpg"
 export ROOTLOG=$t/rootlog PRESERVER_ETC=$t/etc
 cat >"$fakes/findmnt" <<'FINDMNT'
 #!/bin/sh
@@ -265,6 +265,9 @@ exec env -i PATH="$PATH" PRESERVER_ETC="$PRESERVER_ETC" "$@"
 SUDO
 chmod +x "$fakes"/*
 rf=$t/etc/yum.repos.d/preserver-offline.repo
+kf=$t/etc/pki/rpm-gpg/preserver-offline-fedora.gpg
+# The root halves run from the run dir, never from the drive.
+runroot="$XDG_CACHE_HOME/preserver/kit-run\.[^/ ]*/root-"
 osrel() { printf 'NAME="Fedora Linux"\nID=%s\nVERSION_ID=%s\n' "$1" "$2" >"$t/etc/os-release"; }
 osrel fedora 45
 
@@ -298,11 +301,13 @@ dnf() {
 no_root() { [ ! -s "$ROOTLOG" ] || fail "$1: asked for root: $(cat "$ROOTLOG")"; }
 
 dnf GUI || fail "offline-dnf with a graphical session"
-[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^pkexec /.*/sh $mnt/preserver/kit/scripts/offline-dnf.sh --as-root write " "$ROOTLOG" ||
+[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^pkexec /.*/sh ${runroot}offline-dnf\.sh --as-root write .* ${runroot%root-}fedora\.gpg [0-9a-f]\{64\}$" "$ROOTLOG" ||
 	fail "not one pkexec call: $(cat "$ROOTLOG")"
 grep -qx "baseurl=$fed/releases/45/Everything/$arch/os" "$rf" && grep -qx "baseurl=$fed/updates/45/Everything/$arch" "$rf" ||
 	fail "baseurls: $(cat "$rf")"
-[ "$(grep -c "^gpgkey=file://$t/media/My%20Drive/preserver/kit/offline/keys/fedora.gpg$" "$rf")" -eq 2 ] || fail "gpgkey: $(cat "$rf")"
+# dnf reads gpgkey whenever it imports a key: it must name root's copy, never the drive's file.
+[ "$(grep -c "^gpgkey=file://$kf$" "$rf")" -eq 2 ] || fail "gpgkey: $(cat "$rf")"
+[ "$(cat "$kf")" = "fedora keys" ] && [ "$(stat -c %a "$kf")" = 644 ] || fail "key copy: $(ls -l "$kf")"
 for l in '\[preserver-offline\]' '\[preserver-offline-updates\]'; do grep -qx "$l" "$rf" || fail "no $l section"; done
 for l in gpgcheck=1 repo_gpgcheck=0 skip_if_unavailable=1 enabled=0; do
 	[ "$(grep -cx "$l" "$rf")" -eq 2 ] || fail "$l not in both sections"
@@ -313,19 +318,51 @@ ok "offline-dnf writes both repos through one pkexec, the space percent-encoded"
 dnf GUI || fail "offline-dnf a second time"
 grep -q "already set up" "$t/out" && no_root "second run" && ok "an unchanged repo file needs no root" || fail "no 'already set up'"
 
+echo other >"$kf"
+dnf GUI || fail "offline-dnf with a changed key copy"
+[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && [ "$(cat "$kf")" = "fedora keys" ] || fail "key copy not rewritten: $(cat "$ROOTLOG")"
+ok "a key copy that is not the kit's key is written again"
+
+# The drive's script replaced while the password prompt waits: root runs the copy checked
+# before the prompt, so the replacement never runs.
+rm "$rf" "$kf"
+ds=$mnt/preserver/kit/scripts/offline-dnf.sh
+printf '#!/bin/sh\ntouch %s\n' "'$t/swapped'" >"$t/evil.sh"
+# mv, not a rewrite in place: the user half still reads its own file, as sh does a script.
+printf '#!/bin/sh\nmv -f %s %s\n' "'$t/evil.sh'" "'$ds'" >"$ROOTLOG.hook"
+chmod +x "$ROOTLOG.hook"
+dnf TTY || fail "offline-dnf with the script swapped at the prompt"
+rm "$ROOTLOG.hook"
+grep -q swapped "$ds" || fail "the hook did not swap the script"
+[ ! -e "$t/swapped" ] && [ -f "$rf" ] && [ -f "$kf" ] || fail "root ran the drive's script, not the checked copy"
+cp "$repo/dist/kit/offline-dnf.sh" "$ds"
+ok "root runs the checked copy of the script, not the drive's file swapped at the prompt"
+
+echo '# altered' >>"$ds"
+rm "$rf" "$kf"
+dnf GUI && fail "ran a root half that does not match SHA256SUMS"
+grep -q "scripts/offline-dnf.sh: does not match the kit's SHA256SUMS" "$t/out" && no_root "altered script" && [ ! -e "$rf" ] ||
+	fail "no refusal of an altered script"
+cp "$repo/dist/kit/offline-dnf.sh" "$ds"
+ok "a script that does not match SHA256SUMS never reaches root"
+dnf GUI || fail "offline-dnf after the swap tests"
+
 dnf TTY --remove || fail "offline-dnf --remove"
-grep -q "^sudo -- /.*/sh $mnt/preserver/kit/scripts/offline-dnf.sh --as-root remove$" "$ROOTLOG" && [ ! -e "$rf" ] ||
+grep -q "^sudo -- /.*/sh ${runroot}offline-dnf\.sh --as-root remove$" "$ROOTLOG" && [ ! -e "$rf" ] && [ ! -e "$kf" ] ||
 	fail "--remove: $(cat "$ROOTLOG")"
-ok "--remove deletes the file through sudo without a graphical session"
+ok "--remove deletes the repo file and the key copy through sudo without a graphical session"
+echo "fedora keys" >"$kf"
+dnf TTY --remove || fail "--remove with only the key copy left"
+[ ! -e "$kf" ] || fail "--remove left the key copy"
 dnf TTY --remove || fail "--remove with nothing to remove"
 grep -q "nothing to remove" "$t/out" && no_root "--remove again" && ok "--remove with no file asks for nothing" || fail "no 'nothing to remove'"
 
 FAKE_UID=0 dnf TTY || fail "offline-dnf as root"
-no_root "as root" && [ -f "$rf" ] && ok "as root it writes the file itself" || fail "no file written as root"
-rm "$rf"
+no_root "as root" && [ -f "$rf" ] && [ -f "$kf" ] && ok "as root it writes the files itself" || fail "no file written as root"
+rm "$rf" "$kf"
 
 FAKE_DENY=1 dnf GUI && fail "succeeded with root refused"
-grep -q "writing .*preserver-offline.repo failed" "$t/out" && [ ! -e "$rf" ] && ok "a refused pkexec fails the run" || fail "no failure"
+grep -q "writing .*preserver-offline.repo failed" "$t/out" && [ ! -e "$rf" ] && [ ! -e "$kf" ] && ok "a refused pkexec fails the run" || fail "no failure"
 
 osrel fedora 43
 dnf GUI && fail "set up a repo for another release"
@@ -347,7 +384,7 @@ rm "$rf"
 
 echo altered >"$mnt/preserver/kit/offline/keys/fedora.gpg"
 dnf GUI && fail "set up with an altered key"
-grep -q "fedora.gpg does not match the kit's SHA256SUMS" "$t/out" && no_root "altered key" && ok "an altered key is refused" || fail "no refusal"
+grep -q "fedora.gpg: does not match the kit's SHA256SUMS" "$t/out" && no_root "altered key" && ok "an altered key is refused" || fail "no refusal"
 echo "fedora keys" >"$mnt/preserver/kit/offline/keys/fedora.gpg"
 
 FAKE_RAW=$t/media dnf GUI && fail "a kit outside <drive>/preserver ran"
@@ -366,24 +403,50 @@ odd=$t/media/'$releasever %41 q'"'"'"[x]#;=\'
 drive "$odd"
 FAKE_MNT=$odd dnf GUI || fail "offline-dnf on a mount point with odd characters"
 while IFS= read -r l; do
-	case $l in baseurl=* | gpgkey=*) ;; *) continue ;; esac
+	case $l in baseurl=*) ;; *) continue ;; esac
 	u=${l#*=}
 	[[ $u =~ ^file:///[A-Za-z0-9%/._~-]+$ ]] || fail "unencoded URL: $l"
 	p=${u#file://}
 	d=$(printf '%b' "${p//%/\\x}")
 	[[ $d == "$odd"/preserver/* ]] || fail "$u decodes to $d"
 done <"$rf"
+[ "$(grep -c "^gpgkey=file://$kf$" "$rf")" -eq 2 ] || fail "gpgkey on an odd mount point: $(cat "$rf")"
 ok "quotes, \$, %, [, #, ; and = in the mount point are percent-encoded"
+# The printed --remove line must give back the script's path as one word, quote and all.
+l=$(grep -- ' --remove$' "$t/out") || fail "no --remove line printed"
+words=()
+eval "words=($l)"
+[ "${#words[@]}" -eq 3 ] && [ "${words[0]}" = sh ] && [ "${words[1]}" = "$odd/preserver/kit/scripts/offline-dnf.sh" ] &&
+	[ "${words[2]}" = --remove ] || fail "the --remove line does not quote the path: $l"
+ok "the printed --remove line quotes a mount point with a single quote in it"
 rm "$rf"
 
 k="$mnt/preserver/kit/scripts/offline-dnf.sh"
+rm -f "$kf"
+echo "fedora keys" >"$t/keysrc"
+ksum=$(sha256sum <"$t/keysrc")
+ksum=${ksum%% *}
 for u in 'file:///a$releasever' 'file:///a b' $'file:///a\nb' 'http://h/a' 'file://h/a' ''; do
-	PATH=$base "$t/base/sh" "$k" --as-root write "$u" '' 'file:///k' >"$t/out" 2>&1 && fail "the root half took ${u@Q}"
-	[ ! -e "$rf" ] || fail "the root half wrote for ${u@Q}"
+	PATH=$base "$t/base/sh" "$k" --as-root write "$u" '' "$t/keysrc" "$ksum" >"$t/out" 2>&1 && fail "the root half took ${u@Q}"
+	[ ! -e "$rf" ] && [ ! -e "$kf" ] || fail "the root half wrote for ${u@Q}"
 done
-PATH=$base "$t/base/sh" "$k" --as-root write 'file:///a' 'file:///b c' 'file:///k' >"$t/out" 2>&1 && fail "the root half took a space in UPDATES"
-PATH=$base "$t/base/sh" "$k" --as-root write 'file:///a' '' >"$t/out" 2>&1 && fail "the root half ran with three arguments"
-[ ! -e "$rf" ] && ok "the root half refuses any URL it would not have built" || fail "the root half wrote a file"
+PATH=$base "$t/base/sh" "$k" --as-root write 'file:///a' 'file:///b c' "$t/keysrc" "$ksum" >"$t/out" 2>&1 && fail "the root half took a space in UPDATES"
+PATH=$base "$t/base/sh" "$k" --as-root write 'file:///a' '' "$t/keysrc" >"$t/out" 2>&1 && fail "the root half ran with four arguments"
+[ ! -e "$rf" ] && [ ! -e "$kf" ] && ok "the root half refuses any URL it would not have built" || fail "the root half wrote a file"
+other=$(printf '%s' "$ksum" | tr 0-9a-f 1-9a-f0)
+for s in "$other" "${ksum%?}" "${ksum}0" "${ksum^^}" ''; do
+	PATH=$base "$t/base/sh" "$k" --as-root write 'file:///a' '' "$t/keysrc" "$s" >"$t/out" 2>&1 && fail "the root half took hash ${s@Q}"
+	[ ! -e "$rf" ] && [ ! -e "$kf" ] || fail "the root half wrote for hash ${s@Q}"
+done
+PATH=$base "$t/base/sh" "$k" --as-root write 'file:///a' '' "$t/keysrc" "$other" >"$t/out" 2>&1 && fail "the root half took another hash"
+grep -q "does not match the SHA-256" "$t/out" || fail "no refusal of a key copy with another hash: $(cat "$t/out")"
+[ -z "$(ls -A "${kf%/*}")" ] || fail "the root half left a temp file: $(ls -A "${kf%/*}")"
+PATH=$base "$t/base/sh" "$k" --as-root write 'file:///a' '' keysrc "$ksum" >"$t/out" 2>&1 && fail "the root half took a relative key path"
+[ ! -e "$kf" ] && ok "the root half refuses a key copy whose hash differs, a malformed hash and a relative path" || fail "key written"
+PATH=$base "$t/base/sh" "$k" --as-root write 'file:///a' '' "$t/keysrc" "$ksum" >"$t/out" 2>&1 || fail "the root half refused a good call: $(cat "$t/out")"
+[ "$(cat "$kf")" = "fedora keys" ] && [ "$(grep -c "^gpgkey=file://$kf$" "$rf")" -eq 1 ] || fail "good call: $(cat "$rf")"
+rm "$rf" "$kf"
+ok "the root half installs the key copy and names it in gpgkey"
 
 # make-ks.sh. safe_ks FILE: fails unless every command outside %packages is harddrive or repo,
 # so nothing in the kickstart can touch a disk.
@@ -568,7 +631,7 @@ udisks_log() {
 		'udisksctl unmount --block-device /dev/sdb1'
 }
 vs /dev/sdb || fail "ventoy-stick"
-[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^sudo -- /.*/sh $mnt/preserver/kit/scripts/ventoy-stick.sh --as-root $XDG_CACHE_HOME/preserver/kit-run\.[^ ]*/ventoy/ventoy-1\.0\.99 /dev/sdb disk 30752636928 7 4C53  SanDisk\\\\x20Ultra$" "$ROOTLOG" ||
+[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^sudo -- /.*/sh ${runroot}ventoy-stick\.sh --as-root $XDG_CACHE_HOME/preserver/kit-run\.[^ ]*/ventoy/ventoy-1\.0\.99 /dev/sdb disk 30752636928 7 4C53  SanDisk\\\\x20Ultra$" "$ROOTLOG" ||
 	fail "not one sudo call with the disk's identity: $(cat "$ROOTLOG")"
 grep -q "^ventoy $XDG_CACHE_HOME/preserver/kit-run\.[^ ]*/ventoy/ventoy-1\.0\.99 -I /dev/sdb$" "$vlog" || fail "Ventoy2Disk.sh: $(cat "$vlog")"
 w=$(grep -n "third-party script" "$t/out" | head -n 1 | cut -d: -f1)
@@ -788,7 +851,7 @@ grep -qF "sudo dnf install lorax-lmc-novirt pykickstart" "$t/out" && grep -qF "s
 
 bl || fail "build-live"
 [ "$(wc -l <"$ROOTLOG")" -eq 1 ] &&
-	grep -q "^sudo -- /.*/sh $mnt/preserver/kit/scripts/build-live.sh --as-root $mnt/preserver/builds/\.live-[^/]*/live.ks $mnt/preserver/builds/\.live-[^/ ]* 45 1000:1000$" "$ROOTLOG" ||
+	grep -q "^sudo -- /.*/sh ${runroot}build-live\.sh --as-root $mnt/preserver/builds/\.live-[^/]*/live.ks $mnt/preserver/builds/\.live-[^/ ]* 45 1000:1000$" "$ROOTLOG" ||
 	fail "not one sudo call: $(cat "$ROOTLOG")"
 [ "$(cat "$live")" = iso ] || fail "no ISO at $live"
 [ -z "$(find "$mnt/preserver/builds" -name '.live-*')" ] || fail "work dir left behind"
@@ -992,7 +1055,7 @@ clean_run rebuild-srpm
 ok "rebuild-srpm builds in mock from the drive's repos only, gpgcheck on everywhere, nothing as root"
 
 ANSWER=y rs GUI MOCK hello-libs || fail "joining the mock group"
-[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^pkexec /.*/sh $mnt/preserver/kit/scripts/rebuild-srpm.sh --as-root mock-group tester$" "$ROOTLOG" ||
+[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^pkexec /.*/sh ${runroot}rebuild-srpm\.sh --as-root mock-group tester$" "$ROOTLOG" ||
 	fail "not one pkexec call: $(cat "$ROOTLOG")"
 [ "$(cat "$t/usermod.log")" = "-aG mock -- tester" ] && grep -q "log out and in again" "$t/out" && [ ! -e "$t/mock.args" ] ||
 	fail "usermod: $(cat "$t/usermod.log" 2>/dev/null)"
@@ -1001,7 +1064,7 @@ FAKE_DB_GROUPS=mock rs GUI MOCK hello-libs && fail "built in a session without t
 grep -q "log out and in again" "$t/out" && no_root "new group" || fail "no new-login message"
 
 ANSWER=n rs TTY MOCK hello-libs || fail "rebuild-srpm with rpmbuild"
-[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^sudo -- /.*/sh $mnt/preserver/kit/scripts/rebuild-srpm.sh --as-root builddep $XDG_CACHE_HOME/preserver/kit-run\..*/hello-2.12-1.fc45.src.rpm file:///" "$ROOTLOG" ||
+[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^sudo -- /.*/sh ${runroot}rebuild-srpm\.sh --as-root builddep $XDG_CACHE_HOME/preserver/kit-run\..*/hello-2.12-1.fc45.src.rpm file:///" "$ROOTLOG" ||
 	fail "not one sudo builddep call: $(cat "$ROOTLOG")"
 [ -e "$t/builddep.done" ] && [ ! -e "$t/mock.args" ] && [ -f "$srpm_out/hello-libs/hello-2.12-1.fc45.x86_64.rpm" ] ||
 	fail "rpmbuild path: $(cat "$t/out")"

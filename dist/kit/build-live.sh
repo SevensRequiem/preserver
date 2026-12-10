@@ -98,10 +98,7 @@ for c in preserver/release/preserver-$a-unknown-linux-musl "$kit"/preserver/host
 done
 [ -n "$bin" ] || die "no preserver in the kit runs on this machine"
 
-# q TEXT: TEXT single-quoted for sh; on_drive and rundir refused control characters.
-q() {
-	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
-}
+# q (common.sh) quotes for the kickstart; on_drive and this refuse control characters.
 case $run in
 *[[:cntrl:]]*) die "the run directory's path holds a control character; refused" ;;
 esac

@@ -656,6 +656,11 @@ mod tests {
     #[test]
     fn rpm_imports_the_armored_keyring() {
         if !Path::new("/usr/bin/rpmkeys").exists() {
+            // CI installs rpm so this runs there; a skip in CI would hide that it no longer does.
+            assert!(
+                !cfg!(target_os = "linux") || std::env::var_os("CI").is_none(),
+                "no /usr/bin/rpmkeys in CI: install the rpm package"
+            );
             eprintln!("skipped: no /usr/bin/rpmkeys");
             return;
         }
@@ -678,7 +683,18 @@ mod tests {
         };
         let import = rpmkeys(&["--import".as_ref(), file.as_os_str()]);
         assert!(import.status.success(), "{import:?}");
-        let list = rpmkeys(&["--list".as_ref()]);
+        let mut list = rpmkeys(&["--list".as_ref()]);
+        if !list.status.success() {
+            // An older rpm (Ubuntu's, in CI) may lack rpmkeys --list; it keeps each key as a
+            // gpg-pubkey header in the rpmdb, versioned by the key ID.
+            list = Command::new("/usr/bin/rpm")
+                .arg("--dbpath")
+                .arg(&db)
+                .args(["-q", "gpg-pubkey", "--qf", "%{VERSION}\\n"])
+                .output()
+                .unwrap();
+            assert!(list.status.success(), "{list:?}");
+        }
         let listed = String::from_utf8_lossy(&list.stdout).to_lowercase();
         for fp in primary_fingerprints(ring) {
             let id = &fp[fp.len() - 8..].to_lowercase();

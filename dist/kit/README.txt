@@ -21,9 +21,9 @@ made to a FAT or exFAT drive the kit is one file, kit.tar: extract it first with
 the kit/ directory it makes. The scripts that read the drive's repos or toolchains refuse to run
 from a kit anywhere else.
 
-Every program the scripts use is first copied into a private directory under
-~/.cache/preserver (Windows: %LOCALAPPDATA%\preserver), checked against SHA256SUMS there, and
-run from that copy. The directory is removed when the script ends.
+Every program the scripts use, and the part of a script that runs as root, is first copied into
+a private directory under ~/.cache/preserver (Windows: %LOCALAPPDATA%\preserver), checked
+against SHA256SUMS there, and run from that copy. The directory is removed when the script ends.
 
 
 What is in the kit
@@ -94,22 +94,25 @@ When the drive holds the Fedora mirror (public/repo-fedora) for the release this
   sh kit/scripts/offline-dnf.sh
 
 adds it to dnf as two repositories, preserver-offline (the release) and preserver-offline-updates,
-in /etc/yum.repos.d/preserver-offline.repo. Writing that file needs root: the script asks once,
-through a password dialog on a desktop or sudo in a terminal. dnf leaves the repositories alone
-unless asked for them:
+in /etc/yum.repos.d/preserver-offline.repo, and copies offline/keys/fedora.gpg, once it matches
+SHA256SUMS, to /etc/pki/rpm-gpg/preserver-offline-fedora.gpg. Writing those needs root: the script
+asks once, through a password dialog on a desktop or sudo in a terminal. dnf leaves the
+repositories alone unless asked for them:
 
   sudo dnf --repo='preserver-offline*' install PACKAGE
   sudo dnf --repo='preserver-offline*' upgrade
 
 They work while the drive is mounted where it was when the script ran; run the script again if
-it is mounted elsewhere. dnf checks every package's signature against the keys in
-offline/keys/fedora.gpg. The repository metadata itself carries no signature (Fedora does not
-sign it), so the packages' signatures are what protect them. If this machine runs another Fedora
-release than the drive holds, the script says which ones the drive has and changes nothing.
+it is mounted elsewhere. rpm checks every package's signature against the keys imported into its
+own database. When a package is signed by a Fedora key not imported yet, dnf offers to import it
+from the root-owned copy in /etc/pki/rpm-gpg, never from the drive, which anyone could have
+rewritten since. The repository metadata itself carries no signature (Fedora does not sign it),
+so the packages' signatures are what protect them. If this machine runs another Fedora release
+than the drive holds, the script says which ones the drive has and changes nothing.
 
   sh kit/scripts/offline-dnf.sh --remove
 
-deletes the file again.
+deletes both files again. A key dnf already imported stays in rpm's database.
 
 
 Installing Fedora from the drive

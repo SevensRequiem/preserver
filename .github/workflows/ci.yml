@@ -28,6 +28,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo clippy --locked -p sign-sums -- -D warnings
+      # rpmkeys, for the test that rpm imports the kit's armored Fedora keyring.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
       - run: cargo test --locked
       - run: cargo test --locked --features gui
       - run: bash tests/install-sh.sh

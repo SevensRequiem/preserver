@@ -129,6 +129,11 @@ fedora_repo() {
 	return 1
 }
 
+# q TEXT: TEXT single-quoted for sh, for lines printed to paste and for kickstarts.
+q() {
+	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 # url PATH: a file:// URL with every byte but [A-Za-z0-9._~/-] percent-encoded, so neither the
 # ini syntax nor dnf's $variables can read anything into it.
 url() {
@@ -139,9 +144,15 @@ url() {
 }
 
 # as_root SCRIPT WHAT ARGS...: kit/scripts/SCRIPT's root half (--as-root ARGS) as root, through
-# pkexec with a graphical session, else sudo; WHAT says what for.
+# pkexec with a graphical session, else sudo; WHAT says what for. Root runs a copy in the run
+# dir, checked against SHA256SUMS before the prompt: root reads the script only once the prompt
+# closes, and anyone who can write the drive could swap the drive's file while it waits. Root
+# halves come before the script sources this file, so the copy needs nothing beside it.
 as_root() {
-	self=$kit/scripts/$1 what=$2
+	what=$2
+	rundir
+	self=$run/root-$1
+	fetch "scripts/$1" "$self" || exit 1
 	shift 2
 	sh=$(command -v sh)
 	case $sh in
