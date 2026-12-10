@@ -1,6 +1,6 @@
 //! Extractors for the release indexes that are JSON (or, for Rust, TOML) documents.
 
-use super::listing::ver_less;
+use super::listing::ver_cmp;
 use super::{DOC_LIMIT, Item, Resolver, dir_url, size, url_base};
 use crate::catalog::{Extract, Source};
 use anyhow::{Context, Result, bail};
@@ -172,7 +172,7 @@ fn zig(body: &[u8], s: &Source) -> Result<Vec<Item>> {
     let best = d
         .keys()
         .filter(|v| *v != "master")
-        .reduce(|best, v| if ver_less(best, v) { v } else { best })
+        .reduce(|best, v| if ver_cmp(best, v).is_lt() { v } else { best })
         .context("no zig release")?;
     let mut items = Vec::new();
     for a in &s.assets {

@@ -68,9 +68,11 @@ impl std::fmt::Display for NoRelease {
 
 /// A file name that is safe inside the staging directory.
 pub(crate) fn valid_file_name(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._+@~=,-".contains(&b))
+    s.starts_with(|c: char| c.is_ascii_alphanumeric()) && s.bytes().all(name_byte)
+}
+
+pub(super) fn name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"._+@~=,-".contains(&b)
 }
 
 fn size(n: u64) -> Option<u64> {
@@ -215,10 +217,16 @@ impl Resolver<'_> {
         if items.is_empty() {
             bail!("resolved to nothing");
         }
-        let names: HashSet<String> = items.iter().map(|it| it.name.clone()).collect();
+        // Folded: the stage is often on exFAT or NTFS, where `a.pdf` and `A.pdf` are one file
+        // that two downloads would write at once and one verified hash would stand in for.
+        // `valid_file_name` allows ASCII only, so ASCII folding is the whole of it.
+        let names: HashSet<String> = items
+            .iter()
+            .map(|it| it.name.to_ascii_lowercase())
+            .collect();
         let mut seen = HashSet::new();
         for it in &mut items {
-            if !valid_file_name(&it.name) || !seen.insert(it.name.clone()) {
+            if !valid_file_name(&it.name) || !seen.insert(it.name.to_ascii_lowercase()) {
                 bail!("bad or duplicate file name {:?}", it.name);
             }
             self.check_url(&it.url)?;
@@ -246,7 +254,7 @@ impl Resolver<'_> {
             {
                 self.check_url(side)?;
                 let base = url_base(side);
-                if !valid_file_name(base) || names.contains(base) {
+                if !valid_file_name(base) || names.contains(&base.to_ascii_lowercase()) {
                     bail!(
                         "signature or sums file name {base:?} is unsafe or collides with a download"
                     );
@@ -315,7 +323,7 @@ impl Resolver<'_> {
             all.into_iter()
                 .filter(|c| !c.draft && re.is_match(&c.tag_name))
                 .reduce(|best, c| {
-                    if listing::ver_less(&best.tag_name, &c.tag_name) {
+                    if listing::ver_cmp(&best.tag_name, &c.tag_name).is_lt() {
                         c
                     } else {
                         best
@@ -516,6 +524,42 @@ pub(crate) mod tests {
             plain_http: true,
             stop: &never,
         }
+    }
+
+    /// Holds a version comparator to what `sort_by` needs, a total order: antisymmetric,
+    /// transitive, and equal only for equal strings. The names differ only in leading zeros
+    /// and separators, which once made `02_11` equal to both `2.11` and `2_11` while those two
+    /// differed; a sort may panic on such a comparator past 20 elements.
+    pub(crate) fn total_order(cmp: fn(&str, &str) -> std::cmp::Ordering) {
+        let mut v: Vec<String> = Vec::new();
+        for major in ["2", "02"] {
+            for sep in [".", "_", "%20"] {
+                for minor in ["11", "011", "9"] {
+                    for tail in ["", "a", "_A", "_ErrataA"] {
+                        v.push(format!("{major}{sep}{minor}{tail}"));
+                    }
+                }
+            }
+        }
+        v.extend(["", "a", "2", "02", "x9", "9x", "99999999999999999999999"].map(String::from));
+        for a in &v {
+            for b in &v {
+                let ab = cmp(a, b);
+                assert_eq!(ab, cmp(b, a).reverse(), "{a} vs {b}");
+                assert_eq!(ab.is_eq(), a == b, "{a} vs {b}");
+                if ab.is_gt() {
+                    continue;
+                }
+                for c in &v {
+                    if cmp(b, c).is_le() {
+                        assert!(cmp(a, c).is_le(), "{a} <= {b} <= {c}");
+                    }
+                }
+            }
+        }
+        let mut sorted = v.clone();
+        sorted.sort_by(|a, b| cmp(a, b));
+        assert!(sorted.windows(2).all(|w| cmp(&w[0], &w[1]).is_lt()));
     }
 
     fn http(resolve: Resolve) -> Source {
@@ -746,6 +790,20 @@ pub(crate) mod tests {
         clash.sums = "SUMS".into();
         let err = r.resolve(&clash).unwrap_err();
         assert!(format!("{err:#}").contains("collides"), "{err:#}");
+        // Also when only the case differs: on exFAT or NTFS they are one file.
+        clash.sums = "sums".into();
+        let err = r.resolve(&clash).unwrap_err();
+        assert!(format!("{err:#}").contains("collides"), "{err:#}");
+
+        // Two downloads whose names differ only in case are one file there too.
+        let mut cased = http(Resolve::Static);
+        cased.urls = vec![srv.url("a/file.bin"), srv.url("a/SUMS")];
+        cased.assets = vec!["ch01.pdf".into(), "CH01.pdf".into()];
+        let err = r.resolve(&cased).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("bad or duplicate file name \"CH01.pdf\""),
+            "{err:#}"
+        );
 
         // Names that would leave the staging directory are refused.
         let mut t = http(Resolve::Static);

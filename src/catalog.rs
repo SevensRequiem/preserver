@@ -251,6 +251,9 @@ pub(crate) struct Source {
     pub text: String,
     /// Scrape sources: the authorities (`host` or `host:port`) a result may point at.
     pub hosts: Vec<String>,
+    /// Scrape sources: take the links from the product-data comment of SQLite's download
+    /// page, whose anchors JavaScript fills in, instead of from its anchors.
+    pub product_data: bool,
     /// Crawl sources: link hops from `url`, files found, and HTML bytes read.
     pub depth: usize,
     pub max_pages: usize,
@@ -501,8 +504,8 @@ impl Source {
     fn validate_scrape(&self) -> Result<()> {
         let scrape = self.resolve == Some(Resolve::Scrape);
         let crawl = self.resolve == Some(Resolve::Crawl);
-        if !scrape && (!self.text.is_empty() || !self.hosts.is_empty()) {
-            bail!("text and hosts need resolve = \"scrape\"");
+        if !scrape && (!self.text.is_empty() || !self.hosts.is_empty() || self.product_data) {
+            bail!("text, hosts and product_data need resolve = \"scrape\"");
         }
         if !crawl && (self.depth > 0 || self.max_pages > 0 || self.max_bytes > 0) {
             bail!("depth, max_pages and max_bytes need resolve = \"crawl\"");
@@ -1282,6 +1285,11 @@ mod tests {
                 "name = \"a\"\nkind = \"http\"\nresolve = \"listing\"\nhosts = [\"h\"]".into(),
                 "need resolve = \"scrape\"",
             ),
+            (
+                "product_data on a static source",
+                "name = \"a\"\nkind = \"http\"\nresolve = \"static\"\nurls = [\"https://h/x\"]\nproduct_data = true".into(),
+                "need resolve = \"scrape\"",
+            ),
         ];
         for (name, source, want) in cases {
             let err = format!("{:#}", Catalog::parse(&one(&source)).unwrap_err());
@@ -1341,10 +1349,25 @@ mod tests {
         }
     }
 
-    /// The scrape and crawl sources wait for a live check, so `validate` skips them; their
+    /// A static URL with a query is an endpoint that picks a file per request (Pressbooks'
+    /// `open/download?type=pdf` names the current export). TOFU is keyed on the URL, so the
+    /// next file it serves is refused, and the refusal holds back the whole set.
+    #[test]
+    fn no_enabled_static_url_has_a_query() {
+        let c = Catalog::embedded().unwrap();
+        for src in c.sets.iter().flat_map(|s| &s.sources) {
+            if src.on() && src.resolve == Some(Resolve::Static) {
+                for u in &src.urls {
+                    assert!(!u.contains('?'), "{}: {u}", src.name);
+                }
+            }
+        }
+    }
+
+    /// Most scrape and crawl sources wait for a live check, so `validate` skips them; their
     /// configuration must still be one that loads once the todo is gone.
     #[test]
-    fn disabled_scrape_and_crawl_sources_would_load() {
+    fn scrape_and_crawl_sources_would_load() {
         let c = Catalog::embedded().unwrap();
         let mut n = 0;
         for src in c.sets.iter().flat_map(|s| &s.sources) {
@@ -1389,7 +1412,24 @@ mod tests {
         let uefi = pat("uefi-acpi");
         for (url, fam, ver) in [
             ("UEFI_Spec_2_11.pdf", "UEFI", "2_11"),
-            ("ACPI_Spec_6_5_Aug29.pdf", "ACPI", "6_5_Aug29"),
+            ("UEFI_Spec_Final_2.11.pdf", "UEFI", "2.11"),
+            ("UEFI_Spec_2_10_A_Aug8.pdf", "UEFI", "2_10_A"),
+            ("UEFI_Spec_2_10_Aug29.pdf", "UEFI", "2_10"),
+            ("UEFI_Spec_2_9_2021_03_18.pdf", "UEFI", "2_9"),
+            ("UEFI%20Spec%202.8B%20May%202020.pdf", "UEFI", "2.8B"),
+            ("ACPI_Spec_6_5_Aug29.pdf", "ACPI", "6_5"),
+            ("ACPI_Spec_6.5a_Final.pdf", "ACPI", "6.5a"),
+            ("ACPI_6_2_B_final_Jan30.pdf", "ACPI", "6_2_B"),
+            ("ACPI_6_0_Errata_A.PDF", "ACPI", "6_0_Errata_A"),
+            ("ACPI_Spec_6_1_Errata_A.pdf", "ACPI", "6_1_Errata_A"),
+            ("UEFI_Spec_2_6_Errata_B.pdf", "UEFI", "2_6_Errata_B"),
+            (
+                "UEFI%20Spec%202_6%20Errata%20A%20final.pdf",
+                "UEFI",
+                "2_6%20Errata%20A",
+            ),
+            ("UEFI%202_4_Errata_C.PDF", "UEFI", "2_4_Errata_C"),
+            ("UEFI_Spec_2_8_final.pdf", "UEFI", "2_8"),
         ] {
             let full = format!("https://uefi.org/sites/default/files/resources/{url}");
             let g = uefi.captures(&full).unwrap();

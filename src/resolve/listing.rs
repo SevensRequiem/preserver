@@ -24,16 +24,28 @@ fn chunks(s: &str) -> Vec<&str> {
     out
 }
 
-/// Compares versions chunk by chunk, numbers numerically.
-pub(super) fn ver_less(a: &str, b: &str) -> bool {
-    let (left, right) = (chunks(a), chunks(b));
-    match left.iter().zip(&right).find(|(p, q)| p != q) {
-        Some((ours, theirs)) => match (ours.parse::<u64>(), theirs.parse::<u64>()) {
-            (Ok(n), Ok(m)) => n < m,
-            _ => ours < theirs,
-        },
-        None => left.len() < right.len(),
+/// Compares versions chunk by chunk, numbers numerically, then as plain strings, so `02` and
+/// `2` (equal as numbers) still differ. That last step makes it a total order, which
+/// `sort_by` needs: without it `02_11` would equal both `2.11` and `2_11` while those two
+/// differ, and a sort may panic on a page that links enough such names. A non-digit run never
+/// holds a digit, so its byte order against a digit run is decided by its first byte alone and
+/// stays consistent with the numeric order among digit runs.
+pub(super) fn ver_cmp(a: &str, b: &str) -> Ordering {
+    fn chunk(p: &str, q: &str) -> Ordering {
+        let digits = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
+        if !(digits(p) && digits(q)) {
+            return p.cmp(q);
+        }
+        let (p, q) = (p.trim_start_matches('0'), q.trim_start_matches('0'));
+        p.len().cmp(&q.len()).then_with(|| p.cmp(q))
     }
+    let (left, right) = (chunks(a), chunks(b));
+    left.iter()
+        .zip(&right)
+        .map(|(p, q)| chunk(p, q))
+        .find(|o| o.is_ne())
+        .unwrap_or_else(|| left.len().cmp(&right.len()))
+        .then_with(|| a.cmp(b))
 }
 
 /// Removes `.` and `..` segments from an absolute path.
@@ -89,6 +101,11 @@ pub(crate) fn join(base: &str, href: &str) -> Option<String> {
 
 /// `%XX` escapes decoded; `None` when the result isn't UTF-8.
 pub(super) fn percent_decode(s: &str) -> Option<String> {
+    String::from_utf8(percent_bytes(s)).ok()
+}
+
+/// `%XX` escapes decoded to bytes, whatever they spell.
+pub(super) fn percent_bytes(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -105,7 +122,7 @@ pub(super) fn percent_decode(s: &str) -> Option<String> {
             i += 1;
         }
     }
-    String::from_utf8(out).ok()
+    out
 }
 
 struct Candidate {
@@ -155,13 +172,7 @@ fn confined(url: &str, prefix: &str) -> bool {
 }
 
 fn newest_first(a: &str, b: &str) -> Ordering {
-    if ver_less(b, a) {
-        Ordering::Less
-    } else if ver_less(a, b) {
-        Ordering::Greater
-    } else {
-        Ordering::Equal
-    }
+    ver_cmp(b, a)
 }
 
 impl Resolver<'_> {
@@ -306,7 +317,7 @@ impl Resolver<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{downloader, resolver, serve};
+    use super::super::tests::{downloader, resolver, serve, total_order};
     use super::*;
     use crate::catalog::{Kind, Resolve};
 
@@ -324,8 +335,16 @@ mod tests {
             ("1.0-rc1", "1.0-rc2", true),
         ];
         for (a, b, want) in cases {
-            assert_eq!(ver_less(a, b), want, "{a} < {b}");
+            assert_eq!(ver_cmp(a, b).is_lt(), want, "{a} < {b}");
         }
+        // Past u64, numbers still compare as numbers.
+        assert!(ver_cmp("99999999999999999999", "100000000000000000000").is_lt());
+    }
+
+    #[test]
+    fn version_order_is_total() {
+        total_order(ver_cmp);
+        total_order(newest_first);
     }
 
     #[test]

@@ -1,0 +1,187 @@
+        <!DOCTYPE html>
+        <html lang="en">
+        <head><title>Linux Device Drivers, Third Edition [LWN.net]</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=utf-8">
+<META NAME="robots" CONTENT="noai, noimageai">
+        <link rel="icon" href="https://static.lwn.net/images/favicon.png"
+              type="image/png">
+        
+        <link rel="stylesheet" href="/CSS/lwn">
+<style>div.MakeALink { display: none }</style>
+
+        
+        </head>
+        <body>
+        <a name="t"></a>
+<div id="menu"><a href="/" aria-label="Return to the front page">
+            <img src="https://static.lwn.net/images/logo/barepenguin-70.webp" class="logo"
+                 border="0" alt="LWN.net Logo">
+            <span class="logo">LWN<br>.net</span>
+            <span class="logobl">News from the source</span></a>
+            <a href="/" aria-label="Return to the front page">
+            <img src="https://static.lwn.net/images/lcorner-ss.png" class="sslogo"
+                 border="0" alt="LWN"></a><div class="navmenu-container">
+           <ul class="navmenu">
+        <li><a class="navmenu" href="#t"><b>Content</b></a><ul><li><a href="/current/">Weekly Edition</a></li><li><a href="/Archives/">Archives</a></li><li><a href="/Search/">Search</a></li><li><a href="/Kernel/">Kernel</a></li><li><a href="/Security/">Security</a></li><li><a href="/Calendar/">Events calendar</a></li><li><a href="/Comments/unread">Unread comments</a></li><li><hr></li><li><a href="/op/FAQ.lwn">LWN FAQ</a></li><li><a href="/op/AuthorGuide.lwn">Write for us</a></li></ul></li>
+</ul></div>
+</div> <!-- menu -->
+<div class="topnav-spacer"></div>
+<div class="top-banner not-print"><!-- no top ad served --></div>
+<div class="topnav-container">
+<div class="not-handset"><form action="https://lwn.net/Login/" method="post" name="loginform"
+                 class="loginform">
+        <label><b>User:</b> <input type="text" name="uname" value="" size="8" id="uc" /></label> 
+		<label><b>Password:</b> <input type="password" name="pword" size="8" id="pc" /></label> <input type="hidden" name="target" value="/Kernel/LDD3/" /> <input type="submit" name="submit" value="Log in" /></form> |
+           <form action="https://lwn.net/subscribe/" method="post" class="loginform">
+           <input type="submit" name="submit" value="Subscribe" />
+           </form> |
+           <form action="https://lwn.net/Login/newaccount" method="post" class="loginform">
+           <input type="submit" name="submit" value="Register" />
+           </form>
+        </div>
+               <div class="handset-only">
+               <a href="/Login/"><b>Log in</b></a> /
+               <a href="/subscribe/"><b>Subscribe</b></a> /
+               <a href="/Login/newaccount"><b>Register</b></a>
+               </div>
+               </div><div class="maincolumn flexcol">
+<div class="middlecolumn">
+<div class="PageHeadline">
+<h1>Linux Device Drivers, Third Edition</h1>
+</div>
+<div class="ArticleText"><main>
+
+<img hspace=10 src="cover.gif"  width=145 height=190
+alt="Linux Device Drivers, Third Edition" align="left" valign="top" border=0>
+
+This is the web site for the Third Edition of <i>Linux Device Drivers</i>,
+by Jonathan Corbet, Alessandro Rubini, and Greg Kroah-Hartman.  For the
+moment, only the finished PDF files are available; we do intend to make an
+HTML version and the DocBook source available as well.
+<p>
+This book is available under the terms of the <a
+href="http://creativecommons.org/licenses/by-sa/2.0/">Creative Commons
+Attribution-ShareAlike 2.0 license</a>.  That means that you are free to
+download and redistribute it.  The development of the book was
+made possible, however, by those who purchase a copy from <a
+href="http://www.oreilly.com/catalog/linuxdrive3/">O'Reilly</a> or
+elsewhere. 
+<p>
+
+<i>LDD3</i> is current as of the 2.6.10 kernel.  See <a
+href="/Articles/2.6-kernel-api/">the LWN 2.6 API changes page</a> for
+information on subsequent changes.
+
+<br clear="all">
+
+<p>
+
+<h3 class="tochead">LDD3 chapter files</h3>
+<p>
+
+<blockquote>
+<table cellspacing=3>
+<tr class="Odd"><td>Title page</td>
+    <td><a href="/images/pdf/LDD3/TITLE.pdf">PDF</td></tr>
+
+<tr class="Even"><td>Copyright and credits</td>
+    <td><a href="/images/pdf/LDD3/COPYRIGHT.pdf">PDF</td></tr>
+
+<tr class="Odd"><td>Table of Contents</td>
+    <td><a href="/images/pdf/LDD3/ldr3TOC.fm.pdf">PDF</a></td></tr>
+
+<tr class="Even"><td>Preface</td>
+    <td><a href="/images/pdf/LDD3/ch00.pdf">PDF</td></tr>
+
+<tr class="Odd"><td>Chapter 1: <i>An Introduction to Device Drivers</i></td>
+    <td><a href="/images/pdf/LDD3/ch01.pdf">PDF</a></td></tr>
+
+<tr class="Even"><td>Chapter 2: <i>Building and Running Modules</i></td>
+    <td><a href="/images/pdf/LDD3/ch02.pdf">PDF</a></td></tr>
+
+<tr class="Odd"><td>Chapter 3: <i>Char Drivers</i></td>
+    <td><a href="/images/pdf/LDD3/ch03.pdf">PDF</a></td></tr>
+
+<tr class="Even"><td>Chapter 4: <i>Debugging Techniques</i></td>
+    <td><a href="/images/pdf/LDD3/ch04.pdf">PDF</a></td></tr>
+
+<tr class="Odd"><td>Chapter 5: <i>Concurrency and Race Conditions</i></td>
+    <td><a href="/images/pdf/LDD3/ch05.pdf">PDF</a></td></tr>
+
+
+
+<tr class="Even"><td>Chapter 6: <i>Advanced Char Driver Operations</i></td>
+    <td><a href="/images/pdf/LDD3/ch06.pdf">PDF</a></td></tr>
+
+<tr class="Odd"><td>Chapter 7: <i>Time, Delays, and Deferred Work</i></td>
+    <td><a href="/images/pdf/LDD3/ch07.pdf">PDF</a></td></tr>
+
+<tr class="Even"><td>Chapter 8: <i>Allocating Memory</i></td>
+    <td><a href="/images/pdf/LDD3/ch08.pdf">PDF</a></td></tr>
+
+<tr class="Odd"><td>Chapter 9: <i>Communicating with Hardware</i></td>
+    <td><a href="/images/pdf/LDD3/ch09.pdf">PDF</a></td></tr>
+
+<tr class="Even"><td>Chapter 10: <i>Interrupt Handling</i></td>
+    <td><a href="/images/pdf/LDD3/ch10.pdf">PDF</a></td></tr>
+
+<tr class="Odd"><td>Chapter 11: <i>Data Types in the Kernel</i></td>
+    <td><a href="/images/pdf/LDD3/ch11.pdf">PDF</a></td></tr>
+
+<tr class="Even"><td>Chapter 12: <i>PCI Drivers</i></td>
+    <td><a href="/images/pdf/LDD3/ch12.pdf">PDF</a></td></td>
+
+<tr class="Odd"><td>Chapter 13: <i>USB Drivers</i></td>
+    <td><a href="/images/pdf/LDD3/ch13.pdf">PDF</a></td></td>
+
+<tr class="Even"><td>Chapter 14: <i>The Linux Device Model</i></td>
+    <td><a href="/images/pdf/LDD3/ch14.pdf">PDF</a></td></td>
+
+<tr class="Odd"><td>Chapter 15: <i>Memory Mapping and DMA</i></td>
+    <td><a href="/images/pdf/LDD3/ch15.pdf">PDF</a></td></tr>
+
+<tr class="Even"><td>Chapter 16: <i>Block Drivers</i></td>
+    <td><a href="/images/pdf/LDD3/ch16.pdf">PDF</a></td></tr>
+
+<tr class="Odd"><td>Chapter 17: <i>Network Drivers</i></td>
+    <td><a href="/images/pdf/LDD3/ch17.pdf">PDF</a></td></tr>
+
+<tr class="Even"><td>Chapter 18: <i>TTY Drivers</i></td>
+    <td><a href="/images/pdf/LDD3/ch18.pdf">PDF</a></td></tr>
+
+<tr class="Odd"><td>Index</td>
+    <td><a href="/images/pdf/LDD3/ldr3IX.fm.pdf">PDF</a></td></tr>
+</table>
+</blockquote>
+
+<p>
+<h3>Downloads</h3>
+
+Also available:
+<ul>
+<li> <a href="/images/pdf/LDD3/ldd3_pdf.tar.bz2">A tarball of the LDD3 PDF files</a> (11MB).
+</ul>
+
+
+</main></div> <!-- ArticleText -->
+</div> <!-- middlecolumn -->
+<div class="rightcol not-print">
+<ins data-revive-zoneid="12085" 
+data-revive-id="fa8c6c9da7f33852f7097c4a94da1070"></ins>
+<script async src="//servedby.aqua-adserver.com/asyncjs.php"></script>
+</div>
+</div> <!-- maincolumn -->
+
+            <br clear="all">
+            <center>
+            <P>
+            <span class="ReallySmall">
+            Copyright &copy; 2026, Eklektix, Inc.<BR>
+            
+            Comments and public postings are copyrighted by their creators.<br>
+            Linux  is a registered trademark of Linus Torvalds<br>
+            </span>
+            </center>
+            
+            </body></html>
