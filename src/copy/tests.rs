@@ -516,6 +516,48 @@ fn a_kit_dropped_for_room_stays_while_a_kept_file_cannot_go_on_the_target() {
 }
 
 #[test]
+fn a_damaged_primary_kit_never_replaces_the_targets() {
+    for fstype in ["ext4", "exfat"] {
+        let f = Fake::new();
+        *f.fstype.lock().unwrap() = fstype.into();
+        let (set, bins) = kit_inputs(&f);
+        f.assemble(&set, &bins).unwrap();
+        assert_eq!(f.copy(&["kit"]).state, JobState::Done, "{fstype}");
+        let on_target = f
+            .dst()
+            .join(if fstype == "exfat" { "kit.tar" } else { "kit" });
+        let before = du(&on_target);
+        let readme = if fstype == "exfat" {
+            None
+        } else {
+            Some(read(&on_target.join("README.txt")))
+        };
+
+        // Truncated on the primary, still listed: the scan's mark changes, so the copy plans
+        // to replace the target's kit with it.
+        let damaged = f.primary().join("preserver/kit/README.txt");
+        let text = read(&damaged);
+        write(&damaged, &text.as_bytes()[..text.len() / 2]);
+        let job = f.copy(&["kit"]);
+        assert_eq!(job.state, JobState::Failed, "{fstype}");
+        let err = job.error.unwrap_or_default();
+        assert!(
+            err.contains("the primary's kit is damaged"),
+            "{fstype}: {err}"
+        );
+        assert_eq!(du(&on_target), before, "{fstype}");
+        if let Some(r) = readme {
+            assert_eq!(read(&on_target.join("README.txt")), r);
+        }
+
+        // A new assembly heals the primary and the copy goes through.
+        f.assemble(&set, &bins).unwrap();
+        let job = f.copy(&["kit"]);
+        assert_eq!(job.state, JobState::Done, "{fstype}: {:?}", job.error);
+    }
+}
+
+#[test]
 fn a_kit_dropped_for_room_stays_while_the_primarys_holds_a_persons_file() {
     let f = Fake::new();
     write(&f.primary().join("preserver/kit/notes.txt"), b"notes");

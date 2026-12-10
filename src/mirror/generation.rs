@@ -29,6 +29,9 @@ const MAGIC: &str = "#preserver-mirror";
 /// Longest tsv line without its newline.
 const LINE_CAP: usize = 4096;
 const LINES_CAP: usize = 10_000_000;
+/// Longest path, in bytes, and most components `valid_path` accepts.
+const MAX_PATH: usize = 4096;
+const MAX_DEPTH: usize = 64;
 
 /// The order of a depth-first walk that visits each directory's names in byte order: component
 /// by component, so `a/b` sorts before `a.b` although `/` is above `.` in ASCII.
@@ -55,8 +58,12 @@ pub(crate) fn url_of(base: &str, rel: &str) -> String {
 /// The one check for every path a walk, a tsv line, the journal or an anchor names: plain
 /// relative components, no control characters, nothing hidden (that keeps `.preserver` and
 /// the `.part` sidecars out of reach). `safe_rel` refuses Windows drive prefixes and streams.
+/// No real tree comes near `MAX_PATH` bytes or `MAX_DEPTH` components; the caps keep a
+/// hostile line from costing memory by its length or depth wherever paths are split up.
 pub(crate) fn valid_path(rel: &str) -> bool {
-    safe_rel(rel)
+    rel.len() <= MAX_PATH
+        && rel.split('/').nth(MAX_DEPTH).is_none()
+        && safe_rel(rel)
         && !rel.chars().any(char::is_control)
         && !rel.split('/').any(|c| c.starts_with('.'))
 }
@@ -1901,6 +1908,12 @@ mod tests {
         ] {
             assert_eq!(valid_path(p), ok, "{p:?}");
         }
+        let deep = |n: usize| vec!["a"; n].join("/");
+        assert!(valid_path(&deep(MAX_DEPTH)));
+        assert!(!valid_path(&deep(MAX_DEPTH + 1)));
+        let long = |n: usize| format!("d/{}", "x".repeat(n - 2));
+        assert!(valid_path(&long(MAX_PATH)));
+        assert!(!valid_path(&long(MAX_PATH + 1)));
     }
 
     #[test]

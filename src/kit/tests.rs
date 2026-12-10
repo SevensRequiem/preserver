@@ -160,7 +160,7 @@ impl Fx {
         state.join("kit-new").exists() || state.join("kit-old").exists()
     }
 
-    /// The trees assembly kept whole in `kit-extra/`.
+    /// The trees assembly kept in `kit-extra/`.
     fn kept(&self) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = std::fs::read_dir(self.archive().join("kit-extra"))
             .into_iter()
@@ -417,7 +417,7 @@ fn a_rotted_input_is_deleted_fails_the_run_and_a_new_version_heals_it() {
 }
 
 #[test]
-fn a_kit_with_a_stray_file_is_kept_whole() {
+fn a_kit_with_a_stray_file_keeps_only_what_assembly_cannot_write() {
     let fx = Fx::new();
     fx.full_version();
     fx.assemble().unwrap();
@@ -426,6 +426,9 @@ fn a_kit_with_a_stray_file_is_kept_whole() {
     std::fs::write(kit.join("notes.txt"), b"mine").unwrap();
     std::fs::create_dir_all(kit.join("tools/sub")).unwrap();
     std::fs::write(kit.join("tools/sub/x.sh"), b"echo x").unwrap();
+    // An edited listed file is the person's now; litter is no one's.
+    std::fs::write(kit.join("scripts/restore.sh"), b"my restore").unwrap();
+    std::fs::write(kit.join("scripts/.DS_Store"), b"finder").unwrap();
     fx.host(b"host v2");
     let done = fx.assemble().unwrap();
     assert!(done.changed);
@@ -442,9 +445,22 @@ fn a_kit_with_a_stray_file_is_kept_whole() {
         std::fs::read(kept.join("tools/sub/x.sh")).unwrap(),
         b"echo x"
     );
-    for f in &generated {
-        assert!(kept.join(f).is_file(), "{f}: the old tree is kept whole");
-    }
+    // What an assembly writes again is gone; the sums and KIT.toml say which kit this was.
+    assert_eq!(
+        files(kept),
+        [
+            "KIT.toml",
+            "SHA256SUMS",
+            "notes.txt",
+            "scripts/restore.sh",
+            "tools/sub/x.sh"
+        ]
+    );
+    assert!(generated.contains(&"scripts/restore.sh".to_string()));
+    assert_eq!(
+        std::fs::read(kept.join("scripts/restore.sh")).unwrap(),
+        b"my restore"
+    );
     assert!(kept_note(&done.kept).contains("kit-extra/"));
     assert_eq!(files(&kit), generated);
     assert_eq!(std::fs::read(kit.join(HOST)).unwrap(), b"host v2");
@@ -456,6 +472,86 @@ fn a_kit_with_a_stray_file_is_kept_whole() {
     fx.host(b"host v3");
     assert_eq!(fx.assemble().unwrap().kept.len(), 1);
     assert_eq!(fx.kept().len(), 2);
+}
+
+#[test]
+fn os_litter_in_kit_is_deleted_and_keeps_nothing() {
+    let fx = Fx::new();
+    fx.full_version();
+    fx.assemble().unwrap();
+    let kit = fx.kit();
+    let generated = files(&kit);
+    for rel in [
+        ".DS_Store",
+        "._README.txt",
+        "Thumbs.db",
+        "scripts/desktop.ini",
+        "age/._x",
+        ".Spotlight-V100/Store-V2/db",
+        ".fseventsd/0000",
+        "System Volume Information/IndexerVolumeGuid",
+    ] {
+        let p = kit.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"litter").unwrap();
+    }
+    std::fs::create_dir_all(kit.join(".Trashes/501")).unwrap();
+    assert!(pristine(&kit), "litter is no one's file");
+    fx.host(b"host v2");
+    let done = fx.assemble().unwrap();
+    assert!(done.changed);
+    assert!(done.kept.is_empty(), "{:?}", done.kept);
+    assert!(!fx.archive().join("kit-extra").exists());
+    assert_eq!(files(&kit), generated);
+    assert!(!fx.leftovers());
+
+    // Litter beside a person's file goes too; only the person's file is kept.
+    std::fs::write(kit.join("notes.txt"), b"mine").unwrap();
+    std::fs::write(kit.join(".DS_Store"), b"finder").unwrap();
+    std::fs::write(kit.join("age/._x"), b"apple double").unwrap();
+    fx.host(b"host v3");
+    let done = fx.assemble().unwrap();
+    assert_eq!(done.kept.len(), 1);
+    assert_eq!(
+        files(&done.kept[0]),
+        ["KIT.toml", "SHA256SUMS", "notes.txt"]
+    );
+}
+
+#[test]
+fn a_kept_tree_with_nothing_of_a_persons_left_is_removed() {
+    let fx = Fx::new();
+    fx.full_version();
+    fx.assemble().unwrap();
+    // A whole old kit with litter: once what assembly writes and the litter are gone, nothing
+    // is left to keep, not even the sums and KIT.toml.
+    let tree = fx.archive().join(".state/kit-old");
+    std::fs::rename(fx.kit(), &tree).unwrap();
+    std::fs::write(tree.join(".DS_Store"), b"finder").unwrap();
+    assert!(prune(&tree));
+    assert!(!tree.exists());
+}
+
+#[test]
+fn a_name_too_long_or_too_deep_refuses_the_sums_without_costing_its_square() {
+    let fx = Fx::new();
+    fx.full_version();
+    fx.assemble().unwrap();
+    let kit = fx.kit();
+    let sums = std::fs::read_to_string(kit.join("SHA256SUMS")).unwrap();
+    let h = sha256_hex(b"x");
+    // 1 MiB of a/a/a/...: every prefix kept as its own string would be half a TiB.
+    let huge = vec!["a"; 1 << 19].join("/");
+    let deep = vec!["a"; 65].join("/");
+    let long = format!("a/{}", "b".repeat(4095));
+    for name in [&huge, &deep, &long] {
+        std::fs::write(kit.join("SHA256SUMS"), format!("{sums}{h}  {name}\n")).unwrap();
+        assert!(listed(&kit).is_none(), "{} bytes", name.len());
+        assert!(!pristine(&kit));
+    }
+    let ok = vec!["a"; 64].join("/");
+    std::fs::write(kit.join("SHA256SUMS"), format!("{sums}{h}  {ok}\n")).unwrap();
+    assert!(listed(&kit).is_some());
 }
 
 #[test]

@@ -33,9 +33,12 @@ pub(crate) struct Limits {
     pub idle: Duration,
     /// Connection threads; past them new connections wait in the listen backlog.
     pub conns: usize,
-    /// Threads one peer address may hold; its next connections are parked, unanswered, until
-    /// one of them ends, so one host cannot take every thread. At most `conns` are parked.
+    /// Threads one peer (`peer_key`) may hold; its next connections are parked, unanswered,
+    /// until one of them ends, so one host cannot take every thread. At most `conns` are parked.
     pub per_peer: usize,
+    /// Requests one connection may make; the last is answered with `Connection: close`, so a
+    /// steady trickle of requests cannot hold a thread for ever.
+    pub requests: usize,
     /// The slowest average a response body may be sent at, in bytes per second, after `idle`
     /// of grace, checked as the body goes out: a reader that falls `idle` behind that pace is
     /// cut off, however large the file.
@@ -48,6 +51,7 @@ impl Limits {
         idle: Duration::from_secs(60),
         conns: 32,
         per_peer: 8,
+        requests: 100,
         min_rate: 32 << 10,
     };
 }
@@ -232,7 +236,7 @@ impl Server {
             }
             match listener.accept() {
                 // `admit` checks for a stop itself, under the lock `stop` takes.
-                Ok((s, from)) => self.admit(s, from.ip()),
+                Ok((s, from)) => self.admit(s, peer_key(from.ip())),
                 Err(_) if self.state().stopped => return Ok(()),
                 // EINVAL: the socket does not listen (any more), nothing to wait for.
                 Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(e),
@@ -317,8 +321,8 @@ impl Server {
         }
     }
 
-    /// Whether a kept-alive connection should give its thread up rather than idle: every
-    /// thread is taken, or its own peer has connections parked.
+    /// Whether a kept-alive connection should give its thread up: every thread is taken, or
+    /// its own peer has connections parked.
     fn busy(&self, peer: IpAddr) -> bool {
         let c = self.state();
         c.active >= self.limits.conns || c.peers.get(&peer).is_some_and(|p| !p.parked.is_empty())
@@ -329,7 +333,7 @@ impl Server {
         let _ = s.set_nodelay(true);
         let mut buf = [0u8; HEAD_CAP];
         let mut first = self.limits.head;
-        loop {
+        for n in 1.. {
             let (len, extra) = match http::read_head(&mut s, &mut buf, first, self.limits.head) {
                 Ok(Got::Head { len, extra }) => (len, extra),
                 Ok(Got::TooLarge) => {
@@ -345,8 +349,10 @@ impl Server {
                     return linger(s);
                 }
             };
-            // No pipelining: bytes after the head end the connection after this answer.
-            let keep = req.keep_alive && !extra;
+            // No pipelining: bytes after the head end the connection after this answer. A
+            // connection that others wait on, or that reached its share of requests, ends with
+            // this answer too, however soon it would ask again.
+            let keep = req.keep_alive && !extra && n < self.limits.requests && !self.busy(peer);
             if let Err(e) = self.answer(&mut s, &req, !keep) {
                 tracing::debug!("send: {e}");
                 return;
@@ -589,6 +595,19 @@ fn linger(mut s: TcpStream) {
         if s.set_read_timeout(Some(left)).is_err() || !matches!(s.read(&mut sink), Ok(n) if n > 0) {
             break;
         }
+    }
+}
+
+/// The peer a connection's share and parking count against: an IPv4 address, or the /64 an
+/// IPv6 address is in, since one host may hold every address of its /64 (privacy addresses
+/// alone give it many). An IPv4-mapped IPv6 address is the IPv4 host it maps.
+fn peer_key(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => ip,
+        IpAddr::V6(a) => match a.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6((u128::from(a) & !u128::from(u64::MAX)).into()),
+        },
     }
 }
 

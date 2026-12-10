@@ -35,7 +35,7 @@ use std::time::{Duration, UNIX_EPOCH};
 const STATE: &str = ".state/copy.json";
 /// Trees that are only added to and replaced on the target, never deleted from it, each with
 /// the set that selects it: the personal backups, and `kit-extra/`, a person's own files beside
-/// the generated kit and the old kits assembly kept whole for them. A target's `kit/` is
+/// the generated kit and what assembly kept of old kits for them. A target's `kit/` is
 /// replaced or deleted only once what was kept of it is there too (`kept_on_target`).
 const PERSONAL: [(&str, &str); 3] = [
     ("github-repos-personal", "personal"),
@@ -682,10 +682,12 @@ fn execute(
         match kept_on_target(&ctx, &src, &dst, &limits, &plan, &mut state, &mut skipped)? {
             Ok(_) => {
                 let (entries, mark, _) = kit_scan(&kit_src, &limits)?;
+                let listed = crate::kit::sums(&kit_src);
+                let listed = listed.as_ref();
                 if k.tar {
-                    exec::copy_kit_tar(&ctx, &kit_src, &dst, &entries, in_place)?;
+                    exec::copy_kit_tar(&ctx, &kit_src, &dst, &entries, in_place, listed)?;
                 } else {
-                    exec::copy_kit_tree(&ctx, &kit_src, &dst, &entries, in_place)?;
+                    exec::copy_kit_tree(&ctx, &kit_src, &dst, &entries, in_place, listed)?;
                 }
                 state.kit = mark;
             }
