@@ -17,7 +17,9 @@ Run the scripts with sh, never directly: the drive may not allow running program
 
 Run them from the drive's preserver/ directory, or give the full path to the script. On a copy
 made to a FAT or exFAT drive the kit is one file, kit.tar: extract it first with
-"tar -xf kit.tar" (Linux, or Windows 10 and later) and use the kit/ directory it makes.
+"tar -xf kit.tar" (Linux, or Windows 10 and later) in the drive's preserver/ directory and use
+the kit/ directory it makes. The scripts that read the drive's repos or toolchains refuse to run
+from a kit anywhere else.
 
 Every program the scripts use is first copied into a private directory under
 ~/.cache/preserver (Windows: %LOCALAPPDATA%\preserver), checked against SHA256SUMS there, and
@@ -200,7 +202,8 @@ user, never as root:
   sh kit/scripts/recipes/gcc.sh [--prefix DIR]
   sh kit/scripts/recipes/musl.sh [--prefix DIR]
 
-Each takes the version named in the newest public/toolchains/<date>/SET.toml, checks the file
+Each runs only from the kit in the drive's preserver/ directory and takes the version named in
+the newest public/toolchains/<date>/SET.toml beside it, checks the file
 against that version's SHA256SUMS, installs into ~/.local/opt/NAME-VERSION (or DIR), and prints
 the line that puts it on PATH. The install appears only once complete, and a rerun leaves it as
 it is. Go, Zig and Node (on x86_64) come from their binary tarballs, Rust from its dist tarball's

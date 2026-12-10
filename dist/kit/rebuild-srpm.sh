@@ -46,13 +46,14 @@ if [ "${1:-}" = --as-root ]; then
 		[ -z "$4" ] || check "$4"
 		check "$5"
 		srpm=$2 updates=$4 key=$5
-		set -- --repofrompath="preserver-offline,$3" --setopt=preserver-offline.gpgcheck=1 \
-			--setopt="preserver-offline.gpgkey=$key"
+		# No repo files and ids no other kit script defines, each named; why: at repo() below.
+		set -- --setopt=reposdir=/dev/null --repofrompath="preserver-rebuild,$3" \
+			--setopt=preserver-rebuild.gpgcheck=1 --setopt="preserver-rebuild.gpgkey=$key" --repo=preserver-rebuild
 		if [ -n "$updates" ]; then
-			set -- "$@" --repofrompath="preserver-offline-updates,$updates" \
-				--setopt=preserver-offline-updates.gpgcheck=1 --setopt="preserver-offline-updates.gpgkey=$key"
+			set -- "$@" --repofrompath="preserver-rebuild-updates,$updates" --setopt=preserver-rebuild-updates.gpgcheck=1 \
+				--setopt="preserver-rebuild-updates.gpgkey=$key" --repo=preserver-rebuild-updates
 		fi
-		exec dnf -y "$@" --repo='preserver-offline*' builddep "$srpm"
+		exec dnf -y "$@" builddep "$srpm"
 		;;
 	*) fail "usage: --as-root mock-group|builddep" ;;
 	esac
@@ -98,18 +99,21 @@ updates_url=
 if [ -n "$updates" ]; then updates_url=$(url "$updates"); fi
 key_url=$(url "$run/fedora.gpg")
 
-# repo ID URL: dnf options for one of the drive's repos, gpgcheck on.
+# repo ID URL: dnf options for one of the drive's repos, gpgcheck on, enabled by its exact id.
+# Both dnf runs set reposdir=/dev/null: the host's repo files take no part, so offline-dnf.sh's
+# preserver-offline repos (perhaps another drive or an old mount path) are never read, and an id
+# they define cannot clash with one given here, which dnf refuses.
 repo() {
-	printf '%s\n' "--repofrompath=$1,$2" "--setopt=$1.gpgcheck=1" "--setopt=$1.gpgkey=$key_url"
+	printf '%s\n' "--repofrompath=$1,$2" "--setopt=$1.gpgcheck=1" "--setopt=$1.gpgkey=$key_url" "--repo=$1"
 }
 # download HOW: dnf download into $run/srpm from the drive's repos only, as this user.
 download() {
 	# shellcheck disable=SC2046 # repo prints one option per line, none with blanks (url encodes them)
-	dnf -q --setopt=cachedir="$run/cache" $(repo preserver-src "$(url "$src")") \
+	dnf -q --setopt=reposdir=/dev/null --setopt=cachedir="$run/cache" $(repo preserver-src "$(url "$src")") \
 		$(if [ -n "$src_updates" ]; then repo preserver-src-updates "$(url "$src_updates")"; fi) \
 		$(repo preserver-bin "$release_url") \
 		$(if [ -n "$updates_url" ]; then repo preserver-bin-updates "$updates_url"; fi) \
-		--repo='preserver-*' download "$1" --destdir="$run/srpm" "$name" >>"$run/dnf.log" 2>&1 || :
+		download "$1" --destdir="$run/srpm" "$name" >>"$run/dnf.log" 2>&1 || :
 }
 mkdir -- "$run/srpm"
 # NAME may be a binary package (its source rpm is taken) or a source package.

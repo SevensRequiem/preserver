@@ -36,8 +36,11 @@ q() {
 
 # toolchain: sets $dir to the drive's newest toolchains version, $version to this recipe's source
 # version in its SET.toml, and $prefix (unless --prefix gave one) to ~/.local/opt/NAME-VERSION.
+# Only a kit at <drive>/preserver/kit runs: a set beside a kit extracted anywhere else (/tmp, say)
+# is whatever someone put there, and its SHA256SUMS would vouch for itself.
 toolchain() {
-	sets=${kit%/*}/public/toolchains
+	on_drive
+	sets=$archive/public/toolchains
 	dir=
 	for f in "$sets"/*/SET.toml; do
 		if [ -f "$f" ]; then dir=${f%/SET.toml}; fi

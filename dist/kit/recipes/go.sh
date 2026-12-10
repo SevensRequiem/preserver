@@ -48,7 +48,7 @@ tar -xf "$run/age-src.tar.gz" -C "$run/src"
 echo "canary: building age from $src with $("$gobin" version), offline"
 (
 	cd -- "$run/src/$d"
-	GOTOOLCHAIN=local GOFLAGS=-mod=vendor GOPROXY=off GOSUMDB=off CGO_ENABLED=0 \
+	GOTOOLCHAIN=local GOFLAGS=-mod=vendor GOPROXY=off GOSUMDB=off CGO_ENABLED=0 GOWORK=off GOROOT="$prefix" \
 		GOPATH="$run/gopath" GOMODCACHE="$run/gopath/pkg/mod" GOCACHE="$run/gocache" \
 		"$gobin" build -trimpath -o "$run/bin/" ./cmd/...
 ) || die "canary failed: Go is installed, but it could not build age from $src offline"

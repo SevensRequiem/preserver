@@ -22,7 +22,8 @@ if ! installed; then
 	stage
 	(
 		cd -- "$run/$d"
-		./configure --prefix="$prefix"
+		# The dynamic loader goes to --syslibdir (default /lib), which the stage would not hold.
+		./configure --prefix="$prefix" --syslibdir="$prefix/lib"
 		make -j "$(jobs)"
 		make install DESTDIR="$tmp"
 	) || die "building musl $version failed"

@@ -742,6 +742,12 @@ ID
 sed "s|__T__|$t|g" >"$k4/dnf" <<'DNF'
 #!/bin/sh
 { printf '%s\n' "$@"; echo --; } >>__T__/dnf.args
+# Loads repos as dnf does: the host's repo files first (all of them, enabled or not), unless
+# reposdir is /dev/null; an id defined twice is refused; --repo enables whatever it matches.
+host=
+printf '%s\n' "$@" | grep -qx -- --setopt=reposdir=/dev/null ||
+	host=$(cat __T__/etc/yum.repos.d/*.repo 2>/dev/null | sed -n 's/^\[\(.*\)\]$/\1/p')
+ids=$host
 last= dest=
 for a; do
 	last=$a
@@ -749,9 +755,18 @@ for a; do
 	--repofrompath=*)
 		r=${a#--repofrompath=}
 		case ${r#*,} in file:///*) ;; *) echo "not a file:// repo: $r" >&2; exit 64 ;; esac
-		printf '%s\n' "$@" | grep -qx -- "--setopt=${r%%,*}.gpgcheck=1" || { echo "${r%%,*} without gpgcheck" >&2; exit 65; } ;;
+		printf '%s\n' "$@" | grep -qx -- "--setopt=${r%%,*}.gpgcheck=1" || { echo "${r%%,*} without gpgcheck" >&2; exit 65; }
+		printf '%s\n' $ids | grep -qxF -- "${r%%,*}" &&
+			{ echo "Failed to create repo \"${r%%,*}\": Id is present more than once in the configuration" >&2; exit 1; }
+		ids="$ids ${r%%,*}" ;;
 	--destdir=*) dest=${a#--destdir=} ;;
 	esac
+done
+for a; do
+	case $a in --repo=*) ;; *) continue ;; esac
+	for h in $host; do
+		case $h in ${a#--repo=}) echo "$a enables the host's repo $h" >&2; exit 67 ;; esac
+	done
 done
 case " $* " in
 *" download --source "*) [ "$last" = hello-libs ] || exit 1 ;;
@@ -785,6 +800,9 @@ USERMOD
 chmod +x "$k4"/* "$mockbin"/*
 cp "$repo/dist/kit/rebuild-srpm.sh" "$mnt/preserver/kit/scripts/"
 sums "$mnt/preserver/kit"
+# The route the kit sends people down: offline-dnf.sh first (for mock or rpm-build), so its
+# preserver-offline repos are in the host's repo files while rebuild-srpm runs.
+dnf GUI && [ -f "$rf" ] || fail "offline-dnf before rebuild-srpm: $(cat "$t/out")"
 echo "signed srpm" >"$t/srpm"
 srcrepo=$mnt/preserver/public/repo-fedora/fedora/releases/45/Everything/source/tree
 srpm_out=$HOME/rpmbuild/preserver
@@ -848,7 +866,7 @@ ANSWER=n rs TTY MOCK hello-libs || fail "rebuild-srpm with rpmbuild"
 	fail "rpmbuild path: $(cat "$t/out")"
 grep -q "^_topdir $XDG_CACHE_HOME/preserver/kit-run\." "$t/rpmbuild.args" || fail "rpmbuild not in the run dir"
 clean_run rebuild-srpm-rpmbuild
-ok "without mock: one sudo dnf builddep from the drive (gpgcheck on), then rpmbuild --rebuild as the user"
+ok "without mock: one sudo dnf builddep from the drive (gpgcheck on, offline-dnf's repos left out), then rpmbuild --rebuild as the user"
 rs TTY NOMOCK hello || fail "a source package name, without mock"
 grep -qx -- --arch=src "$t/dnf.args" || fail "source name not looked up with --arch=src"
 
@@ -860,6 +878,8 @@ echo "signed srpm" >"$t/srpm"
 rs TTY NOMOCK nosuch && fail "built a package the drive lacks"
 grep -q "have no package or source package named nosuch" "$t/out" && no_root nosuch &&
 	ok "an unsigned source rpm or a missing package is refused before any build" || fail "no missing message"
+[ "$(grep -cx -- --setopt=reposdir=/dev/null "$t/dnf.args")" -eq 2 ] || fail "a dnf download read the host's repo files"
+rm "$rf"
 
 # Toolchain recipes: a kit with the recipes and an age source tarball, a toolchains set with Go
 # and Rust (fake tarballs, gzip whatever their names say: tar reads the compression from the
@@ -881,7 +901,8 @@ cat >"$t/gotar/go/bin/go" <<'GO'
 case $1 in
 version) echo "go version go1.25.5 linux" ;;
 build)
-	[ "$GOTOOLCHAIN $GOFLAGS $GOPROXY" = "local -mod=vendor off" ] || { echo "not offline" >&2; exit 1; }
+	[ "$GOTOOLCHAIN $GOFLAGS $GOPROXY $GOWORK" = "local -mod=vendor off off" ] || { echo "not offline" >&2; exit 1; }
+	[ "$GOROOT" = "${0%/bin/go}" ] || { echo "GOROOT $GOROOT is not this Go" >&2; exit 1; }
 	[ -f vendor/modules.txt ] && [ "$2 $3 $5" = "-trimpath -o ./cmd/..." ] || exit 1
 	printf '#!/bin/sh\ncase $1 in -o) echo AGE-SECRET-KEY-1 >"$2" ;; -y) echo age1fake ;; esac\n' >"$4/age-keygen"
 	printf '#!/bin/sh\ncase $1 in -r) sed "s/^/enc:/" ;; -d) sed "s/^enc://" ;; esac\n' >"$4/age"
@@ -934,7 +955,8 @@ SET
 tc() {
 	local r=$1
 	shift
-	PATH=$k4:$fakes:$base "$t/base/sh" "$tck/scripts/recipes/$r.sh" "$@" >"$t/out" 2>&1
+	FAKE_MNT=$t/tc GOROOT=/elsewhere GOWORK=$t/go.work PATH=$k4:$fakes:$base \
+		"$t/base/sh" "$tck/scripts/recipes/$r.sh" "$@" >"$t/out" 2>&1
 }
 gopfx=$HOME/.local/opt/go-1.25.5
 
@@ -958,6 +980,17 @@ grep -q "go/go1.25.5.linux-$goarch.tar.gz: does not match $ver_dir/SHA256SUMS, r
 	fail "tampered Go: $(cat "$t/out")"
 ok "the Go recipe refuses a tarball whose hash does not match the set's SHA256SUMS, and installs nothing"
 cp "$t/go.tar.gz" "$ver_dir/go/go1.25.5.linux-$goarch.tar.gz"
+
+# A kit extracted off the drive (into /tmp, say) beside a toolchains set someone else put there,
+# whose SHA256SUMS matches its own tarballs: refused before the set is read.
+cp -r "$tcd" "$t/away"
+FAKE_RAW=$t/media PATH=$k4:$fakes:$base "$t/base/sh" "$t/away/kit/scripts/recipes/go.sh" >"$t/out" 2>&1 &&
+	fail "a recipe ran from a kit off the drive"
+grep -q "not in the preserver folder of the drive" "$t/out" && [ ! -e "$gopfx" ] &&
+	[ -z "$(find "$HOME/.local/opt" -mindepth 1 -maxdepth 1 2>/dev/null)" ] && clean_run go-away ||
+	fail "kit off the drive: $(cat "$t/out")"
+rm -rf "$t/away"
+ok "a recipe refuses a kit that is not at <drive>/preserver/kit, and installs nothing"
 
 tc go || fail "go recipe: $(cat "$t/out")"
 [ -x "$gopfx/bin/go" ] && [ "$(head -n 1 "$gopfx/.preserver-recipe")" = "recipe go go1.25.5" ] || fail "Go not installed in $gopfx"
