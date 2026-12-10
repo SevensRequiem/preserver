@@ -60,15 +60,22 @@ impl std::fmt::Display for TouchMissing {
 
 impl std::error::Error for TouchMissing {}
 
-/// `files` and the directories holding them, each once: the `sync_paths` list for files that
-/// were written and renamed into place.
-pub(crate) fn with_parents<'a>(files: impl IntoIterator<Item = &'a Path>) -> Vec<PathBuf> {
+/// `paths` (each under `root`) and every directory from their parents up to `root` itself, each
+/// once: the `sync_paths` list for paths written, renamed or created under `root`. Every
+/// ancestor is listed, not only the parent, because a directory made on the way (`ensure_dir`,
+/// `create_dir_all`) is an entry in the one above it.
+pub(crate) fn with_parents<'a>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Vec<PathBuf> {
     let mut out = std::collections::BTreeSet::new();
-    for f in files {
-        if let Some(dir) = f.parent() {
-            out.insert(dir.to_path_buf());
+    for p in paths {
+        out.insert(p.to_path_buf());
+        for dir in p.ancestors().skip(1).take_while(|a| a.starts_with(root)) {
+            if !out.insert(dir.to_path_buf()) {
+                break;
+            }
         }
-        out.insert(f.to_path_buf());
     }
     out.into_iter().collect()
 }
@@ -95,11 +102,38 @@ mod tests {
 
     #[test]
     fn with_parents_lists_each_file_and_directory_once() {
-        let got = with_parents([Path::new("/t/a/x"), Path::new("/t/a/y"), Path::new("/t/z")]);
+        let got = with_parents(
+            Path::new("/t"),
+            [Path::new("/t/a/x"), Path::new("/t/a/y"), Path::new("/t/z")],
+        );
         let want: Vec<PathBuf> = ["/t", "/t/a", "/t/a/x", "/t/a/y", "/t/z"]
             .iter()
             .map(PathBuf::from)
             .collect();
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn with_parents_lists_every_directory_up_to_root_and_none_above() {
+        // `m/n` may be new, so `m` gained an entry and `r` may have too.
+        let got = with_parents(Path::new("/d/r"), [Path::new("/d/r/m/n/f")]);
+        let want: Vec<PathBuf> = ["/d/r", "/d/r/m", "/d/r/m/n", "/d/r/m/n/f"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(got, want);
+        let shallow_first = with_parents(
+            Path::new("/d"),
+            [
+                Path::new("/d/a"),
+                Path::new("/d/a/b/c"),
+                Path::new("/d/x/y"),
+            ],
+        );
+        let want: Vec<PathBuf> = ["/d", "/d/a", "/d/a/b", "/d/a/b/c", "/d/x", "/d/x/y"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(shallow_first, want);
     }
 }

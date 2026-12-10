@@ -712,11 +712,16 @@ fn execute(
     let _ = std::fs::remove_file(dst.join(".INDEX.html.tmp"));
     index::write(&cat, &dst)?;
     // Personal files, sets and the kit were flushed as each was written; what is left is the
-    // state file, the index and the entries deletes and swaps changed in these directories.
-    let mut changed = platform::with_parents([state_file.as_path()]);
-    changed.extend([dst.join("INDEX.html"), dst.clone(), dst.join("public")]);
-    changed.extend(plan.sets.iter().map(|s| dst.join("public").join(&s.name)));
-    platform::sync_paths(&dst, &changed)?;
+    // state file, the index and the entries deletes and swaps changed in these directories, up
+    // to the target's root, which gained `preserver/` on a first run.
+    let mut listed = vec![
+        state_file.clone(),
+        dst.join("INDEX.html"),
+        dst.join("public"),
+    ];
+    listed.extend(plan.sets.iter().map(|s| dst.join("public").join(&s.name)));
+    let changed = platform::with_parents(&root, listed.iter().map(PathBuf::as_path));
+    platform::sync_paths(&root, &changed)?;
     if !skipped.is_empty() {
         let names: Vec<&str> = skipped.iter().take(5).map(|(n, _)| n.as_str()).collect();
         let fix = if skipped.iter().any(|(_, r)| r == plan::FAT_REASON) {

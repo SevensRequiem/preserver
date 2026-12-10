@@ -251,7 +251,7 @@ pub(crate) fn copy_personal(
         written.push((f.rel.clone(), h));
     }
     if !check.is_empty() {
-        let changed = platform::with_parents(check.iter().map(|(p, _)| p.as_path()));
+        let changed = platform::with_parents(dst, check.iter().map(|(p, _)| p.as_path()));
         platform::sync_paths(dst, &changed).with_context(|| dst.display().to_string())?;
         verify(&check)?;
     }

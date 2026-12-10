@@ -501,7 +501,7 @@ fn roll(tree: &Path, j: &Journal, exch: bool, tick: Tick) -> Result<()> {
             .flat_map(|s| &s.replace)
             .map(|a| rel_path(tree, a)),
     );
-    let mut changed = platform::with_parents(moved.iter().map(PathBuf::as_path));
+    let mut changed = platform::with_parents(tree, moved.iter().map(PathBuf::as_path));
     changed.push(book(tree));
     platform::sync_paths(tree, &changed).with_context(|| tree.display().to_string())?;
     let tsv = read_tsv(&live)?;
@@ -1184,8 +1184,8 @@ impl Gen {
         }
     }
 
-    /// The files this generation wrote into the live tree, with their directories: the
-    /// `sync_paths` list before the swap. Incoming files are in the stage.
+    /// The files this generation wrote into the live tree, with every directory up to the tree:
+    /// the `sync_paths` list before the swap. Incoming files are in the stage.
     fn landed(&self) -> Vec<PathBuf> {
         let files: Vec<PathBuf> = self
             .want
@@ -1193,7 +1193,7 @@ impl Gen {
             .filter(|w| w.lands && !w.incoming)
             .map(|w| self.dest(w))
             .collect();
-        platform::with_parents(files.iter().map(PathBuf::as_path))
+        platform::with_parents(&self.tree, files.iter().map(PathBuf::as_path))
     }
 
     fn whole(&self) -> Whole {
@@ -2366,10 +2366,12 @@ mod tests {
                 Next::OverBudget { .. } => unreachable!(),
             }
         }
-        let want: Vec<PathBuf> = ["pool/d", "pool/d/e"]
+        // `pool/d` is new, so `pool` gained an entry; the tree is listed as the root.
+        let mut want: Vec<PathBuf> = ["pool", "pool/d", "pool/d/e"]
             .iter()
             .map(|p| rel_path(tree, p))
             .collect();
+        want.insert(0, tree.clone());
         assert_eq!(g.landed(), want);
         g.commit().unwrap();
         assert_eq!(visible(tree)["pool/d/e"], b"e");

@@ -91,10 +91,11 @@ fn tn(task: &str) -> String {
     format!(r"\preserver\{task}")
 }
 
-/// The schtasks.exe calls, in order. Install ends the running tasks, so the new XML and binary
-/// take effect, and starts them again. `present(task)` says whether that task is registered:
-/// only those are deleted, and deleting one must succeed (a task registered from an elevated
-/// prompt refuses a plain user), so a removal is never reported that did not happen.
+/// The schtasks.exe calls, in order. Install deletes the retired tasks first, so a delete that
+/// fails stops it before the running tasks are touched; then it ends them, so the new XML and
+/// binary take effect, and starts them again. `present(task)` says whether that task is
+/// registered: only those are deleted, and deleting one must succeed (a task registered from an
+/// elevated prompt refuses a plain user), so a removal is never reported that did not happen.
 /// `xml(task)` is where that task's XML was written.
 pub(crate) fn steps(
     uninstall: bool,
@@ -114,6 +115,9 @@ pub(crate) fn steps(
         }
         return out;
     }
+    for t in RETIRED {
+        remove(&mut out, t);
+    }
     for t in TASKS {
         out.push(step(false, &["/End", "/TN", &tn(t)]));
     }
@@ -122,9 +126,6 @@ pub(crate) fn steps(
         s.args.push(xml(t));
         s.args.push("/F".into());
         out.push(s);
-    }
-    for t in RETIRED {
-        remove(&mut out, t);
     }
     for t in TASKS {
         out.push(step(false, &["/Run", "/TN", &tn(t)]));
@@ -176,14 +177,24 @@ pub(crate) fn install(uninstall: bool) -> anyhow::Result<()> {
     let schtasks = Path::new(&root).join(r"System32\schtasks.exe");
     let dir = std::env::temp_dir();
     let file = |t: &str| dir.join(format!("preserver-{t}-{}.xml", std::process::id()));
-    let present = |t: &str| {
-        Command::new(&schtasks)
-            .args([OsString::from("/Query"), "/TN".into(), tn(t).into()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
+    // A schtasks.exe that cannot be started is an error, never "not registered": the answer
+    // decides what is deleted and whether a removal is reported.
+    let registered = || -> anyhow::Result<Vec<&'static str>> {
+        let mut out = Vec::new();
+        for t in TASKS.iter().chain(&RETIRED) {
+            let found = Command::new(&schtasks)
+                .args([OsString::from("/Query"), "/TN".into(), tn(t).into()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .context("run schtasks.exe /Query")?
+                .success();
+            if found {
+                out.push(*t);
+            }
+        }
+        Ok(out)
     };
     let mut written = Vec::new();
     let run = |written: &mut Vec<std::path::PathBuf>| -> anyhow::Result<()> {
@@ -217,7 +228,10 @@ pub(crate) fn install(uninstall: bool) -> anyhow::Result<()> {
                     .with_context(|| p.display().to_string())?;
             }
         }
-        for s in steps(uninstall, &present, &|t| file(t).into_os_string()) {
+        let have = registered()?;
+        for s in steps(uninstall, &|t| have.contains(&t), &|t| {
+            file(t).into_os_string()
+        }) {
             let mut cmd = Command::new(&schtasks);
             cmd.args(&s.args).stdin(Stdio::null()).stdout(Stdio::null());
             if !s.must {
@@ -237,12 +251,7 @@ pub(crate) fn install(uninstall: bool) -> anyhow::Result<()> {
     result?;
     if uninstall {
         // Asked again after the deletes, so success is said only when it holds.
-        let left: Vec<String> = TASKS
-            .iter()
-            .chain(&RETIRED)
-            .filter(|t| present(t))
-            .map(|t| tn(t))
-            .collect();
+        let left: Vec<String> = registered()?.into_iter().map(tn).collect();
         if !left.is_empty() {
             bail!("still registered: {}", left.join(", "));
         }
@@ -341,9 +350,13 @@ mod tests {
         let all: Vec<_> = st.iter().map(args).collect();
         let at = |a: &[&str]| all.iter().position(|s| s == a).unwrap();
         assert!(at(&["/End", "/TN", r"\preserver\daemon"]) < at(&must[1]));
+        let first_end = at(&["/End", "/TN", r"\preserver\tray"]);
         for t in RETIRED {
             let del = at(&["/Delete", "/TN", &tn(t), "/F"]);
-            assert!(del > at(&must[1]));
+            assert!(
+                del < first_end,
+                "a failed delete must stop the install before the running tasks are ended"
+            );
             assert!(
                 st[del].must,
                 "a retired task left registered fails the install"

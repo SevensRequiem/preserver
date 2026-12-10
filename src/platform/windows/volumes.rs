@@ -414,25 +414,28 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 /// Then, on FAT only, the root directory: fastfat answers a flush of its root directory with a
 /// flush of the volume (`FatCommonFlushBuffers` in Microsoft's fastfat source), and a FAT root
 /// has no ACL to refuse a user write access. exFAT and NTFS are not assumed to do the same.
+/// Both are opened by the volume's GUID path, never by the mount point: a volume mounted in a
+/// folder has that folder as its mount point, a directory on the volume holding it.
 fn flush_whole(path: &Path) -> bool {
-    let root = match volume_root(path) {
-        Ok(r) => r,
+    let name = match volume_root(path).and_then(|r| volume_name(&r)) {
+        Ok(n) => n,
         Err(e) => {
             tracing::debug!("volume of {}: {e}", path.display());
             return false;
         }
     };
-    match flush_volume(&root) {
+    match flush_volume(&name) {
         Ok(()) => return true,
-        Err(e) => tracing::debug!("flush the volume at {}: {e}", root.display()),
+        Err(e) => tracing::debug!("flush the volume {name}: {e}"),
     }
-    if !volume_info(&root).is_ok_and(|(_, fs, _)| drives::fs_name(&fs) == "vfat") {
+    let root = Path::new(&name);
+    if !volume_info(root).is_ok_and(|(_, fs, _)| drives::fs_name(&fs) == "vfat") {
         return false;
     }
-    match flush_one(&root, true) {
+    match flush_one(root, true) {
         Ok(()) => true,
         Err(e) => {
-            tracing::debug!("flush the FAT root {}: {e}", root.display());
+            tracing::debug!("flush the FAT root {name}: {e}");
             false
         }
     }
@@ -462,29 +465,42 @@ fn flush_file(p: &Path) -> io::Result<()> {
 }
 
 /// Best effort: not every filesystem accepts a flush of a directory handle, so a refusal is
-/// logged and the caller goes on.
+/// logged and the caller goes on. A mount point (the target's root, which may be a mount
+/// folder) is flushed as its volume's root: `flush_one` does not follow the reparse point, so
+/// the folder itself would be the directory on the volume that holds it.
 fn flush_dir(p: &Path) {
-    if let Err(e) = flush_one(p, true) {
+    let target = volume_name(p).map_or_else(|_| p.to_path_buf(), PathBuf::from);
+    if let Err(e) = flush_one(&target, true) {
         tracing::debug!("directory flush of {}: {e}", p.display());
     }
 }
 
-/// `root` is a mount point ending in `\`, as `volume_root` returns it.
-fn flush_volume(root: &Path) -> io::Result<()> {
-    let root = wide(root.as_os_str());
+/// `\\?\Volume{GUID}\` of the volume mounted at `dir` (a drive root or a mount folder); an
+/// error when `dir` is no mount point.
+fn volume_name(dir: &Path) -> io::Result<String> {
+    let mut point = dir.as_os_str().to_owned();
+    if !point.as_encoded_bytes().ends_with(b"\\") {
+        point.push("\\");
+    }
+    let point = wide(&point);
     let mut name = [0u16; NAME_LEN];
-    // SAFETY: `root` is a NUL-terminated mount point ending in `\`; `name` is writable for the
-    // length passed, which fits a volume GUID path.
+    // SAFETY: `point` is NUL-terminated and ends in `\`, as the call requires; `name` is
+    // writable for the length passed, which fits a volume GUID path.
     let ok = unsafe {
-        GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), len_u32(&name))
+        GetVolumeNameForVolumeMountPointW(point.as_ptr(), name.as_mut_ptr(), len_u32(&name))
     };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(drives::from_wide(&name))
+}
+
+/// `name` is a volume GUID path ending in `\`; without the `\` it opens the volume itself.
+fn flush_volume(name: &str) -> io::Result<()> {
     OpenOptions::new()
         .read(true)
         .write(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(drives::from_wide(&name).trim_end_matches('\\'))?
+        .open(name.trim_end_matches('\\'))?
         .sync_all()
 }

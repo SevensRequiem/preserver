@@ -265,7 +265,7 @@ pub(crate) fn backup_all(
     // The mirrors are plaintext copies of private repos, and git init makes what it creates 0755.
     platform::private_dir_all(&paths.mirrors)?;
     platform::restrict_dir(&paths.mirrors)?;
-    let mut wrote = 0;
+    let mut bundled = Vec::new();
     let mut failed = Vec::new();
     let mut stopped = false;
     for (n, repo) in repos.iter().enumerate() {
@@ -276,7 +276,8 @@ pub(crate) fn backup_all(
         link.ensure(hooks.stop)?;
         (hooks.on_item)(n, repos.len(), &repo.name);
         match backup_repo(paths, link, recipients, repo, today, hooks.stop) {
-            Ok(w) => wrote += usize::from(w),
+            Ok(true) => bundled.push(paths.gh_dest().join(&repo.name)),
+            Ok(false) => {}
             Err(_) if (hooks.stop)() => {
                 stopped = true;
                 break;
@@ -287,9 +288,13 @@ pub(crate) fn backup_all(
             }
         }
     }
-    let dest = paths.gh_dest();
-    platform::private_dir_all(&dest)?;
-    platform::sync_fs(&dest).context("sync")?;
+    // Each bundle and its rename were flushed in `backup_repo`; what is left is each bundled
+    // repo's directory and every directory above it that may have gained one, never the bundles
+    // of earlier runs.
+    if !bundled.is_empty() {
+        let changed = platform::with_parents(&paths.mnt, bundled.iter().map(PathBuf::as_path));
+        platform::sync_paths(&paths.mnt, &changed).context("sync")?;
+    }
     if stopped {
         return Err(Stopped.into());
     }
@@ -301,7 +306,7 @@ pub(crate) fn backup_all(
             failed.join(" ")
         );
     }
-    Ok(wrote)
+    Ok(bundled.len())
 }
 
 /// The shared ssh connection lives exactly as long as this guard, on every exit path.

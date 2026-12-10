@@ -23,7 +23,7 @@ use gix::url::Scheme;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
@@ -91,7 +91,16 @@ pub(crate) fn update(
     if scheme == Scheme::Https && (parsed.user().is_some() || parsed.password().is_some()) {
         bail!("a git URL with credentials is refused");
     }
+    // The deepest directory already there: `neutralise` creates `dir` and those above it when
+    // they are missing, and their entries are flushed at once, since a run that fails before
+    // publishing would leave the next one nothing that says they are new.
+    let existing = dir.ancestors().find(|a| a.is_dir()).map(Path::to_path_buf);
     neutralise(dir)?;
+    if let Some(top) = existing.filter(|t| t != dir) {
+        let made = ["objects/pack", "objects/info", "refs"].map(|s| dir.join(s));
+        let changed = platform::with_parents(&top, made.iter().map(PathBuf::as_path));
+        platform::sync_paths(&top, &changed).context("sync")?;
+    }
     sweep(dir)?;
     if matches!(checked, Trust::Host) {
         mark_host_packs(dir)?;
@@ -211,9 +220,17 @@ pub(crate) fn update(
         bail!("stopped");
     }
     phase("publishing");
-    platform::sync_fs(dir).context("sync")?;
+    // The packs the refs will name were flushed before `check_packs` listed them. What the
+    // transaction changes is `packed-refs` and the loose refs it deletes, nothing else.
+    let mut changed = vec![dir.join("packed-refs")];
+    changed.extend(
+        edits
+            .iter()
+            .filter_map(|e| e.name.to_path().ok().map(|p| dir.join(p))),
+    );
     transact(&repo, edits)?;
-    platform::sync_fs(dir).context("sync")?;
+    let changed = platform::with_parents(dir, changed.iter().map(PathBuf::as_path));
+    platform::sync_paths(dir, &changed).context("sync")?;
     Ok(())
 }
 
@@ -437,15 +454,31 @@ fn check_packs(
     if let Some(tip) = tips.iter().find(|t| !present(t)) {
         bail!("{tip} is to be published, but no pack holds it");
     }
-    if !unchecked.is_empty() {
-        let mut text = listed;
-        for &i in &unchecked {
-            text.push_str(&names[i]);
-            text.push('\n');
-        }
-        replace(dir, CHECKED, text.as_bytes())?;
+    let new: Vec<&str> = unchecked.iter().map(|&i| names[i].as_str()).collect();
+    mark_checked(dir, listed, &new)
+}
+
+/// Adds `new` packs to `CHECKED`, after flushing them: a later run trusts a listed pack as it
+/// is, and refs published from it must not outlive it.
+fn mark_checked(dir: &Path, mut listed: String, new: &[&str]) -> Result<()> {
+    if new.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let pack_dir = dir.join("objects/pack");
+    let files: Vec<PathBuf> = new
+        .iter()
+        .flat_map(|n| {
+            let p = pack_dir.join(n);
+            [p.with_extension("idx"), p]
+        })
+        .collect();
+    let changed = platform::with_parents(dir, files.iter().map(PathBuf::as_path));
+    platform::sync_paths(dir, &changed).context("sync")?;
+    for n in new {
+        listed.push_str(n);
+        listed.push('\n');
+    }
+    replace(dir, CHECKED, listed.as_bytes())
 }
 
 /// Calls `need` with every object the object in `bytes` names. A submodule's commit lives in

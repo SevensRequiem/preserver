@@ -607,15 +607,19 @@ fn an_assembled_kit_copies_whole_as_a_tree_and_as_a_tar() {
     std::fs::remove_dir_all(archive.join("kit")).unwrap();
     let (set, bins) = kit_inputs(&f);
     f.assemble(&set, &bins).unwrap();
-    let want: Vec<(String, Vec<u8>)> = ["KIT.toml", "SHA256SUMS", "scripts/restore.sh"]
-        .iter()
-        .map(|r| {
-            (
-                (*r).to_string(),
-                std::fs::read(archive.join("kit").join(r)).unwrap(),
-            )
-        })
-        .collect();
+    // KIT.toml holds its creation time, so each assembly is compared with its own copy.
+    let kit_files = |archive: &Path| -> Vec<(String, Vec<u8>)> {
+        ["KIT.toml", "SHA256SUMS", "scripts/restore.sh"]
+            .iter()
+            .map(|r| {
+                (
+                    (*r).to_string(),
+                    std::fs::read(archive.join("kit").join(r)).unwrap(),
+                )
+            })
+            .collect()
+    };
+    let want = kit_files(&archive);
 
     let job = f.copy(&["kit"]);
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);
@@ -632,6 +636,7 @@ fn an_assembled_kit_copies_whole_as_a_tree_and_as_a_tar() {
     let archive = f.primary().join("preserver");
     std::fs::remove_dir_all(archive.join("kit")).unwrap();
     f.assemble(&set, &bins).unwrap();
+    let want = kit_files(&archive);
     *f.fstype.lock().unwrap() = "exfat".into();
     let job = f.copy(&["kit"]);
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);

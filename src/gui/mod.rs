@@ -284,7 +284,9 @@ fn drive_choices(
     fss.iter()
         .filter(|f| f.id.parse::<crate::config::DriveId>().is_ok())
         .filter(|f| {
-            f.removable || primary.is_some_and(|p| p.matches(&f.id)) || registered.contains(&f.id)
+            f.removable
+                || primary.is_some_and(|p| crate::platform::id_matches(p, &f.id))
+                || registered.contains(&f.id)
         })
         .map(|f| {
             let label = format!(
