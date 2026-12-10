@@ -4,7 +4,7 @@
 
 use super::href::{self, Link};
 use super::listing::{join, percent_bytes, percent_decode, ver_cmp};
-use super::{Item, Resolver, dir_url, hex, name_byte, url_base, valid_file_name};
+use super::{Item, Resolver, dir_url, hex, name_byte, short_alias, url_base, valid_file_name};
 use crate::catalog::Source;
 use crate::net::download::HttpStatus;
 use anyhow::{Context, Result, bail};
@@ -69,16 +69,24 @@ fn newer(a: &str, b: &str) -> Ordering {
 /// A linked file's name: `url_base` decoded, with a space (`%20`), a byte sequence that is
 /// not UTF-8 or any other character a file name may not hold turned into one `_`, so the
 /// file is still taken rather than refused by `resolve`, which fails the whole set, or left
-/// out. A name still invalid (not starting with a letter or digit) is left for `resolve` to
-/// refuse.
+/// out. A trailing dot, which FAT, exFAT and Win32 strip, is a `_` too, and so is the `~` of
+/// an 8.3 alias shape. A name still invalid (not starting with a letter or digit) is left for
+/// `resolve` to refuse.
 fn held_name(base: &str) -> String {
-    String::from_utf8_lossy(&percent_bytes(base))
+    let mut name: String = String::from_utf8_lossy(&percent_bytes(base))
         .chars()
         .map(|c| match u8::try_from(c) {
             Ok(b) if name_byte(b) => c,
             _ => '_',
         })
-        .collect()
+        .collect();
+    let dots = name.len() - name.trim_end_matches('.').len();
+    name.truncate(name.len() - dots);
+    name.extend(std::iter::repeat_n('_', dots));
+    if short_alias(&name) {
+        name = name.replace('~', "_");
+    }
+    name
 }
 
 /// `join`, with every byte a URL may not hold raw (space, DEL, non-ASCII; `href` already
@@ -1086,6 +1094,26 @@ mod tests {
             "{paths:?}"
         );
 
+        // A trailing dot, which exFAT and vfat strip, and the `~` of an 8.3 alias shape are
+        // mapped too: `x.pdf.` would otherwise be one file with `x.pdf` there.
+        let srv = serve(&[
+            (
+                "t/index.html",
+                br#"<a href="x.pdf">a</a> <a href="x.pdf.">b</a> <a href="notes..">n</a>
+                    <a href="PROGRA~1.TXT">p</a>"#,
+            ),
+            ("t/x.pdf", b"a"),
+            ("t/x.pdf.", b"b"),
+            ("t/notes..", b"n"),
+            ("t/PROGRA~1.TXT", b"p"),
+        ]);
+        let items = r.resolve(&crawl(srv.url("t/index.html"))).unwrap();
+        let got: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            got,
+            ["index.html", "x.pdf", "x.pdf_", "notes__", "PROGRA_1.TXT"]
+        );
+
         // A mapped name that is still no file name fails the crawl, never shrinks it.
         let srv = serve(&[
             ("t/index.html", br#"<a href="%20x.pdf">x</a>"#),
@@ -1101,7 +1129,7 @@ mod tests {
         );
 
         // ... and is never requested: a server may read `..;x` or `.. ` as the parent.
-        for (href, name) in [("..;x", ".._x"), ("..%20", ".._"), ("...", "...")] {
+        for (href, name) in [("..;x", ".._x"), ("..%20", ".._"), ("...", "___")] {
             let page = format!(r#"<a href="{href}">x</a>"#);
             let srv = serve(&[("t/index.html", page.as_bytes())]);
             let err = format!(

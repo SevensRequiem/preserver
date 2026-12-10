@@ -66,9 +66,31 @@ impl std::fmt::Display for NoRelease {
     }
 }
 
-/// A file name that is safe inside the staging directory.
+/// A file name that is safe inside the staging directory, on every filesystem a drive may
+/// have. exFAT (Linux mounts it without `keep_last_dots`), vfat and Win32 NTFS strip a
+/// trailing dot, so `notes.` would be stored as `notes`: a stray `publish` deletes, or one
+/// file that `x.pdf` and `x.pdf.` both write. A trailing space is never a `name_byte`. An
+/// 8.3 alias shape (`PROGRA~1.TXT`) is refused too: on vfat, and NTFS with short names on,
+/// it opens whichever long name the filesystem gave that alias.
 pub(crate) fn valid_file_name(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_ascii_alphanumeric()) && s.bytes().all(name_byte)
+    s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && !s.ends_with('.')
+        && !short_alias(s)
+        && s.bytes().all(name_byte)
+}
+
+/// `STEM~N[.EXT]` with a stem of at most 8 and an extension of at most 3 bytes: the shape of
+/// a generated FAT short name.
+pub(super) fn short_alias(s: &str) -> bool {
+    let (stem, ext) = s.split_once('.').unwrap_or((s, ""));
+    let Some((_, n)) = stem.rsplit_once('~') else {
+        return false;
+    };
+    stem.len() <= 8
+        && ext.len() <= 3
+        && !ext.contains('.')
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
 }
 
 pub(super) fn name_byte(b: u8) -> bool {
@@ -219,7 +241,9 @@ impl Resolver<'_> {
         }
         // Folded: the stage is often on exFAT or NTFS, where `a.pdf` and `A.pdf` are one file
         // that two downloads would write at once and one verified hash would stand in for.
-        // `valid_file_name` allows ASCII only, so ASCII folding is the whole of it.
+        // `valid_file_name` allows ASCII only, so ASCII folding covers case, and its refusal
+        // of a trailing dot and of 8.3 alias shapes covers the other names such a filesystem
+        // stores as one file.
         let names: HashSet<String> = items
             .iter()
             .map(|it| it.name.to_ascii_lowercase())
@@ -746,6 +770,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn file_names_one_filesystem_would_merge_are_refused() {
+        for ok in [
+            "notes",
+            "x.pdf",
+            "a~1.tar.gz",
+            "a~b.txt",
+            "toolong~1.txt",
+            "PROGRA~1.TEXT",
+            "devdocs_en_c~1_2026-01.zim",
+            "v1.0~rc1",
+        ] {
+            assert!(valid_file_name(ok), "{ok}");
+        }
+        for bad in [
+            "notes.",
+            "x.pdf.",
+            "x..",
+            "x ",
+            "PROGRA~1",
+            "progra~1.txt",
+            "A~12.C",
+            "LONGNA~9.",
+            ".x",
+        ] {
+            assert!(!valid_file_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
     fn static_names_versions_and_side_files() {
         let srv = serve(&[
             ("a/file.bin", b"x"),
@@ -802,6 +855,23 @@ pub(crate) mod tests {
         let err = r.resolve(&cased).unwrap_err();
         assert!(
             format!("{err:#}").contains("bad or duplicate file name \"CH01.pdf\""),
+            "{err:#}"
+        );
+
+        // exFAT, vfat and Win32 store `x.pdf.` as `x.pdf`: one file for two downloads.
+        cased.assets = vec!["x.pdf".into(), "x.pdf.".into()];
+        let err = r.resolve(&cased).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("bad or duplicate file name \"x.pdf.\""),
+            "{err:#}"
+        );
+        // A sums file named so would be renamed under the stage and deleted as a stray.
+        let mut dotted = http(Resolve::Static);
+        dotted.urls = vec![srv.url("a/file.bin")];
+        dotted.sums = "SUMS.".into();
+        let err = r.resolve(&dotted).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("\"SUMS.\" is unsafe"),
             "{err:#}"
         );
 
