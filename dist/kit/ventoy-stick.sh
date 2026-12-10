@@ -3,8 +3,9 @@
 # public/isos) on a whole disk, which erases it, then copies ISOs from the drive and the kit onto
 # the stick, with a kickstart (make-ks.sh) so the Fedora netinst installs from this drive's repos.
 # Ventoy2Disk.sh is a third-party script and runs as root, one pkexec or sudo prompt, only after
-# you type the disk's model and size. The disk this drive is on and any disk with a mounted
-# filesystem are refused. Without ISO names it copies the Fedora netinst.
+# you type the disk's model and size. The disk this drive is on and any disk in use (mounted, held
+# by LUKS, LVM or md, part of a mounted multi-device filesystem, a ZFS pool member) are refused.
+# Without ISO names it copies the Fedora netinst.
 # Run it as: sh kit/scripts/ventoy-stick.sh /dev/sdX [ISO-NAME ...]
 set -eu
 export LC_ALL=C
@@ -20,27 +21,59 @@ dev_ok() {
 	esac
 }
 
-# mounted DEV: what of DEV and everything on it is mounted, one "PATH MOUNTPOINT" per line.
-mounted() {
-	l=$(lsblk -nr -o PATH,MOUNTPOINT -- "$1") || return 1
-	printf '%s\n' "$l" | awk 'NF >= 2'
+# ident DEV: what tells DEV from a disk plugged in under its name later, on one line: type, size
+# in bytes, the kernel's disk sequence number (new on every attach), serial, WWN and model.
+# util-linux before 2.39 has no DISK-SEQ column; both halves then fall back alike.
+ident() {
+	lsblk -dnrb -o TYPE,SIZE,DISK-SEQ,SERIAL,WWN,MODEL -- "$1" 2>/dev/null ||
+		lsblk -dnrb -o TYPE,SIZE,SERIAL,WWN,MODEL -- "$1"
 }
 
-# The root half: --as-root DIR DEV, run once through pkexec or sudo. It checks DEV again (a disk
-# can be mounted while you type) and runs Ventoy2Disk.sh -i from its own directory, as it needs.
+# busy DEV: why DEV cannot be erased, one "PATH what" line per reason, empty when nothing on it is
+# in use. A mount point shows only on the device mountinfo names, so a member of a mounted
+# multi-device btrfs is caught by its filesystem UUID; an open LUKS, LVM or md device shows as a
+# node stacked on DEV; ZFS holds its pool members with neither, so a zfs_member is refused outright.
+# Each column that can be empty comes last, since lsblk -r leaves an empty field blank.
+busy() {
+	l=$(lsblk -nr -o PATH,MOUNTPOINT -- "$1") || return 1
+	printf '%s\n' "$l" | awk 'NF >= 2 { print $1 " is mounted at " $2 }'
+	l=$(lsblk -nr -o TYPE,PATH -- "$1") || return 1
+	printf '%s\n' "$l" | awk '$1 != "disk" && $1 != "part" { print $2 " (" $1 ") is open on it" }'
+	l=$(lsblk -nr -o PATH,FSTYPE -- "$1") || return 1
+	printf '%s\n' "$l" | awk '$2 == "zfs_member" { print $1 " is a ZFS pool member (if its pool is really gone: wipefs -a " $1 ")" }'
+	u=$(lsblk -nr -o UUID,PATH,MOUNTPOINT) || return 1
+	l=$(lsblk -nr -o PATH,UUID -- "$1") || return 1
+	{
+		printf '%s\n' "$u" | awk 'NF == 3 { print "M", $0 }'
+		printf '%s\n' "$l" | awk 'NF == 2 { print "D", $0 }'
+	} | awk '$1 == "M" { dev[$2] = $3; at[$2] = $4; next }
+		($3 in dev) && dev[$3] != $2 { print $2 " shares its filesystem with " dev[$3] ", mounted at " at[$3] }'
+}
+
+# The root half: --as-root DIR DEV IDENT, run once through pkexec or sudo. A kernel name is reused
+# when a disk is unplugged and another plugged in, so it refuses unless DEV is still the disk the
+# user confirmed (IDENT, from ident) and nothing on it came into use while they typed or the
+# password prompt waited. Then it runs Ventoy2Disk.sh -I from its own directory, as it needs: -I,
+# since -i refuses a disk that holds Ventoy already, such as one an interrupted run left.
 if [ "${1:-}" = --as-root ]; then
 	shift
 	fail() {
 		printf '%s\n' "$*" >&2
 		exit 1
 	}
-	[ $# -eq 2 ] || fail "usage: --as-root DIR DEV"
+	[ $# -eq 3 ] || fail "usage: --as-root DIR DEV IDENT"
 	dev_ok "$2" || fail "refused device: $2"
+	case $3 in
+	'disk '*) ;;
+	*) fail "refused disk identity: $3" ;;
+	esac
 	[ -f "$1/Ventoy2Disk.sh" ] || fail "no Ventoy2Disk.sh in $1"
-	m=$(mounted "$2") || fail "lsblk cannot read $2"
-	[ -z "$m" ] || fail "$2 has a mounted filesystem now ($m); nothing was written"
+	now=$(ident "$2") || fail "lsblk cannot read $2"
+	[ "$now" = "$3" ] || fail "$2 is no longer the disk you confirmed (it was: $3; it is now: $now); nothing was written"
+	m=$(busy "$2") || fail "lsblk cannot read $2"
+	[ -z "$m" ] || fail "$2 is in use now ($m); nothing was written"
 	cd -- "$1"
-	exec sh ./Ventoy2Disk.sh -i "$2"
+	exec sh ./Ventoy2Disk.sh -I "$2"
 fi
 
 # shellcheck source=common.sh
@@ -96,18 +129,24 @@ else
 	for n in "$@"; do pick "$n"; done
 fi
 
-# The disk: whole, not this drive's, nothing on it mounted.
+# The disk: whole, not this drive's, nothing on it in use. Its identity is taken before the model
+# and size shown for confirmation, so the root half erases only the disk that was shown.
 type=$(lsblk -dn -o TYPE -- "$dev") || die "lsblk does not know $dev"
 [ "$type" = disk ] || die "$dev is a $type, not a whole disk; give the disk itself, such as /dev/sdb"
 src=$(drive_field SOURCE) && [ -n "$src" ] || die "findmnt cannot tell which device holds the drive at $drive"
 tree=$(lsblk -nr -o PATH -- "$dev") || die "lsblk cannot read $dev"
 printf '%s\n' "$tree" | grep -qxF -- "$src" && die "$dev holds this preserver drive ($src); pick another disk"
-m=$(mounted "$dev") || die "lsblk cannot read $dev"
+m=$(busy "$dev") || die "lsblk cannot read $dev"
 if [ -n "$m" ]; then
-	printf '%s\n' "$m" | awk '{ print $2 }' | grep -qx '/' && die "$dev holds the running system (/ is mounted from it); refused"
-	die "$dev has mounted filesystems; unmount them first if this is really the disk to erase:
+	printf '%s\n' "$m" | grep -q ' mounted at /$' && die "$dev holds the running system (/ is mounted from it); refused"
+	die "$dev is in use; unmount, close or export what is on it first if this is really the disk to erase:
 $m"
 fi
+id=$(ident "$dev") || die "lsblk cannot read $dev"
+case $id in
+'disk '*) ;;
+*) die "lsblk gives no identity for $dev" ;;
+esac
 bytes=$(lsblk -dnb -o SIZE -- "$dev")
 size=$(lsblk -dn -o SIZE -- "$dev" | sed 's/^ *//; s/ *$//')
 model=$(lsblk -dn -o MODEL -- "$dev" | sed 's/^ *//; s/ *$//')
@@ -184,30 +223,51 @@ printf '> '
 IFS= read -r answer || answer=
 [ "$answer" = "$confirm" ] || die "'$answer' does not match '$confirm'; nothing was written"
 
-as_root ventoy-stick.sh "run Ventoy2Disk.sh -i $dev" "$vdir" "$dev" || die "Ventoy2Disk.sh did not install Ventoy on $dev"
+as_root ventoy-stick.sh "run Ventoy2Disk.sh -I $dev" "$vdir" "$dev" "$id" || die "Ventoy2Disk.sh did not install Ventoy on $dev"
 if command -v udevadm >/dev/null 2>&1; then udevadm settle --timeout=30 || :; fi
 part=$(lsblk -nr -o PATH,LABEL -- "$dev" | awk '$2 == "Ventoy" { print $1; exit }')
 [ -n "$part" ] || die "Ventoy2Disk.sh ended, but $dev has no partition labelled Ventoy"
-udisksctl mount --block-device "$part" >/dev/null || die "udisksctl could not mount $part"
-mnt=$(lsblk -nr -o MOUNTPOINT -- "$part" | unescape)
-[ -n "$mnt" ] && [ -d "$mnt" ] || die "$part is not mounted after udisksctl mount"
+
+# mount_part: sets $mnt to where $part is mounted, mounting it with udisksctl unless something
+# (a desktop that automounts the new partition) already has.
+mount_part() {
+	mnt=$(lsblk -nr -o MOUNTPOINT -- "$part" | unescape)
+	if [ -z "$mnt" ]; then
+		udisksctl mount --block-device "$part" >/dev/null || die "udisksctl could not mount $part"
+		mnt=$(lsblk -nr -o MOUNTPOINT -- "$part" | unescape)
+	fi
+	[ -n "$mnt" ] && [ -d "$mnt" ] || die "$part is not mounted after udisksctl mount"
+}
+mount_part
 
 for r in $isos; do
-	n=${r##*/}
-	echo "copying $n"
-	cp -- "$vd/$r" "$mnt/$n"
-	got=$(sha256sum <"$mnt/$n")
-	[ "${got%% *}" = "$(listed "$r" "$vd/SHA256SUMS")" ] || die "the copy of $n on the stick does not match $vd/SHA256SUMS"
+	echo "copying ${r##*/}"
+	cp -- "$vd/$r" "$mnt/${r##*/}"
 done
 echo "copying the kit"
 cp -R -- "$kit" "$mnt/kit"
+if [ -n "$json" ]; then
+	printf '{\n  "auto_install": [\n%s\n  ]\n}\n' "$json" >"$run/ventoy.json"
+	mkdir -p -- "$mnt/ventoy"
+	cp -- "$run"/ks-*.cfg "$run/ventoy.json" "$mnt/ventoy/"
+fi
+# Hashed right after cp, the copies would be read from the page cache, not from the stick. So
+# everything is written out first (sync -f, unlike plain sync, reports write-back errors), and
+# read back after a remount, which drops the cached pages.
+echo "writing to the stick and reading it back"
+sync -f -- "$mnt" || die "writing to the stick on $dev failed; it is not usable"
+udisksctl unmount --block-device "$part" >/dev/null || die "udisksctl could not unmount $part to read the stick back"
+mount_part
+for r in $isos; do
+	got=$(sha256sum <"$mnt/${r##*/}")
+	[ "${got%% *}" = "$(listed "$r" "$vd/SHA256SUMS")" ] || die "the copy of ${r##*/} on the stick does not match $vd/SHA256SUMS"
+done
 (cd "$mnt/kit" && sha256sum -c --quiet SHA256SUMS) || die "the kit on the stick does not match its SHA256SUMS"
 if [ -n "$json" ]; then
-	mkdir -p -- "$mnt/ventoy"
-	cp -- "$run"/ks-*.cfg "$mnt/ventoy/"
-	printf '{\n  "auto_install": [\n%s\n  ]\n}\n' "$json" >"$mnt/ventoy/ventoy.json"
+	for f in "$run"/ks-*.cfg "$run/ventoy.json"; do
+		[ "$(sha256sum <"$f")" = "$(sha256sum <"$mnt/ventoy/${f##*/}")" ] || die "ventoy/${f##*/} on the stick is not what was written"
+	done
 fi
-sync
 udisksctl unmount --block-device "$part" >/dev/null || die "the stick is ready but udisksctl could not unmount $part; eject it before pulling it"
 cat <<EOF
 The Ventoy stick on $dev is ready and unmounted.

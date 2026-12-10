@@ -258,6 +258,8 @@ PKEXEC
 cat >"$fakes/sudo" <<'SUDO'
 #!/bin/sh
 echo "sudo $*" >>"$ROOTLOG"
+# $ROOTLOG.hook plays what happens while the password prompt waits.
+[ ! -x "$ROOTLOG.hook" ] || "$ROOTLOG.hook"
 [ "$1" = -- ] && shift
 exec env -i PATH="$PATH" PRESERVER_ETC="$PRESERVER_ETC" "$@"
 SUDO
@@ -427,23 +429,39 @@ safe_ks "$t/my ks.cfg" && ! grep -q inst.ks "$t/out" && ok "--out writes the giv
 FAKE_MNT=$odd mk --arch "$arch" || fail "make-ks on a mount point with odd characters"
 safe_ks "$odd/preserver/kit-extra/ks-1234-ABCD.cfg" && ok "make-ks works under a hostile mount point" || fail "odd mount"
 
-# ventoy-stick.sh: fake disks for lsblk under $devs, an info file ("TYPE|BYTES|SIZE|MODEL") and
-# a tree file ("PATH|MOUNTPOINT|LABEL" lines, mount points escaped as lsblk -r does) per disk; a
-# Ventoy release whose Ventoy2Disk.sh only rewrites the fake partition table; a udisksctl that
-# mounts the Ventoy partition at a path with blanks.
+# ventoy-stick.sh: fake disks for lsblk under $devs, an info file ("TYPE|BYTES|SIZE|MODEL|SEQ|SERIAL")
+# and a tree file ("PATH|MOUNTPOINT|LABEL|UUID|TYPE|FSTYPE" lines, mount points escaped as lsblk -r
+# does; an empty TYPE is disk on the first line, part below) per disk; $devs/old-lsblk plays a
+# util-linux without the DISK-SEQ column. A Ventoy release whose Ventoy2Disk.sh only rewrites the
+# fake partition table (mounting the new partition at once while $t/automount exists) and, like
+# the real one, refuses -i on a disk that holds Ventoy; a udisksctl that mounts the Ventoy partition
+# at a path with blanks and, while $t/lossy exists, empties the stick's ISOs on unmount, as a stick
+# that kept only what the page cache had would; a sync that logs to udisks.log, so the order of
+# writing out and remounting shows, and fails while $t/sync-fail exists.
 devs=$t/devs stick="$t/run media/Ventoy stick"
 mkdir -p "$devs"
 disk() { printf '%s\n' "$2" >"$devs/$1.info"; printf '%s\n' "${@:3}" >"$devs/$1.tree"; }
 esc_mnt=$(printf '%s' "$mnt" | sed 's/ /\\x20/g')
-disk sda 'disk|500107862016|465.8G|Samsung SSD 870' '/dev/sda||' '/dev/sda1|/boot/efi|' '/dev/sda2|/|'
-disk sdc 'disk|2000398934016|1.8T|WD Elements' '/dev/sdc||' "/dev/sdc1|$esc_mnt|preserver"
-disk sdd 'disk|31457280000|29.3G|Kingston' '/dev/sdd||' '/dev/sdd1|/run/media/u/STUFF|STUFF'
-disk sde 'disk|67108864|64M|Tiny' '/dev/sde||'
-target() { disk sdb 'disk|30752636928|28.6G|SanDisk Ultra' '/dev/sdb||' '/dev/sdb1||OLD'; rm -rf "$stick"; }
+disk sda 'disk|500107862016|465.8G|Samsung SSD 870|1|S1' '/dev/sda||' '/dev/sda1|/boot/efi|' '/dev/sda2|/|' \
+	'/dev/sda3|/home||b7f0-home||btrfs'
+disk sdc 'disk|2000398934016|1.8T|WD Elements|3|W3' '/dev/sdc||' "/dev/sdc1|$esc_mnt|preserver|1234-ABCD||exfat"
+disk sdd 'disk|31457280000|29.3G|Kingston|4|' '/dev/sdd||' '/dev/sdd1|/run/media/u/STUFF|STUFF'
+disk sde 'disk|67108864|64M|Tiny|5|' '/dev/sde||'
+disk sdf 'disk|31457280000|29.3G|Raid Member|6|' '/dev/sdf||' '/dev/sdf1|||b7f0-home||btrfs'
+disk sdg 'disk|31457280000|29.3G|Locked|8|' '/dev/sdg||' '/dev/sdg1|||c0de||crypto_LUKS' '/dev/mapper/luks-c0de||||crypt|'
+disk sdh 'disk|31457280000|29.3G|Pool|9|' '/dev/sdh||' '/dev/sdh1||tank|5150||zfs_member'
+target() { disk sdb 'disk|30752636928|28.6G|SanDisk Ultra|7|4C53' '/dev/sdb||' '/dev/sdb1||OLD'; rm -rf "$stick"; }
 target
 sed "s|__DEVS__|$devs|" >"$fakes/lsblk" <<'LSBLK'
 #!/bin/sh
 D=__DEVS__
+# rows FILE...: the tree lines with TYPE filled in.
+rows() { awk -F'|' 'BEGIN { OFS = "|" } { if ($5 == "") $5 = (FNR == 1 ? "disk" : "part"); print $1, $2, $3, $4, $5, $6 }' "$@"; }
+if [ $# -eq 3 ]; then
+	[ "$*" = "-nr -o UUID,PATH,MOUNTPOINT" ] || exit 64
+	rows "$D"/*.tree | awk -F'|' '{ print $4 " " $1 " " $2 }'
+	exit 0
+fi
 [ $# -eq 5 ] && [ "$4" = -- ] || exit 64
 dev=$5
 if [ -f "$D/${dev#/dev/}.info" ]; then disk=${dev#/dev/} whole=1; else
@@ -451,15 +469,24 @@ if [ -f "$D/${dev#/dev/}.info" ]; then disk=${dev#/dev/} whole=1; else
 	disk=${disk##*/} disk=${disk%.tree} whole=
 	[ -n "$disk" ] || { echo "lsblk: $dev: not a block device" >&2; exit 32; }
 fi
-IFS='|' read -r type bytes hsize model <"$D/$disk.info"
+IFS='|' read -r type bytes hsize model seq serial <"$D/$disk.info"
+[ -n "$whole" ] || type=part
+emodel=$(printf '%s' "$model" | sed 's/ /\\x20/g')
 # sub EXPR: EXPR for every line of the disk's tree, or the partition's line.
-sub() { awk -F'|' -v d="$dev" -v w="$whole" "w != \"\" || \$1 == d { print $1 }" "$D/$disk.tree"; }
+sub() { rows "$D/$disk.tree" | awk -F'|' -v d="$dev" -v w="$whole" "w != \"\" || \$1 == d { print $1 }"; }
 case "$1 $3" in
-"-dn TYPE") if [ -n "$whole" ]; then echo "$type"; else echo part; fi ;;
+"-dn TYPE") echo "$type" ;;
 "-dnb SIZE") echo "$bytes" ;;
 "-dn SIZE") echo "  $hsize" ;;
 "-dn MODEL") echo "$model  " ;;
+"-dnrb TYPE,SIZE,DISK-SEQ,SERIAL,WWN,MODEL")
+	[ ! -e "$D/old-lsblk" ] || { echo "lsblk: unknown column: DISK-SEQ" >&2; exit 1; }
+	echo "$type $bytes $seq $serial  $emodel" ;;
+"-dnrb TYPE,SIZE,SERIAL,WWN,MODEL") echo "$type $bytes $serial  $emodel" ;;
 "-nr PATH,MOUNTPOINT") sub '$1 " " $2' ;;
+"-nr TYPE,PATH") sub '$5 " " $1' ;;
+"-nr PATH,FSTYPE") sub '$1 " " $6' ;;
+"-nr PATH,UUID") sub '$1 " " $4' ;;
 "-nr PATH") sub '$1' ;;
 "-nr MOUNTPOINT") sub '$2' ;;
 "-nr PATH,LABEL") sub '$1 " " $3' ;;
@@ -473,21 +500,37 @@ echo "udisksctl $*" >>__T__/udisks.log
 f=$(grep -l "^$3|" __DEVS__/*.tree) || exit 1
 case $1 in
 mount) mkdir -p "__STICK__"; M=$(printf '%s' "__STICK__" | sed 's/ /\\x20/g') ;;
-unmount) M= ;;
+unmount)
+	M=
+	if [ -e __T__/lossy ]; then for i in "__STICK__"/*.iso; do : >"$i"; done; fi ;;
 *) exit 64 ;;
 esac
 P=$3 M=$M awk -F'|' 'BEGIN { OFS = "|" } $1 == ENVIRON["P"] { $2 = ENVIRON["M"] } { print }' "$f" >"$f.new" && mv "$f.new" "$f"
 UDISKS
+sed "s|__T__|$t|" >"$fakes/sync" <<'SYNC'
+#!/bin/sh
+echo "sync $*" >>__T__/udisks.log
+[ $# -eq 3 ] && [ "$1 $2" = "-f --" ] && [ -d "$3" ] || exit 64
+[ ! -e __T__/sync-fail ] || { echo "sync: error syncing '$3': Input/output error" >&2; exit 1; }
+SYNC
 mkdir -p "$t/vt/ventoy-1.0.99/boot"
 echo boot >"$t/vt/ventoy-1.0.99/boot/boot.img"
 # The fake pkexec and sudo clear the environment, so the paths are written into the script.
-sed "s|__DEVS__|$devs|; s|__T__|$t|" >"$t/vt/ventoy-1.0.99/Ventoy2Disk.sh" <<'VENTOY'
+sed "s|__DEVS__|$devs|; s|__T__|$t|; s|__STICK__|$stick|" >"$t/vt/ventoy-1.0.99/Ventoy2Disk.sh" <<'VENTOY'
 #!/bin/sh
 echo "ventoy $PWD $*" >>__T__/ventoy.log
 [ -f ./boot/boot.img ] || exit 9
 [ ! -e __T__/ventoy-fail ] || exit 1
-[ "$1" = -i ] || exit 64
-printf '%s||\n%s1||Ventoy\n%s2||VTOYEFI\n' "$2" "$2" "$2" >"__DEVS__/${2#/dev/}.tree"
+tree=__DEVS__/${2#/dev/}.tree
+case $1 in
+-i) if grep -q '|VTOYEFI' "$tree"; then echo "$2 already contains a Ventoy, use -u or -I" >&2; exit 1; fi ;;
+-I) ;;
+*) exit 64 ;;
+esac
+rm -rf "__STICK__"
+M=
+if [ -e __T__/automount ]; then mkdir -p "__STICK__"; M=$(printf '%s' "__STICK__" | sed 's/ /\\x20/g'); fi
+printf '%s||\n%s1|%s|Ventoy\n%s2||VTOYEFI\n' "$2" "$2" "$M" "$2" >"$tree"
 VENTOY
 chmod +x "$fakes"/* "$t/vt/ventoy-1.0.99/Ventoy2Disk.sh"
 vlog=$t/ventoy.log
@@ -516,10 +559,18 @@ nothing_done() {
 }
 export ANSWER="SanDisk Ultra 28.6G"
 
+sdb_id='disk 30752636928 7 4C53  SanDisk\x20Ultra'
+# udisks_log [mounted]: the udisksctl and sync calls of a run, from a Ventoy partition nobody
+# mounted, or (mounted) one the desktop mounted as soon as it appeared.
+udisks_log() {
+	[ -n "${1:-}" ] || echo 'udisksctl mount --block-device /dev/sdb1'
+	printf '%s\n' "sync -f -- $stick" 'udisksctl unmount --block-device /dev/sdb1' 'udisksctl mount --block-device /dev/sdb1' \
+		'udisksctl unmount --block-device /dev/sdb1'
+}
 vs /dev/sdb || fail "ventoy-stick"
-[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^sudo -- /.*/sh $mnt/preserver/kit/scripts/ventoy-stick.sh --as-root $XDG_CACHE_HOME/preserver/kit-run\.[^ ]*/ventoy/ventoy-1\.0\.99 /dev/sdb$" "$ROOTLOG" ||
-	fail "not one sudo call: $(cat "$ROOTLOG")"
-grep -q "^ventoy $XDG_CACHE_HOME/preserver/kit-run\.[^ ]*/ventoy/ventoy-1\.0\.99 -i /dev/sdb$" "$vlog" || fail "Ventoy2Disk.sh: $(cat "$vlog")"
+[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^sudo -- /.*/sh $mnt/preserver/kit/scripts/ventoy-stick.sh --as-root $XDG_CACHE_HOME/preserver/kit-run\.[^ ]*/ventoy/ventoy-1\.0\.99 /dev/sdb disk 30752636928 7 4C53  SanDisk\\\\x20Ultra$" "$ROOTLOG" ||
+	fail "not one sudo call with the disk's identity: $(cat "$ROOTLOG")"
+grep -q "^ventoy $XDG_CACHE_HOME/preserver/kit-run\.[^ ]*/ventoy/ventoy-1\.0\.99 -I /dev/sdb$" "$vlog" || fail "Ventoy2Disk.sh: $(cat "$vlog")"
 w=$(grep -n "third-party script" "$t/out" | head -n 1 | cut -d: -f1)
 r=$(grep -n "asking for root" "$t/out" | cut -d: -f1)
 [ -n "$w" ] && [ -n "$r" ] && [ "$w" -lt "$r" ] && grep -q "as root" "$t/out" || fail "the warning does not come before the root prompt"
@@ -529,14 +580,61 @@ grep -qF "{ \"image\": \"/$fiso\", \"template\": \"/ventoy/ks-45-$arch.cfg\", \"
 	fail "ventoy.json: $(cat "$stick/ventoy/ventoy.json")"
 grep -q "^harddrive --partition=UUID=1234-ABCD --dir=/preserver/public/repo-fedora/fedora/releases/45/" "$stick/ventoy/ks-45-$arch.cfg" || fail "no kickstart on the stick"
 safe_ks "$stick/ventoy/ks-45-$arch.cfg"
-grep -q '^/dev/sdb1||Ventoy$' "$devs/sdb.tree" && [ "$(grep -c '^udisksctl' "$t/udisks.log")" -eq 2 ] &&
-	tail -n 1 "$t/udisks.log" | grep -q '^udisksctl unmount --block-device /dev/sdb1$' || fail "not mounted and unmounted once: $(cat "$t/udisks.log")"
+grep -q '^/dev/sdb1||Ventoy$' "$devs/sdb.tree" && [ "$(cat "$t/udisks.log")" = "$(udisks_log)" ] ||
+	fail "not mounted, written out, remounted and unmounted: $(cat "$t/udisks.log")"
 clean_run ventoy
-ok "ventoy-stick warns, asks, runs Ventoy2Disk.sh -i once through sudo, copies the netinst and the kit, writes ventoy.json and the kickstart, unmounts"
+ok "ventoy-stick warns, asks, runs Ventoy2Disk.sh -I once through sudo with the disk's identity, copies the netinst and the kit, writes ventoy.json and the kickstart, checks them after a remount, unmounts"
+
+vs /dev/sdb || fail "ventoy-stick on a stick that holds Ventoy already"
+grep -q -- "-I /dev/sdb$" "$vlog" && [ "$(cat "$stick/$fiso")" = "fedora netinst" ] || fail "rerun: $(cat "$vlog")"
+target
+touch "$t/automount"
+vs /dev/sdb || fail "ventoy-stick when the desktop mounts the new partition"
+rm "$t/automount"
+[ "$(cat "$t/udisks.log")" = "$(udisks_log mounted)" ] && [ -f "$stick/kit/SHA256SUMS" ] || fail "automounted: $(cat "$t/udisks.log")"
+ok "a stick that holds Ventoy already, or whose new partition the desktop mounts, is finished"
+
+target
+touch "$t/lossy"
+vs /dev/sdb && fail "ready although the stick lost the ISO"
+rm "$t/lossy"
+grep -q "the copy of $fiso on the stick does not match" "$t/out" && ! grep -q "is ready" "$t/out" || fail "no read-back failure"
+target
+touch "$t/sync-fail"
+vs /dev/sdb && fail "ready although writing out failed"
+rm "$t/sync-fail"
+grep -q "writing to the stick on /dev/sdb failed" "$t/out" && ! grep -q "is ready" "$t/out" &&
+	[ "$(tail -n 1 "$t/udisks.log")" = "sync -f -- $stick" ] || fail "no write-back failure: $(cat "$t/udisks.log")"
+clean_run "lossy stick"
+ok "the stick is read back after a remount, not from the page cache, and a write-back error stops the run"
+
+target
+touch "$devs/old-lsblk"
+vs /dev/sdb || fail "ventoy-stick with an lsblk that has no DISK-SEQ"
+rm "$devs/old-lsblk"
+grep -q " /dev/sdb disk 30752636928 4C53  SanDisk\\\\x20Ultra$" "$ROOTLOG" || fail "identity without DISK-SEQ: $(cat "$ROOTLOG")"
+ok "without lsblk's DISK-SEQ column the disk is told by serial, WWN, model and size"
+
+# swap SCRIPT: runs ventoy-stick on /dev/sdb with SCRIPT run while the password prompt waits.
+swap() {
+	target
+	printf '#!/bin/sh\n%s\n' "$1" >"$ROOTLOG.hook"
+	chmod +x "$ROOTLOG.hook"
+	vs /dev/sdb && fail "erased after: $1"
+	rm "$ROOTLOG.hook"
+	[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && [ ! -s "$vlog" ] || fail "Ventoy2Disk.sh ran after: $1"
+}
+swap "printf '%s\\n' 'disk|30752636928|28.6G|SanDisk Ultra|12|4C53' >'$devs/sdb.info'"
+grep -qF "/dev/sdb is no longer the disk you confirmed (it was: $sdb_id; it is now: disk 30752636928 12 4C53" "$t/out" ||
+	fail "no refusal of a disk plugged in under the same name"
+swap "printf '%s\\n' '/dev/sdb||' '/dev/sdb1|/run/media/u/OLD|OLD' >'$devs/sdb.tree'"
+grep -q "/dev/sdb is in use now (/dev/sdb1 is mounted at /run/media/u/OLD)" "$t/out" || fail "no refusal of a disk mounted at the prompt"
+target
+ok "the root half refuses a disk swapped in under the same name, or mounted, while the password prompt waited"
 
 target
 vs GUI /dev/sdb "$fiso" debian-13.2.0-amd64-netinst.iso || fail "ventoy-stick with a graphical session"
-grep -q "^pkexec /.*/sh .*ventoy-stick.sh --as-root .* /dev/sdb$" "$ROOTLOG" && [ -f "$stick/debian-13.2.0-amd64-netinst.iso" ] ||
+grep -q "^pkexec /.*/sh .*ventoy-stick.sh --as-root .* /dev/sdb disk 30752636928 7 4C53  SanDisk\\\\x20Ultra$" "$ROOTLOG" && [ -f "$stick/debian-13.2.0-amd64-netinst.iso" ] ||
 	fail "pkexec or the named ISOs: $(cat "$ROOTLOG")"
 ok "with a graphical session it asks through pkexec, and copies the ISOs named"
 
@@ -552,14 +650,21 @@ grep -q "holds the running system" "$t/out" && nothing_done "system disk" || fai
 vs /dev/sdc && fail "ventoy-stick on the drive's own disk"
 grep -q "holds this preserver drive (/dev/sdc1)" "$t/out" && nothing_done "drive disk" || fail "no refusal of the drive's disk"
 vs /dev/sdd && fail "ventoy-stick on a mounted disk"
-grep -q "has mounted filesystems" "$t/out" && grep -q "/run/media/u/STUFF" "$t/out" && nothing_done "mounted" || fail "no refusal of a mounted disk"
+grep -q "/dev/sdd is in use" "$t/out" && grep -qx "/dev/sdd1 is mounted at /run/media/u/STUFF" "$t/out" && nothing_done "mounted" || fail "no refusal of a mounted disk"
+vs /dev/sdf && fail "ventoy-stick on a member of a mounted btrfs"
+grep -q "/dev/sdf is in use" "$t/out" && grep -qx "/dev/sdf1 shares its filesystem with /dev/sda3, mounted at /home" "$t/out" &&
+	nothing_done "btrfs member" || fail "no refusal of a btrfs member"
+vs /dev/sdg && fail "ventoy-stick on an open LUKS disk"
+grep -qx "/dev/mapper/luks-c0de (crypt) is open on it" "$t/out" && nothing_done "open LUKS" || fail "no refusal of an open LUKS disk"
+vs /dev/sdh && fail "ventoy-stick on a ZFS pool member"
+grep -qx "/dev/sdh1 is a ZFS pool member (if its pool is really gone: wipefs -a /dev/sdh1)" "$t/out" && nothing_done "ZFS" || fail "no refusal of a ZFS member"
 vs /dev/sdb1 && fail "ventoy-stick on a partition"
 grep -q "not a whole disk" "$t/out" && nothing_done partition || fail "no refusal of a partition"
 vs /dev/disk/by-id/usb-x && fail "ventoy-stick on a by-id path"
 grep -q "kernel name" "$t/out" && nothing_done by-id || fail "no refusal of a by-id path"
 vs /dev/sde && fail "ventoy-stick on a disk too small"
 grep -q "MiB once Ventoy is on it" "$t/out" && nothing_done small || fail "no refusal of a small disk"
-ok "the system disk, the drive's disk, mounted disks, partitions, other paths and small disks are refused before asking"
+ok "the system disk, the drive's disk, disks in use (mounted, a mounted btrfs's other member, open LUKS, ZFS), partitions, other paths and small disks are refused before asking"
 
 vs /dev/sdb nope.iso && fail "an unknown ISO"
 grep -q "has no ISO named nope.iso; it has: debian-13.2.0-amd64-netinst.iso $fiso" "$t/out" && nothing_done unknown || fail "no refusal"
@@ -587,11 +692,29 @@ vs /dev/sdb && fail "went on after Ventoy2Disk.sh failed"
 rm "$t/ventoy-fail"
 grep -q "did not install Ventoy on /dev/sdb" "$t/out" && [ ! -s "$t/udisks.log" ] && ok "a failed Ventoy2Disk.sh stops the run before mounting" || fail "no failure"
 clean_run "failed ventoy"
-vk=$mnt/preserver/kit/scripts/ventoy-stick.sh
-PATH=$fakes:$base "$t/base/sh" "$vk" --as-root "$t/vt/ventoy-1.0.99" /dev/sdd >"$t/out" 2>&1 && fail "the root half ran on a mounted disk"
-grep -q "has a mounted filesystem now" "$t/out" || fail "no refusal"
-PATH=$fakes:$base "$t/base/sh" "$vk" --as-root "$t/vt/ventoy-1.0.99" '/dev/sdb;x' >"$t/out" 2>&1 && fail "the root half took an odd device"
-grep -q "refused device" "$t/out" && ok "the root half checks the disk again" || fail "no refusal"
+# vr DEV [IDENT]: the root half alone on DEV, with IDENT (by default DEV's own) as confirmed.
+vr() {
+	: >"$vlog"
+	local id=${2-$(PATH=$fakes:$base lsblk -dnrb -o TYPE,SIZE,DISK-SEQ,SERIAL,WWN,MODEL -- "$1")}
+	PATH=$fakes:$base "$t/base/sh" "$mnt/preserver/kit/scripts/ventoy-stick.sh" --as-root "$t/vt/ventoy-1.0.99" "$1" "$id" >"$t/out" 2>&1
+}
+vr /dev/sdd && fail "the root half ran on a mounted disk"
+grep -q "/dev/sdd is in use now (/dev/sdd1 is mounted at /run/media/u/STUFF)" "$t/out" && [ ! -s "$vlog" ] || fail "no refusal"
+vr /dev/sdf && fail "the root half ran on a member of a mounted btrfs"
+grep -q "/dev/sdf is in use now (/dev/sdf1 shares its filesystem with /dev/sda3, mounted at /home)" "$t/out" && [ ! -s "$vlog" ] || fail "no refusal"
+vr /dev/sdg && fail "the root half ran on an open LUKS disk"
+grep -qF "(crypt) is open on it" "$t/out" && [ ! -s "$vlog" ] || fail "no refusal"
+vr /dev/sdh && fail "the root half ran on a ZFS member"
+grep -qF "is a ZFS pool member" "$t/out" && [ ! -s "$vlog" ] || fail "no refusal"
+vr /dev/sdb "disk 30752636928 6 4C53  SanDisk\\x20Ultra" && fail "the root half ran on another attach"
+grep -q "is no longer the disk you confirmed" "$t/out" && [ ! -s "$vlog" ] || fail "no refusal"
+vr /dev/sdb1 "part 30752636928 7 4C53  SanDisk\\x20Ultra" && fail "the root half took a partition"
+grep -q "refused disk identity" "$t/out" && [ ! -s "$vlog" ] || fail "no refusal"
+vr '/dev/sdb;x' && fail "the root half took an odd device"
+grep -q "refused device" "$t/out" && [ ! -s "$vlog" ] || fail "no refusal"
+vr /dev/sdb "$sdb_id" || fail "the root half on the confirmed disk"
+grep -q -- "-I /dev/sdb$" "$vlog" && ok "the root half checks the disk's identity and use again" || fail "no Ventoy2Disk.sh run"
+target
 
 # build-live.sh: fakes for rpm, rpmkeys and livemedia-creator. The fake livemedia-creator runs
 # the kickstart's %post --nochroot as anaconda would, against an empty image root, with the fake
@@ -639,7 +762,10 @@ mkdir -p "$res"
 echo iso >"$res/$name"
 LMC
 chmod +x "$fakes"/*
-printf 'bash-5.3-1.fc45.%s H1\nkernel-6.18-1.fc45.%s H2\ngpg-pubkey-abcd-1 X\n' "$arch" "$arch" >"$t/pkgs"
+# $t/pkgs: the installed packages as the %post's --qf prints them (NAME ARCH -CARRY NEVRA HDR,
+# CARRY an f for files and an s per script); the last is an imported key, as rpm 6.1 lists one.
+printf 'bash %s -fss bash-5.3-1.fc45.%s H1\nkernel %s -fs kernel-6.18-1.fc45.%s H2\ngpg-pubkey (none) - gpg-pubkey-abcd-1.(none) X\n' \
+	"$arch" "$arch" "$arch" "$arch" >"$t/pkgs"
 # pkgs DRIVE: the two packages, in DRIVE's Fedora 45 release and updates repos.
 pkgs() {
 	local f=$1/preserver/public/repo-fedora/fedora
@@ -704,11 +830,26 @@ check_bad "an unsigned package"
 grep -q "is not signed by a Fedora key" "$t/post.out" || fail "no signature message"
 echo hdr:H1 >"$b"
 cp "$t/pkgs" "$t/pkgs.bak"
-echo "zsh-5.9-1.fc45.$arch H3" >>"$t/pkgs"
+echo "zsh $arch -fs zsh-5.9-1.fc45.$arch H3" >>"$t/pkgs"
 check_bad "a package not in the repos"
 grep -q "not in the drive's repos" "$t/post.out" || fail "no missing-package message"
-mv "$t/pkgs.bak" "$t/pkgs"
+cp "$t/pkgs.bak" "$t/pkgs"
 ok "a package not from the drive, unsigned, or missing from its repos fails the build"
+
+# bad_pkg LINE WHAT: a build whose image also holds LINE fails, with WHAT in %post's output.
+bad_pkg() {
+	cp "$t/pkgs.bak" "$t/pkgs"
+	printf '%s\n' "$1" >>"$t/pkgs"
+	check_bad "$1"
+	grep -qF "$2" "$t/post.out" || fail "$1: $(cat "$t/post.out")"
+}
+bad_pkg "gpg-pubkey-x $arch -fs gpg-pubkey-x-1-1.$arch H9" "gpg-pubkey-x-1-1.$arch is in the image but not in the drive's repos"
+bad_pkg "gpg-pubkey (none) -s gpg-pubkey-beef-1.(none) H9" "gpg-pubkey-beef-1.(none) is in the image but not in the drive's repos"
+bad_pkg "gpg-pubkey (none) -f gpg-pubkey-beef-1.(none) H9" "gpg-pubkey-beef-1.(none) is in the image but not in the drive's repos"
+bad_pkg "gpg-pubkey x86_64 - gpg-pubkey-beef-1.x86_64 H9" "gpg-pubkey-beef-1.x86_64 is in the image but not in the drive's repos"
+bad_pkg "gpg-pubkey (none) - gpg-pubkey (none) - gpg-pubkey (none)-1-1.(none) H9" "rpm listed an unreadable package line"
+mv "$t/pkgs.bak" "$t/pkgs"
+ok "only an imported key (gpg-pubkey, no arch, no files, no scripts) is skipped; a package named like one is checked"
 
 osrel fedora 43
 bl && fail "build-live for a release the drive lacks"

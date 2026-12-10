@@ -165,11 +165,15 @@ trap 'rm -rf "\$k"' EXIT
 mkdir "\$k/db" "\$k/ks"
 rpmkeys --dbpath "\$k/db" --define "_keyringpath \$k/ks" --import "\$key"
 # The installer checks no signatures, so every package in the image must be the drive's file
-# (same header digest) and that file signed by a Fedora key.
-rpm --root "\$root" -qa --qf '%{NAME}-%{VERSION}-%{RELEASE}.%{ARCH} %{SHA256HEADER}\n' >"\$k/installed"
+# (same header digest) and that file signed by a Fedora key. Only an imported key is skipped: name
+# gpg-pubkey, no arch, and nothing an installed package could carry (files or scripts); a package
+# merely named gpg-pubkey-* is checked like any other. NAME and ARCH appear twice per line, so a
+# blank in either adds fields and the line is refused.
+rpm --root "\$root" -qa --qf '%{NAME} %{ARCH} -%|FILENAMES?{f}|%|PRETRANS?{s}|%|PREIN?{s}|%|POSTIN?{s}|%|PREUN?{s}|%|POSTUN?{s}|%|POSTTRANS?{s}|%|TRIGGERSCRIPTS?{s}|%|FILETRIGGERSCRIPTS?{s}|%|TRANSFILETRIGGERSCRIPTS?{s}| %{NAME}-%{VERSION}-%{RELEASE}.%{ARCH} %{SHA256HEADER}\n' >"\$k/installed"
 n=0
-while read -r nevra hdr; do
-	case \$nevra in gpg-pubkey-*) continue ;; esac
+while read -r name arch carry nevra hdr rest; do
+	[ -n "\$hdr" ] && [ -z "\$rest" ] || { echo "rpm listed an unreadable package line: \$name \$arch \$nevra" >&2; exit 1; }
+	if [ "\$name \$arch \$carry" = "gpg-pubkey (none) -" ]; then continue; fi
 	c=\$(printf '%s' "\$nevra" | awk '{ print tolower(substr(\$0, 1, 1)) }')
 	f=
 	for d in "\$release" "\$updates"; do

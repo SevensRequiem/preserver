@@ -139,13 +139,18 @@ ventoy/ventoy.json, so Ventoy offers the drive install at boot. Before anything 
 
   - the Ventoy release must be on the drive (public/isos/<version>/ventoy/) and match its
     SHA256SUMS; the script never downloads it;
-  - the disk this drive is on, the disk the running system is on, and any disk with a mounted
-    filesystem are refused;
+  - the disk this drive is on, the disk the running system is on, and any disk in use are
+    refused: a mounted filesystem, an open LUKS, LVM or RAID device on it, a member of a mounted
+    multi-device btrfs, a ZFS pool member;
   - the script says that it runs Ventoy2Disk.sh, a third-party script, as root, and you type the
     disk's model and size exactly as shown.
 
 Root is asked for once (a password dialog on a desktop, sudo in a terminal), only to run
-Ventoy2Disk.sh -i; the stick is then mounted with udisksctl and filled as your user.
+Ventoy2Disk.sh -I (which also replaces a Ventoy already on the stick, so an interrupted run can
+simply be repeated). Before it runs, the disk must still be the one you confirmed: a different
+disk plugged in under the same name while the password prompt waited is refused. The stick is
+then mounted with udisksctl and filled as your user, and read back after a remount, so what is
+checked is what the stick holds.
 
 Ventoy is trusted only as far as the HTTPS connection to GitHub it was downloaded over and the
 sha256.txt published beside it: Ventoy signs nothing. With Secure Boot on, Ventoy's boot loader
