@@ -1,0 +1,838 @@
+<!DOCTYPE html>
+<html lang="en" dir="ltr" style="--color--primary-hue:357;--color--primary-saturation:100%;--color--primary-lightness:55">
+  <head>
+    <meta charset="utf-8" />
+<meta name="Generator" content="Drupal 10 (https://www.drupal.org)" />
+<meta name="MobileOptimized" content="width" />
+<meta name="HandheldFriendly" content="true" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<link rel="icon" href="/themes/custom/uefi_d10_olivero/favicon.ico" type="image/vnd.microsoft.icon" />
+<link rel="canonical" href="https://uefi.org/specifications" />
+<link rel="shortlink" href="https://uefi.org/node/20" />
+
+    <title>Specifications | Unified Extensible Firmware Interface Forum</title>
+    <link rel="stylesheet" media="all" href="/sites/default/files/css/css_5fmVikVnnE7iXCDUHgHOKKwIxAWPVqYxL6AeOz_MTlE.css?delta=0&amp;language=en&amp;theme=uefi_d10_olivero&amp;include=eJx1ylEKgCAMANALKdaJZOqywXLgNNnt6z_6fo_BZI5YSLPc2C1Iwyzs1HTgFRIouokHxbJvUZjeI6GyJGCvw5ha_boi9Hz6Br3L-uVFBR9eojDl" />
+<link rel="stylesheet" media="all" href="/sites/default/files/css/css_lSTyCwrPsFbYL2mLhomlS-qNLd-taCopfyb3yv0EaCw.css?delta=1&amp;language=en&amp;theme=uefi_d10_olivero&amp;include=eJx1ylEKgCAMANALKdaJZOqywXLgNNnt6z_6fo_BZI5YSLPc2C1Iwyzs1HTgFRIouokHxbJvUZjeI6GyJGCvw5ha_boi9Hz6Br3L-uVFBR9eojDl" />
+
+    
+    
+<link rel="preload" href="/themes/custom/uefi_d10_olivero/fonts/metropolis/Metropolis-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/themes/custom/uefi_d10_olivero/fonts/metropolis/Metropolis-SemiBold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/themes/custom/uefi_d10_olivero/fonts/metropolis/Metropolis-Bold.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/themes/custom/uefi_d10_olivero/fonts/lora/lora-v14-latin-regular.woff2" as="font" type="font/woff2" crossorigin>
+    <noscript><link rel="stylesheet" href="/themes/custom/uefi_d10_olivero/css/components/navigation/nav-primary-no-js.css?tpsng7" />
+</noscript>
+  </head>
+  <body class="path-node page-node-type-page">
+        <a href="#main-content" class="visually-hidden focusable skip-link">
+      Skip to main content
+    </a>
+    
+      <div class="dialog-off-canvas-main-canvas" data-off-canvas-main-canvas>
+    
+<div id="page-wrapper" class="page-wrapper">
+  <div id="page">
+
+          <header id="header" class="site-header" data-drupal-selector="site-header" role="banner">
+
+                <div class="site-header__fixable" data-drupal-selector="site-header-fixable">
+          <div class="site-header__initial">
+            <button class="sticky-header-toggle" data-drupal-selector="sticky-header-toggle" role="switch" aria-controls="site-header__inner" aria-label="Sticky header" aria-checked="false">
+              <span class="sticky-header-toggle__icon">
+                <span></span>
+                <span></span>
+                <span></span>
+              </span>
+            </button>
+          </div>
+
+                    <div id="site-header__inner" class="site-header__inner" data-drupal-selector="site-header-inner">
+            <div class="container site-header__inner__container">
+
+              
+
+
+<div id="block-uefi-d10-olivero-site-branding" class="site-branding--bg-white site-branding block block-system block-system-branding-block">
+  
+    
+    <div class="site-branding__inner">
+          <a href="/" rel="home" class="site-branding__logo">
+        <img src="/sites/default/files/uefi_logo_red.gif" alt="Home" />
+      </a>
+              <div class="site-branding__text">
+        <div class="site-branding__name">
+          <a href="/" title="Home" rel="home">Unified Extensible Firmware Interface Forum</a>
+        </div>
+      </div>
+      </div>
+</div>
+
+<div class="header-nav-overlay" data-drupal-selector="header-nav-overlay"></div>
+
+
+                              <div class="mobile-buttons" data-drupal-selector="mobile-buttons">
+                  <button class="mobile-nav-button" data-drupal-selector="mobile-nav-button" aria-label="Main Menu" aria-controls="header-nav" aria-expanded="false">
+                    <span class="mobile-nav-button__label">Menu</span>
+                    <span class="mobile-nav-button__icon"></span>
+                  </button>
+                </div>
+
+                <div id="header-nav" class="header-nav" data-drupal-selector="header-nav">
+                  
+<div class="search-block-form block block-search-narrow" data-drupal-selector="search-block-form" id="block-uefi-d10-olivero-search-form-narrow" role="search">
+  
+    
+      <div class="content">
+      <form action="/search/node" method="get" id="search-block-form" accept-charset="UTF-8" class="search-form search-block-form">
+  <div class="js-form-item form-item js-form-type-search form-item-keys js-form-item-keys form-no-label">
+      <label for="edit-keys" class="form-item__label visually-hidden">Search</label>
+        <input title="Enter the terms you wish to search for." placeholder="Search by keyword or phrase." data-drupal-selector="edit-keys" type="search" id="edit-keys" name="keys" value="" size="15" maxlength="128" class="form-search form-element form-element--type-search form-element--api-search" />
+
+        </div>
+<div data-drupal-selector="edit-actions" class="form-actions js-form-wrapper form-wrapper" id="edit-actions"><button class="button--primary search-form__submit button js-form-submit form-submit" data-drupal-selector="edit-submit" type="submit" id="edit-submit" value="Search">
+    <span class="icon--search"></span>
+    <span class="visually-hidden">Search</span>
+</button>
+
+</div>
+
+</form>
+
+    </div>
+  </div>
+<nav  id="block-uefi-d10-olivero-main-menu" class="primary-nav block block-menu navigation menu--main" aria-labelledby="block-uefi-d10-olivero-main-menu-menu" role="navigation">
+            
+  <h2 class="visually-hidden block__title" id="block-uefi-d10-olivero-main-menu-menu">Main navigation</h2>
+  
+        
+
+
+          
+        
+    <ul  class="menu primary-nav__menu primary-nav__menu--level-1" data-drupal-selector="primary-nav-menu--level-1">
+            
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-1 primary-nav__menu-item--has-children" data-drupal-selector="primary-nav-menu-item-has-children">
+                              
+                      <a href="/about" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-1 primary-nav__menu-link--has-children" data-drupal-selector="primary-nav-menu-link-has-children" data-drupal-link-system-path="node/1">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-1">About</span>
+          </a>
+
+                                                        
+                <button class="primary-nav__button-toggle" data-drupal-selector="primary-nav-submenu-toggle-button" aria-controls="primary-menu-item-1" aria-expanded="false" aria-hidden="true" tabindex="-1">
+                  <span class="visually-hidden">About sub-navigation</span>
+                  <span class="icon--menu-toggle"></span>
+                </button>
+              
+                                      
+              <span data-drupal-selector="primary-nav-menu-🥕" class="primary-nav__menu-🥕"></span>
+    
+    <ul  class="menu primary-nav__menu primary-nav__menu--level-2" data-drupal-selector="primary-nav-menu--level-2" id="primary-menu-item-1">
+            
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/board" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="board">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Board of Directors</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/workinggroups" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/3">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Working Groups</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/learning_center/logouse" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/17">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">UEFI Logo Use</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/contact_us" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/18">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Contact</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/faq" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/4998">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">FAQs</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/inclusive_language" title="The UEFI Forum&#039;s inclusive language implementation guidelines." class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/19">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Inclusive Language</span>
+          </a>
+
+            
+                  </li>
+          </ul>
+  
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-1 primary-nav__menu-item--has-children" data-drupal-selector="primary-nav-menu-item-has-children">
+                              
+                      <a href="/membership" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-1 primary-nav__menu-link--has-children" data-drupal-selector="primary-nav-menu-link-has-children" data-drupal-link-system-path="node/4">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-1">Membership</span>
+          </a>
+
+                                                        
+                <button class="primary-nav__button-toggle" data-drupal-selector="primary-nav-submenu-toggle-button" aria-controls="primary-menu-item-12" aria-expanded="false" aria-hidden="true" tabindex="-1">
+                  <span class="visually-hidden">Membership sub-navigation</span>
+                  <span class="icon--menu-toggle"></span>
+                </button>
+              
+                                      
+              <span data-drupal-selector="primary-nav-menu-🥕" class="primary-nav__menu-🥕"></span>
+    
+    <ul  class="menu primary-nav__menu primary-nav__menu--level-2" data-drupal-selector="primary-nav-menu--level-2" id="primary-menu-item-12">
+            
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/join" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/13">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Join</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/members" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="members">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Membership List</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="https://members.uefi.org/site/login" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Member Login</span>
+          </a>
+
+            
+                  </li>
+          </ul>
+  
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-1 primary-nav__menu-item--has-children" data-drupal-selector="primary-nav-menu-item-has-children">
+                              
+                      <a href="/learning_center" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-1 primary-nav__menu-link--has-children" data-drupal-selector="primary-nav-menu-link-has-children" data-drupal-link-system-path="node/5">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-1">Education</span>
+          </a>
+
+                                                        
+                <button class="primary-nav__button-toggle" data-drupal-selector="primary-nav-submenu-toggle-button" aria-controls="primary-menu-item-123" aria-expanded="false" aria-hidden="true" tabindex="-1">
+                  <span class="visually-hidden">Education sub-navigation</span>
+                  <span class="icon--menu-toggle"></span>
+                </button>
+              
+                                      
+              <span data-drupal-selector="primary-nav-menu-🥕" class="primary-nav__menu-🥕"></span>
+    
+    <ul  class="menu primary-nav__menu primary-nav__menu--level-2" data-drupal-selector="primary-nav-menu--level-2" id="primary-menu-item-123">
+            
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/learning_center/papers" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/14">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Papers</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/learning_center/industryresources" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/15">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Industry Resources</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/learning_center/presentationsandvideos" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/16">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Presentations and Videos</span>
+          </a>
+
+            
+                  </li>
+          </ul>
+  
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-1">
+                              
+                      <a href="/blog" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-1" data-drupal-selector="primary-nav-menu-link-has-children" data-drupal-link-system-path="blog">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-1">Blog</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-1 primary-nav__menu-item--has-children" data-drupal-selector="primary-nav-menu-item-has-children">
+                              
+                      <a href="/pressroom" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-1 primary-nav__menu-link--has-children" data-drupal-selector="primary-nav-menu-link-has-children" data-drupal-link-system-path="node/4217">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-1">News</span>
+          </a>
+
+                                                        
+                <button class="primary-nav__button-toggle" data-drupal-selector="primary-nav-submenu-toggle-button" aria-controls="primary-menu-item-12345" aria-expanded="false" aria-hidden="true" tabindex="-1">
+                  <span class="visually-hidden">News sub-navigation</span>
+                  <span class="icon--menu-toggle"></span>
+                </button>
+              
+                                      
+              <span data-drupal-selector="primary-nav-menu-🥕" class="primary-nav__menu-🥕"></span>
+    
+    <ul  class="menu primary-nav__menu primary-nav__menu--level-2" data-drupal-selector="primary-nav-menu--level-2" id="primary-menu-item-12345">
+            
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/pressreleases" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="pressreleases">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Press Releases</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/memberpressreleases" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="memberpressreleases">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Member Releases</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/industrycoverage" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="industrycoverage">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Industry Coverage</span>
+          </a>
+
+            
+                  </li>
+          </ul>
+  
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-1 primary-nav__menu-item--has-children" data-drupal-selector="primary-nav-menu-item-has-children">
+                              
+                      <a href="/events" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-1 primary-nav__menu-link--has-children" data-drupal-selector="primary-nav-menu-link-has-children" data-drupal-link-system-path="node/6">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-1">Events</span>
+          </a>
+
+                                                        
+                <button class="primary-nav__button-toggle" data-drupal-selector="primary-nav-submenu-toggle-button" aria-controls="primary-menu-item-123456" aria-expanded="false" aria-hidden="true" tabindex="-1">
+                  <span class="visually-hidden">Events sub-navigation</span>
+                  <span class="icon--menu-toggle"></span>
+                </button>
+              
+                                      
+              <span data-drupal-selector="primary-nav-menu-🥕" class="primary-nav__menu-🥕"></span>
+    
+    <ul  class="menu primary-nav__menu primary-nav__menu--level-2" data-drupal-selector="primary-nav-menu--level-2" id="primary-menu-item-123456">
+            
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/events/upcoming" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="events/upcoming">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Upcoming Events</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/events/past" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="events/past">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Past Events</span>
+          </a>
+
+            
+                  </li>
+          </ul>
+  
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-1 primary-nav__menu-item--active-trail primary-nav__menu-item--has-children" data-drupal-selector="primary-nav-menu-item-has-children">
+                              
+                      <a href="/specsandtesttools" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-1 primary-nav__menu-link--active-trail primary-nav__menu-link--has-children" data-drupal-selector="primary-nav-menu-link-has-children" data-drupal-link-system-path="node/7">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-1">Developers</span>
+          </a>
+
+                                                        
+                <button class="primary-nav__button-toggle" data-drupal-selector="primary-nav-submenu-toggle-button" aria-controls="primary-menu-item-1234567" aria-expanded="false" aria-hidden="true" tabindex="-1">
+                  <span class="visually-hidden">Developers sub-navigation</span>
+                  <span class="icon--menu-toggle"></span>
+                </button>
+              
+                                      
+              <span data-drupal-selector="primary-nav-menu-🥕" class="primary-nav__menu-🥕"></span>
+    
+    <ul  class="menu primary-nav__menu primary-nav__menu--level-2" data-drupal-selector="primary-nav-menu--level-2" id="primary-menu-item-1234567">
+            
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2 primary-nav__menu-item--active-trail">
+                              
+                      <a href="/specifications" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2 primary-nav__menu-link--active-trail is-active" data-drupal-link-system-path="node/20" aria-current="page">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Specifications Library</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/revocationlistfile" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/5171">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Secure Boot Revocation List</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/testtools" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/29">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Test Tools</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/registries" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/24">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">Registries</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/uefi" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/23">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">UEFI Support Documents</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/acpi" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/22">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">ACPI Support Documents</span>
+          </a>
+
+            
+                  </li>
+          </ul>
+  
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-1 primary-nav__menu-item--has-children" data-drupal-selector="primary-nav-menu-item-has-children">
+                              
+                      <a href="/public_support" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-1 primary-nav__menu-link--has-children" data-drupal-selector="primary-nav-menu-link-has-children" data-drupal-link-system-path="node/8">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-1">Public Support</span>
+          </a>
+
+                                                        
+                <button class="primary-nav__button-toggle" data-drupal-selector="primary-nav-submenu-toggle-button" aria-controls="primary-menu-item-12345678" aria-expanded="false" aria-hidden="true" tabindex="-1">
+                  <span class="visually-hidden">Public Support sub-navigation</span>
+                  <span class="icon--menu-toggle"></span>
+                </button>
+              
+                                      
+              <span data-drupal-selector="primary-nav-menu-🥕" class="primary-nav__menu-🥕"></span>
+    
+    <ul  class="menu primary-nav__menu primary-nav__menu--level-2" data-drupal-selector="primary-nav-menu--level-2" id="primary-menu-item-12345678">
+            
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/security" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/9">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">USRT - Security Issues</span>
+          </a>
+
+            
+                  </li>
+      
+                          
+        
+        
+        <li class="primary-nav__menu-item primary-nav__menu-item--link primary-nav__menu-item--level-2">
+                              
+                      <a href="/FWOSForum" class="primary-nav__menu-link primary-nav__menu-link--link primary-nav__menu-link--level-2" data-drupal-link-system-path="node/10">            <span class="primary-nav__menu-link-inner primary-nav__menu-link-inner--level-2">FW/OS Forum</span>
+          </a>
+
+            
+                  </li>
+          </ul>
+  
+            
+                  </li>
+          </ul>
+  
+
+
+  </nav>
+
+
+                  
+
+  <div class="region region--secondary-menu">
+    <div class="search-block-form block block-search-wide" data-drupal-selector="search-block-form-2" id="block-uefi-d10-olivero-search-form-wide" role="search">
+  
+    
+      <button class="block-search-wide__button" aria-label="Search Form" data-drupal-selector="block-search-wide-button">
+      <svg xmlns="http://www.w3.org/2000/svg" width="22" height="23" viewBox="0 0 22 23">
+  <path fill="currentColor" d="M21.7,21.3l-4.4-4.4C19,15.1,20,12.7,20,10c0-5.5-4.5-10-10-10S0,4.5,0,10s4.5,10,10,10c2.1,0,4.1-0.7,5.8-1.8l4.5,4.5c0.4,0.4,1,0.4,1.4,0S22.1,21.7,21.7,21.3z M10,18c-4.4,0-8-3.6-8-8s3.6-8,8-8s8,3.6,8,8S14.4,18,10,18z"/>
+</svg>
+      <span class="block-search-wide__button-close"></span>
+    </button>
+
+        <div class="block-search-wide__wrapper" data-drupal-selector="block-search-wide-wrapper" tabindex="-1">
+      <div class="block-search-wide__container">
+        <div class="block-search-wide__grid">
+          <form action="/search/node" method="get" id="search-block-form--2" accept-charset="UTF-8" class="search-form search-block-form">
+  <div class="js-form-item form-item js-form-type-search form-item-keys js-form-item-keys form-no-label">
+      <label for="edit-keys--2" class="form-item__label visually-hidden">Search</label>
+        <input title="Enter the terms you wish to search for." placeholder="Search by keyword or phrase." data-drupal-selector="edit-keys" type="search" id="edit-keys--2" name="keys" value="" size="15" maxlength="128" class="form-search form-element form-element--type-search form-element--api-search" />
+
+        </div>
+<div data-drupal-selector="edit-actions" class="form-actions js-form-wrapper form-wrapper" id="edit-actions--2"><button class="button--primary search-form__submit button js-form-submit form-submit" data-drupal-selector="edit-submit" type="submit" id="edit-submit--2" value="Search">
+    <span class="icon--search"></span>
+    <span class="visually-hidden">Search</span>
+</button>
+
+</div>
+
+</form>
+
+        </div>
+      </div>
+    </div>
+  </div>
+
+  </div>
+
+                </div>
+                          </div>
+          </div>
+        </div>
+      </header>
+    
+    <div id="main-wrapper" class="layout-main-wrapper layout-container">
+      <div id="main" class="layout-main">
+        <div class="main-content">
+          <a id="main-content" tabindex="-1"></a>
+          
+          <div class="main-content__container container">
+            
+
+  <div class="region region--highlighted grid-full layout--pass--content-medium">
+    <div data-drupal-messages-fallback class="hidden messages-list"></div>
+
+  </div>
+
+            
+
+  <div class="region region--breadcrumb grid-full layout--pass--content-medium">
+    
+
+<div id="block-uefi-d10-olivero-breadcrumbs" class="block block-system block-system-breadcrumb-block">
+  
+    
+      <div class="block__content">
+        <nav class="breadcrumb" role="navigation" aria-labelledby="system-breadcrumb">
+    <h2 id="system-breadcrumb" class="visually-hidden">Breadcrumb</h2>
+    <div class="breadcrumb__content">
+      <ol class="breadcrumb__list">
+                  <li class="breadcrumb__item">
+                          <a href="/" class="breadcrumb__link">Home</a>
+                      </li>
+                  <li class="breadcrumb__item">
+                          <a href="/specsandtesttools" class="breadcrumb__link">Developers</a>
+                      </li>
+                  <li class="breadcrumb__item">
+                          Specifications
+                      </li>
+              </ol>
+    </div>
+  </nav>
+
+    </div>
+  </div>
+
+  </div>
+
+
+                          <main role="main">
+                
+
+  <div class="region region--content-above grid-full layout--pass--content-medium">
+    
+
+
+<div id="block-uefi-d10-olivero-page-title" class="block block-core block-page-title-block">
+  
+  
+
+  <h1 class="title page-title">
+<span>Specifications</span>
+</h1>
+
+
+  
+</div>
+
+  </div>
+
+                
+
+  <div class="region region--content grid-full layout--pass--content-medium" id="content">
+    
+
+<div id="block-uefi-d10-olivero-content" class="block block-system block-system-main-block">
+  
+    
+      <div class="block__content">
+      
+
+<article data-history-node-id="20" class="node node--type-page node--view-mode-full">
+  <header class="">
+    
+          
+      </header>
+  <div class="node__content">
+          <div class="layout layout--onecol">
+    <div  class="layout__region layout__region--content">
+      
+
+<div class="block block-layout-builder block-field-blocknodepagebody">
+  
+    
+      <div class="block__content">
+      
+            <div class="text-content clearfix field field--name-body field--type-text-with-summary field--label-hidden field__item"><h3><strong>ACCESS TO THE UEFI SPECIFICATIONS</strong></h3><p>The UEFI Specifications identified below are available for downloading and to read only.&nbsp; By downloading any of the UEFI Specifications, you acknowledge that no license, express or implied, is granted to you to distribute, additionally reproduce, implement or otherwise use for any purpose (other than to read only) the UEFI Specifications, and that all rights, title and interest in and to the UEFI Specifications, including all intellectual property rights of any type whatsoever, are owned by the UEFI Forum, or subject to rights granted to the UEFI Forum.</p><p>A license to distribute, additionally reproduce, implement or otherwise use (other than to read only) the UEFI Specifications can be obtained by executing and returning the&nbsp;<a href="/sites/default/files/resources/UEFI_Adopters_Agreement_100907.pdf">UEFI Adopter Membership Agreement</a>&nbsp;(free membership). You may send your completed UEFI Adopter Membership Agreement to UEFI Administration at&nbsp;<a href="/cdn-cgi/l/email-protection#99f8fdf4f0f7d9ecfcfff0b7f6ebfe"><span class="__cf_email__" data-cfemail="5f3e3b3236311f2a3a393671302d38">[email&#160;protected]</span></a>.</p><h4><strong>CONTRIBUTORS TO THE UEFI SPECIFICATIONS</strong></h4><p>Many people have contributed to the content of UEFI specifications, including the following:</p><ul><li>ACPI Specification Working Group (ASWG)</li><li>UEFI Specification Working Group (USWG)</li><li>PI Specification Working Group (PIWG)</li><li>Tianocore Community Members</li><li>Code First submitters to be listed in each specification release</li></ul><p>&nbsp;</p><h3><strong>Latest Versions of the UEFI Specifications</strong></h3><h4 id="ACPI"><strong>ACPI Specification</strong></h4><ul><li><a href="https://uefi.org/sites/default/files/resources/ACPI_Spec_6.6.pdf">ACPI Specification Version 6.6 (released May 2025)&nbsp;</a> (<a href="https://uefi.org/sites/default/files/resources/ACPI_Spec_6.6.pdf">PDF</a>)&nbsp; (<a href="/specs/ACPI/6.6/">HTML</a>)</li></ul><p>Previous Versions of the ACPI Specification:</p><ul><li><a href="https://uefi.org/sites/default/files/resources/ACPI_Spec_6.5a_Final.pdf">ACPI Specification Version 6.5a (released December 2024)</a> (<a href="https://uefi.org/sites/default/files/resources/ACPI_Spec_6.5a_Final.pdf">PDF</a>) (<a href="https://uefi.org/specs/ACPI/6.5_A/">HTML</a>)</li><li><a href="https://uefi.org/sites/default/files/resources/ACPI_Spec_6_5_Aug29.pdf">ACPI Specification Version 6.5 (released August 2022)&nbsp;</a> (<a href="/sites/default/files/resources/ACPI_Spec_6_5_Aug29.pdf">PDF</a>)&nbsp; (<a href="https://uefi.org/specs/ACPI/6.5/">HTML</a>)</li><li><a href="https://uefi.org/sites/default/files/resources/ACPI_Spec_6_4_A_final_Aug29.pdf">ACPI Specification Version 6.4 Errata A (released August 2022)</a> (<a href="/sites/default/files/resources/ACPI_Spec_6_4_A_final_Aug29.pdf">PDF</a>) (<a href="https://uefi.org/specs/ACPI/6.4_A/">HTML</a>)</li><li><a href="/sites/default/files/resources/ACPI_Spec_6_4_Jan22.pdf">ACPI Specification Version 6.4 (January 2021)</a></li><li><a href="/sites/default/files/resources/ACPI_Spec_6_3_A_Oct_6_2020.pdf">ACPI Specification Version 6.3 Errata A (October 2020)</a></li><li><a href="/sites/default/files/resources/ACPI_6_3_May16.pdf">ACPI Specification Version 6.3 (released January 2019)</a></li><li><a href="/sites/default/files/resources/ACPI_6_2_B_final_Jan30.pdf">ACPI Specification Version 6.2 (Errata B) (released January 2019)</a></li><li><a href="/sites/default/files/resources/ACPI%206_2_A_Sept29.pdf">ACPI Specification Version 6.2 (Errata A) (released September 2017)</a></li><li><a href="/sites/default/files/resources/ACPI_6_2.pdf">ACPI Specification Version 6.2 (released May 2017)</a></li><li><a href="/sites/default/files/resources/ACPI_Spec_6_1_Errata_A.pdf">ACPI Specification Version 6.1 (Errata A) (released May 2017)</a></li><li><a href="/sites/default/files/resources/ACPI_6_1.pdf">ACPI Specification Version 6.1 (released January 2016)</a></li><li><a href="/sites/default/files/resources/ACPI_6_0_Errata_A.PDF">ACPI Specification Version 6.0 (Errata A) (released January 2016)</a></li><li><a href="/sites/default/files/resources/ACPI_6.0.pdf">ACPI Specification Version 6.0 (released April 2015)</a></li><li><a href="/sites/default/files/resources/ACPI_5_1_Errata_B.PDF">ACPI Specification Version 5.1 (Errata B) (released January 2016)</a></li><li><a href="/sites/default/files/resources/ACPI_5_1_Errata_A.PDF">ACPI Specification Version 5.1 (Errata A) (released April 2015)</a></li><li><a href="/sites/default/files/resources/ACPI_5_1release.pdf">ACPI Specification Version 5.1 (released July 2014)</a></li><li><a href="/sites/default/files/resources/ACPI_5_0_Errata_B.pdf">ACPI Specification Version 5.0 (Errata B) (released August 2014)</a></li></ul><h4>&nbsp;</h4><h4><strong>UEFI Specification</strong></h4><ul><li><a href="https://uefi.org/sites/default/files/resources/UEFI_Spec_Final_2.11.pdf">UEFI Specification Version 2.11 (released December 2024)</a> (<a href="/sites/default/files/resources/UEFI_Spec_Final_2.11.pdf">PDF</a>) (<a href="https://uefi.org/specs/UEFI/2.11/">HTML</a>)</li></ul><p>Previous Versions of the UEFI Specification:</p><ul><li>UEFI Specification Version 2.10 Errata A (August 2024) (<a href="https://uefi.org/sites/default/files/resources/UEFI_Spec_2_10_A_Aug8.pdf">PDF</a>) (<a href="https://uefi.org/specs/UEFI/2.10_A/">HTML</a>)</li><li>UEFI Specification Version 2.10 (released August 2022)&nbsp;(<a href="/sites/default/files/resources/UEFI_Spec_2_10_Aug29.pdf">PDF</a>)&nbsp; (<a href="https://uefi.org/specs/UEFI/2.10/">HTML</a>)</li><li>UEFI Specification Version 2.9 Errata A (released August 2022) (<a href="/sites/default/files/resources/UEFI_Spec_2_9_A_final_Aug29.pdf">PDF)</a> (<a href="https://uefi.org/specs/UEFI/2.9_A/">HTML</a>)</li><li><a href="/sites/default/files/resources/UEFI_Spec_2_9_2021_03_18.pdf">UEFI Specification Version 2.9 (March 2021)</a></li><li><a href="/sites/default/files/resources/UEFI_Spec_2_8_C_Jan_2021.pdf">UEFI Specification Version 2.8 (Errata C) (released January 2021)</a></li><li><a href="/sites/default/files/resources/UEFI%20Spec%202.8B%20May%202020.pdf">UEFI Specification Version 2.8 (Errata B) (released June 2020)</a></li><li><a href="/sites/default/files/resources/UEFI_Spec_2_8_A_Feb14.pdf">UEFI Specification Version 2.8 (Errata A) (released February 2020)</a></li><li><a href="/sites/default/files/resources/UEFI_Spec_2_8_final.pdf">UEFI Specification Version 2.8 (released March 2019)</a></li><li><a href="/sites/default/files/resources/UEFI%20Spec%202_7_B.pdf">UEFI Specification Version 2.7 (Errata B) (released March 2019)</a></li><li><a href="/sites/default/files/resources/UEFI%20Spec%202_7_A%20Sept%206.pdf">UEFI Specification Version 2.7 (Errata A) (released September 2017)</a></li><li><a href="/sites/default/files/resources/UEFI_Spec_2_7.pdf">UEFI Specification Version 2.7 (released May 2017)</a></li><li><a href="/sites/default/files/resources/UEFI%20Spec%202_6_C%20Aug%2031%20with%20password.pdf">UEFI Specification Version 2.6 (Errata C) (released August 2017)</a></li><li><a href="/sites/default/files/resources/UEFI_Spec_2_6_Errata_B.pdf">UEFI Specification Version 2.6 (Errata B) (released May 2017)</a></li><li><a href="/sites/default/files/resources/UEFI%20Spec%202_6%20Errata%20A%20final.pdf">UEFI Specification Version 2.6 (Errata A) (released February 2017)</a></li><li><a href="/sites/default/files/resources/UEFI%20Spec%202_6.pdf">UEFI Specification Version 2.6 (released January 2016)</a></li><li><a href="/sites/default/files/resources/UEFI%20Spec%202_5_Errata_A.PDF">UEFI Specification Version 2.5 (Errata A) (released January 2016)</a></li><li><a href="/sites/default/files/resources/UEFI%202_5.pdf">UEFI Specification Version 2.5 (released April 2015)</a></li><li><a href="https://uefi.org/uefi">UEFI Specification Version 2.5 Related Links</a></li><li><a href="/sites/default/files/resources/UEFI%202_4_Errata_C.PDF">UEFI Specification Version 2.4 (Errata C) (released April 2015)</a></li><li><a href="/sites/default/files/resources/2_4_Errata_B.pdf">UEFI Specification Version 2.4 (Errata B) (released April 2014)</a></li><li><a href="/sites/default/files/resources/2_4_Errata_A.pdf">UEFI Specification Version 2.4 (Errata A) (released December 2013)</a></li><li><a href="/sites/default/files/resources/UEFI_2.4.pdf">UEFI Specification Version 2.4 (released July 2013)</a></li><li><a href="/sites/default/files/resources/2.3.1_D.pdf">UEFI Specification Version 2.3.1 (Errata D) (released April 2013)</a></li><li><a href="/sites/default/files/resources/UEFI_2_3_1_C.pdf">UEFI Specification Version 2.3.1 (Errata C) (released June 2012)</a></li><li><a href="/sites/default/files/resources/UEFI_2_3_1_B.pdf">UEFI Specification Version 2.3.1 (Errata B) (released May 2012)</a></li><li><a href="/sites/default/files/resources/UEFI_2_3_1_A.pdf">UEFI Specification Version 2.3.1 (Errata A) (released September 2011)</a></li><li><a href="/sites/default/files/resources/UEFI_Spec_2_3_1.pdf">UEFI Specification Version 2.3.1 (released April 2011)</a></li><li><a href="/sites/default/files/resources/UEFI_Spec_2_3_E.pdf">UEFI Specification Version 2.3 (Errata E) (released April 2011)</a></li><li><a href="/sites/default/files/resources/UEFI_Spec_2_3_D.pdf">UEFI Specification Version 2.3 (Errata D) (released November 2010)</a></li><li><a href="/sites/default/files/resources/UEFI_Spec_2_2_D.pdf">UEFI Specification Version 2.2 (Errata D) (released November 2010)</a></li><li><a href="/sites/default/files/resources/UEFI_Spec_2_1.pdf">UEFI Specification Version 2.1 (Errata D) (released October 2008)</a></li><li><a href="/sites/default/files/resources/UEFI_Specification_2_and_Errata_Sept16_08.pdf">UEFI Specification Version 2.0 (released January 2006)</a></li></ul><h4><strong>UEFI Shell Specification</strong></h4><ul><li><a href="/sites/default/files/resources/UEFI_Shell_2_2.pdf">UEFI Shell Specification Version 2.2</a></li></ul><p>Previous Versions of the UEFI UEFI Shell Specification:</p><ul><li><a href="/sites/default/files/resources/UEFI_Shell_Spec_2_1_July02release.pdf">UEFI Shell Specification Version 2.1</a></li><li><a href="/sites/default/files/resources/UEFI_Shell_Spec_2_0_Errata_A.pdf">UEFI Shell Specification Version 2.0 (Errata A)</a></li><li><a href="/sites/default/files/resources/UEFI_Shell_Spec_2_0.pdf">UEFI Shell Specification Version 2.0</a></li></ul><h4><strong>UEFI Platform Initialization Specification</strong></h4><ul><li><a href="https://uefi.org/node/5233">UEFI Platform Initialization Specification Version 1.10</a> (released July 2026) (<a href="https://uefi.org/sites/default/files/resources/UEFI_PI_Spec.pdf">PDF</a>) (<a href="https://uefi.org/specs/PI/1.10/">HTML</a>)</li></ul><p>Previous Versions of the UEFI PI Specification:</p><ul><li><a href="https://uefi.org/node/5133">UEFI Platform Initialization Specification Version 1.9</a> (<a href="https://uefi.org/sites/default/files/resources/UEFI_PI_Spec_Final_Draft_1.9.pdf">PDF</a>) (<a href="https://uefi.org/specs/PI/1.9/">HTML</a>)</li><li><a href="https://uefi.org/sites/default/files/resources/PI_Spec_1_8_A_final_2024.03.05.pdf">UEFI Platform Initialization Specification Version 1.8 (Errata A)</a> (<a href="https://uefi.org/sites/default/files/resources/PI_Spec_1_8_A_final_2024.03.05.pdf">PDF</a>) (<a href="https://uefi.org/specs/PI/1.8A/">HTML</a>)</li><li><a href="https://uefi.org/sites/default/files/resources/UEFI_PI_Spec_1_8_March3.pdf">UEFI Platform Initialization Specification Version 1.8</a> (<a href="/sites/default/files/resources/UEFI_PI_Spec_1_8_March3.pdf">PDF</a>) (<a href="https://uefi.org/specs/PI/1.8/index.html">HTML</a>)</li><li><a href="https://uefi.org/sites/default/files/resources/UEFI_Platform%20Initialization%20Spec%20Version%201.7%20errata%20B_May%202023.pdf">UEFI Platform Initialization Specification Version 1.7 (Errata B)</a></li><li><a href="/sites/default/files/resources/PI_Spec_1_7_A_final_May1.pdf">UEFI Platform Initialization Specification Version 1.7 (Errata A)</a></li><li><a href="/sites/default/files/resources/PI_Spec_1_7_final_Jan_2019.pdf">UEFI Platform Initialization Specification Version 1.7</a></li><li><a href="/sites/default/files/resources/PI_Spec_1_6_A_final_Feb4.pdf">UEFI Platform Initialization Specification Version 1.6 (Errata A)</a></li><li><a href="/sites/default/files/resources/PI_Spec_1_6.pdf">UEFI Platform Initialization Specification Version 1.6</a></li><li><a href="/sites/default/files/resources/PI_1_5_Errata_A.pdf">UEFI Platform Initialization Specification Version 1.5 (Errata A)</a></li><li><a href="/sites/default/files/resources/PI%201.5.zip">UEFI Platform Initialization Specification Version 1.5</a></li></ul><p><em>Note: A pop up window/box may appear asking to open or save the UEFI Platform Initialization Specification v1.5 zipped file.&nbsp; Please select "open."</em></p><ul><li><a href="/sites/default/files/resources/PI_1_4_ErrataA.zip">UEFI Platform Initialization Specification Version 1.4 (Errata A)</a></li><li><a href="/sites/default/files/resources/PI_1_4.zip">UEFI Platform Initialization Specification Version 1.4</a></li><li><a href="/sites/default/files/resources/PI_1_3_Errata_A.ZIP">UEFI Platform Initialization Specification Version 1.3 (Errata A)</a></li><li><a href="/sites/default/files/resources/PI_Spec_1.3.zip">UEFI Platform Initialization Specification Version 1.3</a></li><li><a href="/sites/default/files/resources/PI_Spec_1.2_C.zip">UEFI PI Specification Version 1.2 (Errata C)</a></li><li><a href="/sites/default/files/resources/PI_Spec_1.2_B.zip">UEFI PI Specification Version 1.2 (Errata B)</a></li></ul><h4><strong>UEFI Platform Initialization Distribution Packaging Specification</strong></h4><ul><li><a href="/sites/default/files/resources/Dist_Package_Spec_1_1.pdf">UEFI Platform Initialization Distribution Packaging Specification Version 1.1</a></li></ul><p>Previous Versions of the UEFI PI Specification:</p><ul><li><a href="/sites/default/files/resources/Dist_Packaging_Specification_1_Errata_B.pdf">UEFI Platform Initialization Distribution Packaging Specification Version 1.0 (Errata B)</a></li><li><a href="/sites/default/files/resources/Dist_Packaging_Specification_1_Errata_A.pdf">UEFI Platform Initialization Distribution Packaging Specification Version 1.0 (Errata A)</a></li><li><a href="/sites/default/files/resources/DistributionPackaging_1_0.pdf">UEFI Platform Initialization Distribution Packaging Specification Version 1.0</a></li></ul><h4>&nbsp;</h4><h4 id="Additional"><strong>Additional Information</strong></h4><p>The Trusted Computing Group (TCG) has defined UEFI specifications that contain the requirements for measuring boot events into TPM PCRs and adding boot event entries into the Event Log, and definitions of a standard interface to the TPM on an UEFI platform.&nbsp;The specifications are hosted on the TCG website as:</p><ul><li><a href="http://www.trustedcomputinggroup.org/resources/tcg_efi_platform_specification">TCG EFI Platform Specification</a></li><li><a href="http://www.trustedcomputinggroup.org/resources/tcg_efi_protocol_specification">TCG EFI Protocol Specification</a></li></ul></div>
+      
+    </div>
+  </div>
+
+
+<div class="block block-layout-builder block-extra-field-blocknodepagelinks">
+  
+    
+      <div class="block__content">
+      
+    </div>
+  </div>
+
+    </div>
+  </div>
+
+  </div>
+  </article>
+
+    </div>
+  </div>
+
+  </div>
+
+              </main>
+                        
+          </div>
+        </div>
+        <div class="social-bar">
+          
+        </div>
+      </div>
+    </div>
+
+    <footer class="site-footer">
+      <div class="site-footer__inner container">
+        
+
+  <div class="region region--footer-top grid-full layout--pass--content-medium">
+    <div class="region--footer_top__inner">
+      <nav  id="block-uefi-d10-olivero-footer" class="block block-menu navigation menu--footer" aria-labelledby="block-uefi-d10-olivero-footer-menu" role="navigation">
+            
+  <h2 class="visually-hidden block__title" id="block-uefi-d10-olivero-footer-menu">Footer</h2>
+  
+        
+          <ul  class="menu menu--level-1">
+            
+                          
+        
+        
+        <li class="menu__item menu__item--link menu__item--level-1">
+                    
+          <a href="/privacy" class="menu__link menu__link--link menu__link--level-1" data-drupal-link-system-path="node/4225">Privacy Policy</a>
+
+          
+        </li>
+      
+                          
+        
+        
+        <li class="menu__item menu__item--link menu__item--level-1">
+                    
+          <a href="https://members.uefi.org/site/login" class="menu__link menu__link--link menu__link--level-1">Member Login</a>
+
+          
+        </li>
+      
+                          
+        
+        
+        <li class="menu__item menu__item--link menu__item--level-1">
+                    
+          <a href="/sitemap" class="menu__link menu__link--link menu__link--level-1" data-drupal-link-system-path="sitemap">Sitemap</a>
+
+          
+        </li>
+      
+                          
+        
+        
+        <li class="menu__item menu__item--link menu__item--level-1">
+                    
+          <a href="/contact_us" class="menu__link menu__link--link menu__link--level-1" data-drupal-link-system-path="node/18">Contact Us</a>
+
+          
+        </li>
+          </ul>
+  
+
+
+  </nav>
+
+    </div>
+  </div>
+<div class="region region--footer-top grid-full layout--pass--content-medium">
+  <div class="region--footer_top__inner">
+    <div>UEFI Forum</span> &copy; 2026</div>
+  </div>
+</div>
+
+
+        
+
+  <div class="region region--footer-bottom grid-full layout--pass--content-medium">
+    
+
+<div id="block-uefi-d10-olivero-socialmedia-2" class="block block-block-content block-block-content85105c4a-9abf-4181-9355-5489d98c3a7a">
+  
+      <h2 class="block__title">Find Us On:</h2>
+    
+      <div class="block__content">
+      
+            <div class="text-content clearfix field field--name-body field--type-text-with-summary field--label-hidden field__item"><div class="social-media-links"><div class="social-link"><img class="uefi-social-logo" src="/sites/default/files/theme-icons/linkedin-logo-red.svg" alt="LinkedIn logo" width="40" height="40" loading="lazy"><a href="http://www.linkedin.com/groups?home=&amp;gid=1510977&amp;trk=anet_ug_hm">LinkedIn</a></div><div class="social-link"><img class="uefi-social-logo" src="/sites/default/files/theme-icons/x_twitter-logo-red.svg" alt="X / Twitter logo" width="40" height="40" loading="lazy"><a href="https://twitter.com/UEFIForum?lang=en">X / Twitter</a></div><div class="social-link"><img class="uefi-social-logo" src="/sites/default/files/theme-icons/youtube-logo-red.svg" alt="YouTube logo" width="40" height="40" loading="lazy"><a href="https://www.youtube.com/user/UEFIForum/featured">YouTube</a></div><div class="social-link"><img class="uefi-social-logo" src="/sites/default/files/theme-icons/youku-logo-red.svg" alt="Youku logo" width="40" height="40" loading="lazy"><a href="http://i.youku.com/i/UNDU3NDQ3OTAyOA==/videos?spm=a2hzp.8244740.0.0">Youku</a></div></div></div>
+      
+    </div>
+  </div>
+
+  </div>
+
+      </div>
+    </footer>
+
+    <div class="overlay" data-drupal-selector="overlay"></div>
+
+  </div>
+</div>
+
+  </div>
+
+    
+    <script data-cfasync="false" src="/cdn-cgi/scripts/5c5dd728/cloudflare-static/email-decode.min.js"></script><script type="application/json" data-drupal-selector="drupal-settings-json">{"path":{"baseUrl":"\/","pathPrefix":"","currentPath":"node\/20","currentPathIsAdmin":false,"isFront":false,"currentLanguage":"en"},"pluralDelimiter":"\u0003","suppressDeprecationErrors":true,"ajaxTrustedUrl":{"\/search\/node":true},"user":{"uid":0,"permissionsHash":"f737f526d58c6bc049a3db2040b43451ff7a90ab6d2e028825d4ae701a96fb9b"}}</script>
+<script src="/sites/default/files/js/js_c39R9OFTJUpOKZMyuB5_cFglf0mdNobVgwv5hl3D_Ew.js?scope=footer&amp;delta=0&amp;language=en&amp;theme=uefi_d10_olivero&amp;include=eJwrTU3LjE8xNIjPz8ksSy3K10_PyU9KzNEtLqnMycxL1ylFly9OTSxKztAtz0xJBQC4NhbX"></script>
+
+  <script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a67a4300ead2397e',t:'MTc5Njg4NDg2NA=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a67a4300ead2397e',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+</html>

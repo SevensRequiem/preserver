@@ -107,7 +107,7 @@ est = 0.03
 name = "amd-apm"
 kind = "http"
 enabled = false
-todo = "amd.com answers HTTP 404 to non-browser clients for these PDFs (2026-11-14): find a mirror or a fetch that works without impersonating a browser"
+todo = "amd.com answered HTTP 404 to a non-browser client (curl, generic user agent) for these PDFs on 2026-11-14 and again on 2026-12-10: find a mirror or a fetch that works without impersonating a browser"
 resolve = "static"
 urls = [
   "https://www.amd.com/content/dam/amd/en/documents/processor-tech-docs/programmer-references/24592.pdf",
@@ -123,13 +123,13 @@ est = 0.02
 name = "amd-rdna2-isa"
 kind = "http"
 enabled = false
-todo = "URL not verified: find the rdna2 ISA PDF under amd.com radeon-tech-docs and add it as a static url"
+todo = "URL not verified: the developer documentation page (amd.com/en/developer/browse-by-resource-type/documentation.html, fetched 2026-12-10) links no ISA PDF in its HTML, only two corporate PDFs, so its list is filled in by JavaScript. Find the RDNA2 ISA PDF address under amd.com radeon-tech-docs and add it as a static url, then check amd.com serves it to a non-browser client (it answered 404 for the APM PDFs, see amd-apm)"
 
 [[set.source]]
 name = "arm-arm"
 kind = "http"
 enabled = false
-todo = "scrape config written without network access (2026-12-09): fetch the page with curl and check that its HTML (not only its JavaScript) links the PDF at documentation-service.arm.com; if it does not, the site needs a resolver for its documentation API instead. The pattern refuses a link with a query on purpose: the URL is the key that carries the PDF into the next version and that trust on first use records, so a ?token= that changes per page load would fetch the PDF again, make a new specs version and add a TOFU line on every run. If the page links the PDF only with a query, load it twice and compare; if the query changes, check that the URL without it serves the PDF, and give the resolver a way to drop the query before enabling this source"
+todo = "developer.arm.com answered HTTP 403 (Akamai 'Access Denied') to a non-browser client (curl, generic user agent) on 2026-12-10, so the page could not be checked, and preserver does not impersonate a browser: this stays off until the page is served to a plain client. Then check that its HTML (not only its JavaScript) links the PDF at documentation-service.arm.com; if it does not, the site needs a resolver for its documentation API instead. The pattern refuses a link with a query on purpose: the URL is the key that carries the PDF into the next version and that trust on first use records, so a ?token= that changes per page load would fetch the PDF again, make a new specs version and add a TOFU line on every run. If the page links the PDF only with a query, load it twice and compare; if the query changes, check that the URL without it serves the PDF, and give the resolver a way to drop the query before enabling this source"
 resolve = "scrape"
 url = "https://developer.arm.com/documentation/ddi0487/latest"
 pattern = '^https://documentation-service\.arm\.com/static/(?P<v>[0-9a-f]{20,40})$'
@@ -158,7 +158,7 @@ license = "free"
 name = "elf-gabi"
 kind = "http"
 enabled = false
-todo = "crawl config written without network access (2026-12-09): run 'preserver public --dry-run --sets specs' with this source enabled and check it lists contents.html and the ch4/ch5 pages, all in latest/ (a page in a subdirectory is not taken). Fetch each page twice and compare the bytes: a crawled page is versioned by its content, so per-request content (a token, a timestamp, obfuscated email addresses) would make a new specs version on every run"
+todo = "crawl config written without network access (2026-12-09); www.sco.com was unreachable on 2026-12-10 (curl timed out after 60 s). Once it answers, run 'preserver public --dry-run --sets specs' with this source enabled and check it lists contents.html and the ch4/ch5 pages, all in latest/ (a page in a subdirectory is not taken). Fetch each page twice and compare the bytes: a crawled page is versioned by its content, so per-request content (a token, a timestamp, obfuscated email addresses) would make a new specs version on every run"
 resolve = "crawl"
 url = "https://www.sco.com/developers/gabi/latest/contents.html"
 depth = 3
@@ -197,7 +197,7 @@ est = 0.003
 name = "c23-n3220"
 kind = "http"
 enabled = false
-todo = "URL not fetched (no network access when written, 2026-12-09): confirm it serves the C23 working draft PDF"
+todo = "URL not fetched (no network access when written, 2026-12-09; www.open-std.org was unreachable on 2026-12-10, curl timed out after 60 s): confirm it serves the C23 working draft PDF"
 resolve = "static"
 urls = ["https://www.open-std.org/jtc1/sc22/wg14/www/docs/n3220.pdf"]
 license = "ISO working draft (free to read)"
@@ -207,7 +207,7 @@ est = 0.003
 name = "c-drafts"
 kind = "http"
 enabled = false
-todo = "scrape config written without network access (2026-12-09): check that the document log links each paper as docs/nNNNN.pdf with 'Working Draft' and 9899 in the same row, and that the dry run picks the newest such draft, not an editor's report or comment paper whose row names both (unlike cpp-drafts', this text pattern is not anchored on the paper number)"
+todo = "scrape config written without network access (2026-12-09); www.open-std.org was unreachable on 2026-12-10 (curl timed out after 60 s). Once it answers, check that the document log links each paper as docs/nNNNN.pdf with 'Working Draft' and 9899 in the same row, and that the dry run picks the newest such draft, not an editor's report or comment paper whose row names both (unlike cpp-drafts', this text pattern is not anchored on the paper number)"
 resolve = "scrape"
 url = "https://www.open-std.org/jtc1/sc22/wg14/www/wg14_document_log.htm"
 pattern = '^https://www\.open-std\.org/jtc1/sc22/wg14/www/docs/n(\d+)\.pdf$'
@@ -220,7 +220,7 @@ est = 0.003
 name = "cpp-drafts"
 kind = "http"
 enabled = false
-todo = "scrape config written without network access (2026-12-09): check that papers/ links each year as YYYY/ and a year page has one row per paper with the title after the nNNNN.pdf link, and that the dry run picks the newest working draft"
+todo = "scrape config written without network access (2026-12-09); www.open-std.org was unreachable on 2026-12-10 (curl timed out after 60 s on papers/, 2025/ and 2026/). Once it answers, check that papers/ links each year as YYYY/ and a year page has one row per paper with the title after the nNNNN.pdf link, and that the dry run picks the newest working draft"
 resolve = "scrape"
 url = "https://www.open-std.org/jtc1/sc22/wg21/docs/papers/"
 dirs = '^https://www\.open-std\.org/jtc1/sc22/wg21/docs/papers/(\d{4})/$'
@@ -297,11 +297,15 @@ license = "CC-BY-4.0/Apache-2.0"
 [[set.source]]
 name = "uefi-acpi"
 kind = "http"
-enabled = false
-todo = "scrape config written without network access (2026-12-09): check that uefi.org/specifications links the PDFs as /sites/default/files/resources/{UEFI,ACPI}_Spec_<version>.pdf and that the dry run picks one newest UEFI and one newest ACPI PDF"
 resolve = "scrape"
 url = "https://uefi.org/specifications"
-pattern = '^https://uefi\.org/sites/default/files/resources/(?P<f>UEFI|ACPI)_Spec_(?P<v>\d+[._]\d+[A-Za-z0-9._]*)\.pdf$'
+# The page (src/resolve/testdata/uefi-specifications.html, 2026-12-10) names its PDFs as it likes:
+# UEFI_Spec_Final_2.11, UEFI_Spec_2_10_A_Aug8, ACPI_Spec_6.6, ACPI_6_2_B_final_Jan30, %20 for
+# spaces. The version is major.minor, an optional third number of one or two digits and an
+# optional errata letter; a trailing date (Aug29, 2021_03_18) is left out, or it would outrank
+# an errata release. The PI specs (UEFI_PI_Spec_Final_Draft_1.9, an unversioned UEFI_PI_Spec.pdf)
+# are not taken.
+pattern = '^https://uefi\.org/sites/default/files/resources/(?P<f>UEFI|ACPI)(?:_|%20)(?:Spec(?:_|%20))?(?:Final(?:_|%20))?(?P<v>\d+[._]\d+(?:[._]\d{1,2})?(?:_?[A-Za-z])?)(?:(?:_|\.|%20)[A-Za-z0-9._%]*)?\.(?i:pdf)$'
 hosts = ["uefi.org"]
 license = "UEFI Forum (free to read)"
 est = 0.03
@@ -413,7 +417,7 @@ license = "MIT/Apache-2.0"
 name = "ostep"
 kind = "http"
 enabled = false
-todo = "crawl config written without network access (2026-12-09): check that index.html links the chapter PDFs in the same directory and that the dry run lists them (about 50 files). Fetch index.html twice and compare the bytes: a crawled page is versioned by its content, so per-request content would make a new books version on every run"
+todo = "crawl config written without network access (2026-12-09); pages.cs.wisc.edu was unreachable on 2026-12-10 (curl timed out after 60 s on OSTEP/ and OSTEP/index.html). Once it answers, check that index.html links the chapter PDFs in the same directory and that the dry run lists them (about 50 files). Fetch index.html twice and compare the bytes: a crawled page is versioned by its content, so per-request content would make a new books version on every run"
 resolve = "crawl"
 url = "https://pages.cs.wisc.edu/~remzi/OSTEP/index.html"
 depth = 1
@@ -425,12 +429,13 @@ est = 0.03
 [[set.source]]
 name = "ldd3"
 kind = "http"
-enabled = false
-todo = "scrape config written without network access (2026-12-09): check that lwn.net/Kernel/LDD3/ links each chapter at static.lwn.net/images/pdf/LDD3/<name>.pdf and that the dry run lists every chapter once"
 resolve = "scrape"
 url = "https://lwn.net/Kernel/LDD3/"
-pattern = '^https://static\.lwn\.net/images/pdf/LDD3/(?P<f>[a-z0-9_-]+)\.pdf$'
-hosts = ["static.lwn.net"]
+# Every PDF the page links (src/resolve/testdata/lwn-ldd3.html, 2026-12-10), site-relative on
+# lwn.net: ch00-ch18, TITLE, COPYRIGHT, ldr3TOC.fm and ldr3IX.fm. Each name is its own family,
+# so all are kept. The page's ldd3_pdf.tar.bz2 bundles the same chapters and is not taken.
+pattern = '^https://lwn\.net/images/pdf/LDD3/(?P<f>[A-Za-z0-9][A-Za-z0-9._-]*)\.pdf$'
+hosts = ["lwn.net"]
 license = "CC-BY-SA-2.0"
 est = 0.01
 
@@ -438,7 +443,7 @@ est = 0.01
 name = "wirth-compilers"
 kind = "http"
 enabled = false
-todo = "URLs not fetched (no network access when written, 2026-12-09): confirm both PDFs are served over https"
+todo = "URLs not fetched (no network access when written, 2026-12-09; people.inf.ethz.ch was unreachable on 2026-12-10, curl timed out after 60 s): confirm both PDFs are served over https"
 resolve = "static"
 urls = ["https://people.inf.ethz.ch/wirth/CompilerConstruction/CompilerConstruction1.pdf", "https://people.inf.ethz.ch/wirth/CompilerConstruction/CompilerConstruction2.pdf"]
 license = "free to read (author's terms)"
@@ -448,17 +453,52 @@ est = 0.002
 name = "pgu"
 kind = "http"
 enabled = false
-todo = "URL not fetched (no network access when written, 2026-12-09): savannah redirects downloads to a mirror, which must be https or the download is refused"
+todo = "not verified end to end: on 2026-12-10 download.savannah.gnu.org answered 302 to https://mirror.marwan.ma/savannah/pgubook/..., so the redirect target is https, but that mirror timed out (curl, 60 s). Savannah picks a mirror per request; check that the PDF downloads through whichever mirror it picks and that the HEAD label (ETag or Last-Modified) does not change with the mirror, or every run would make a new books version"
 resolve = "static"
 urls = ["https://download.savannah.gnu.org/releases/pgubook/ProgrammingGroundUp-1-0-booksize.pdf"]
 license = "GFDL-1.1"
 est = 0.002
 
 [[set.source]]
+name = "kuphaldt"
+kind = "http"
+resolve = "static"
+# The collection page (ibiblio.org/kuphaldt/electricCircuits/, fetched 2026-12-10) links all six
+# volumes as one HTML tarball (about 36 MB). Each volume's PDF is linked from its own
+# index.html (DC/, AC/, Semi/, Digital/, Ref/, Exper/), which was not fetched.
+urls = ["https://www.ibiblio.org/kuphaldt/electricCircuits/liechtml.tar.gz"]
+license = "Creative Commons (terms in each volume)"
+est = 0.036
+
+[[set.source]]
+name = "dbdesign"
+kind = "http"
+resolve = "static"
+# Pressbooks' export link from the book's page (opentextbc.ca/dbdesign01/, fetched 2026-12-10);
+# it redirects to the current PDF export, which TOFU then holds to its first bytes.
+urls = ["https://opentextbc.ca/dbdesign01/open/download?type=pdf"]
+assets = ["dbdesign-watt.pdf"]
+license = "CC-BY-4.0"
+est = 0.005
+
+[[set.source]]
+name = "sqlite-docs"
+kind = "http"
+resolve = "scrape"
+url = "https://www.sqlite.org/download.html"
+# The page's anchors are filled in by JavaScript; its product-data comment lists
+# YYYY/sqlite-doc-NNNNNNN.zip (src/resolve/testdata/sqlite-download.html, 2026-12-10).
+product_data = true
+pattern = '^https://www\.sqlite\.org/\d{4}/sqlite-doc-(\d{7,})\.zip$'
+hosts = ["www.sqlite.org"]
+license = "public domain"
+est = 0.012
+
+[[set.source]]
 name = "scraped-books"
 kind = "http"
 enabled = false
-todo = "Mogensen, Beej, Modern C, Dive into Systems, Kuphaldt, Tarnoff, Jorgensen and dbdesign: no PDF address confirmed (no network access, 2026-12-09); give each its own static or scrape source once one is. SQLite's download page sets its links from JavaScript and publishes SHA3-256 only, so the SQLite docs need a reader for its product-data comment"
+todo = "Mogensen (hjemmesider.diku.dk/~torbenm/Basics/), Beej (beej.us/guide/), Modern C (gustedt.gitlabpages.inria.fr/modern-c/), Tarnoff (faculty.etsu.edu/tarnoff/) and Jorgensen (www.egr.unlv.edu/~ed/x86.html, known only over http) were unreachable on 2026-12-10 (curl timed out after 60 s): fetch each page, and give each book its own static or scrape source once the page links a PDF over https. Dive into Systems (diveintosystems.org, fetched 2026-12-10) links the book only as HTML (/book/ with a directory per chapter, /singlepage/), no PDF or archive: a crawl stays in one directory, so it needs a file to mirror first"
 
 [[set]]
 name = "toolchains"

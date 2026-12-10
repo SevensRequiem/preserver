@@ -98,77 +98,97 @@ impl Resolver<'_> {
             bail!("{}: no link matches {}", s.url, s.dirs);
         }
         for page in &pages {
-            let (links, _) = self.page_links(page)?;
-            let mut cands: Vec<(String, String, Item)> = Vec::new();
-            let mut seen = HashSet::new();
-            let mut refused = Vec::new();
-            for l in links.iter().filter(|l| l.anchor) {
-                let Some(u) = join(page, &l.href).filter(|u| self.web(u)) else {
-                    continue;
-                };
-                let Some(g) = re.captures(&u) else { continue };
-                if text.as_ref().is_some_and(|t| !t.is_match(&l.text)) || !seen.insert(u.clone()) {
-                    continue;
-                }
-                if !self.allowed(s, &u) {
-                    refused.push(u);
-                    continue;
-                }
-                let group = |n: &str| g.name(n).map_or("", |m| m.as_str()).to_string();
-                let ver = g
-                    .name("v")
-                    .or_else(|| g.get(1))
-                    .map_or("", |m| m.as_str())
-                    .to_string();
-                let Some(name) = percent_decode(url_base(&u)) else {
-                    continue;
-                };
-                cands.push((
-                    group("f"),
-                    ver.clone(),
-                    Item {
-                        name,
-                        url: u,
-                        version: ver,
-                        ..Item::default()
-                    },
-                ));
+            let (links, body) = self.page_links(page)?;
+            let links = if s.product_data {
+                product_links(&String::from_utf8_lossy(&body))?
+            } else {
+                links
+            };
+            let items = self.pick(s, &re, text.as_ref(), page, &links)?;
+            if !items.is_empty() {
+                return Ok(items);
             }
-            // A page whose only matches are off `hosts` is upstream moving the files: falling
-            // back to an older `dirs` page would leave the result quietly stale.
-            // A few name the move; the page chooses how many there are.
-            if cands.is_empty() && !refused.is_empty() {
-                let more = match refused.len() {
-                    n @ 4.. => format!(" (and {} more)", n - 3),
-                    _ => String::new(),
-                };
-                let named: Vec<String> = refused.iter().take(3).map(|u| super::shown(u)).collect();
-                bail!(
-                    "{}: the links matching {} point outside hosts {:?}: {}{more}",
-                    super::shown(page),
-                    s.pattern,
-                    s.hosts,
-                    named.join(" ")
-                );
-            }
-            if cands.is_empty() {
-                continue;
-            }
-            let mut items = keep_newest(cands, s.top.max(1));
-            if let [only] = s.assets.as_slice() {
-                if items.len() != 1 {
-                    bail!(
-                        "{}: {} links match, but assets names a single file",
-                        super::shown(page),
-                        items.len()
-                    );
-                }
-                items[0].name.clone_from(only);
-            }
-            return Ok(items);
         }
         let pages: Vec<String> = pages.iter().map(|p| super::shown(p)).collect();
         bail!("{}: no link matches {}", pages.join(", "), s.pattern)
+    }
+
+    /// The newest of one page's links that match, none when nothing does.
+    fn pick(
+        &self,
+        s: &Source,
+        re: &Regex,
+        text: Option<&Regex>,
+        page: &str,
+        links: &[Link],
+    ) -> Result<Vec<Item>> {
+        let mut cands: Vec<(String, String, Item)> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut refused = Vec::new();
+        for l in links.iter().filter(|l| l.anchor) {
+            let Some(u) = join(page, &l.href).filter(|u| self.web(u)) else {
+                continue;
+            };
+            let Some(g) = re.captures(&u) else { continue };
+            if text.is_some_and(|t| !t.is_match(&l.text)) || !seen.insert(u.clone()) {
+                continue;
+            }
+            if !self.allowed(s, &u) {
+                refused.push(u);
+                continue;
+            }
+            let group = |n: &str| g.name(n).map_or("", |m| m.as_str()).to_string();
+            let ver = g
+                .name("v")
+                .or_else(|| g.get(1))
+                .map_or("", |m| m.as_str())
+                .to_string();
+            let Some(name) = percent_decode(url_base(&u)) else {
+                continue;
+            };
+            cands.push((
+                group("f"),
+                ver.clone(),
+                Item {
+                    name,
+                    url: u,
+                    version: ver,
+                    ..Item::default()
+                },
+            ));
+        }
+        // A page whose only matches are off `hosts` is upstream moving the files: falling
+        // back to an older `dirs` page would leave the result quietly stale.
+        // A few name the move; the page chooses how many there are.
+        if cands.is_empty() && !refused.is_empty() {
+            let more = match refused.len() {
+                n @ 4.. => format!(" (and {} more)", n - 3),
+                _ => String::new(),
+            };
+            let named: Vec<String> = refused.iter().take(3).map(|u| super::shown(u)).collect();
+            bail!(
+                "{}: the links matching {} point outside hosts {:?}: {}{more}",
+                super::shown(page),
+                s.pattern,
+                s.hosts,
+                named.join(" ")
+            );
+        }
+        if cands.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut items = keep_newest(cands, s.top.max(1));
+        if let [only] = s.assets.as_slice() {
+            if items.len() != 1 {
+                bail!(
+                    "{}: {} links match, but assets names a single file",
+                    super::shown(page),
+                    items.len()
+                );
+            }
+            items[0].name.clone_from(only);
+        }
+        Ok(items)
     }
 
     fn allowed(&self, s: &Source, url: &str) -> bool {
@@ -288,11 +308,45 @@ fn keep_newest(cands: Vec<(String, String, Item)>, top: usize) -> Vec<Item> {
         .collect()
 }
 
+/// The files of SQLite's download page, whose anchors are filled in by JavaScript: the
+/// `PRODUCT,VERSION,RELATIVE-URL,SIZE,SHA3` lines of the comment it keeps for scripts, each as
+/// an anchor whose text is the whole line. The SHA3 column is the same server vouching for
+/// itself, so it is left to TOFU like every scraped file. Hrefs follow `href::links`' rules.
+fn product_links(page: &str) -> Result<Vec<Link>> {
+    let Some((_, rest)) = page.split_once("<!-- Download product data for scripts to read") else {
+        return Ok(Vec::new());
+    };
+    let comment = rest.split_once("-->").map_or(rest, |(c, _)| c);
+    let mut links = Vec::new();
+    for line in comment.lines().map(str::trim) {
+        let mut cols = line.split(',');
+        let (Some("PRODUCT"), Some(_), Some(href)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        let href = href.split('#').next().unwrap_or_default();
+        if href.is_empty()
+            || href.len() > 4096
+            || href.bytes().any(|b| b == b'\\' || b < b' ' || b == 0x7f)
+        {
+            continue;
+        }
+        if links.len() == MAX_LINKS {
+            bail!("more than {MAX_LINKS} product lines");
+        }
+        links.push(Link {
+            href: href.to_string(),
+            anchor: true,
+            text: line.to_string(),
+        });
+    }
+    Ok(links)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::{downloader, resolver, serve};
     use super::*;
-    use crate::catalog::{Kind, Resolve};
+    use crate::catalog::{Catalog, Kind, Resolve};
     use std::fmt::Write as _;
 
     #[test]
@@ -493,6 +547,154 @@ mod tests {
         );
         s.top = 2;
         assert!(r.resolve(&s).is_err(), "two results under one name");
+    }
+
+    /// The catalog's own scrape sources against their pages as fetched on 2026-12-10, at
+    /// their real URLs: what the resolver would pick from each.
+    #[test]
+    fn catalog_scrapes_pick_from_the_saved_pages() {
+        let cat = Catalog::embedded().unwrap();
+        let dl = downloader();
+        let r = Resolver {
+            plain_http: false,
+            ..resolver(&dl, "")
+        };
+        let ldd3: Vec<String> = (0..=18)
+            .map(|n| format!("ch{n:02}.pdf"))
+            .chain(
+                [
+                    "COPYRIGHT.pdf",
+                    "TITLE.pdf",
+                    "ldr3IX.fm.pdf",
+                    "ldr3TOC.fm.pdf",
+                ]
+                .map(String::from),
+            )
+            .collect();
+        let cases: [(&str, &str, Vec<&str>, Vec<&str>); 3] = [
+            (
+                "uefi-acpi",
+                include_str!("testdata/uefi-specifications.html"),
+                vec!["ACPI_Spec_6.6.pdf", "UEFI_Spec_Final_2.11.pdf"],
+                vec!["6.6", "2.11"],
+            ),
+            (
+                "ldd3",
+                include_str!("testdata/lwn-ldd3.html"),
+                ldd3.iter().map(String::as_str).collect(),
+                Vec::new(),
+            ),
+            (
+                "sqlite-docs",
+                include_str!("testdata/sqlite-download.html"),
+                vec!["sqlite-doc-3550000.zip"],
+                vec!["3550000"],
+            ),
+        ];
+        let find = |name: &str| {
+            cat.sets
+                .iter()
+                .flat_map(|s| &s.sources)
+                .find(|s| s.name == name)
+                .unwrap()
+        };
+        for (name, page, mut want, vers) in cases {
+            let s = find(name);
+            assert!(s.on() && s.todo.is_empty(), "{name}");
+            let links = if s.product_data {
+                product_links(page).unwrap()
+            } else {
+                href::links(page, MAX_LINKS).unwrap()
+            };
+            let text = (!s.text.is_empty()).then(|| Regex::new(&s.text).unwrap());
+            let items = r
+                .pick(
+                    s,
+                    &Regex::new(&s.pattern).unwrap(),
+                    text.as_ref(),
+                    &s.url,
+                    &links,
+                )
+                .unwrap();
+            let mut names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+            if vers.is_empty() {
+                names.sort_unstable();
+                want.sort_unstable();
+            } else {
+                let got: Vec<&str> = items.iter().map(|i| i.version.as_str()).collect();
+                assert_eq!(got, vers, "{name}");
+            }
+            assert_eq!(names, want, "{name}");
+            for it in &items {
+                assert!(
+                    super::super::valid_file_name(&it.name),
+                    "{name}: {}",
+                    it.name
+                );
+                assert!(
+                    it.url.starts_with("https://") && it.sha256.is_empty(),
+                    "{}",
+                    it.url
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn product_lines_follow_the_href_rules() {
+        // The product-data comment's base is the page: an absolute line elsewhere is refused.
+        let cat = Catalog::embedded().unwrap();
+        let s = cat
+            .sets
+            .iter()
+            .flat_map(|s| &s.sources)
+            .find(|s| s.name == "sqlite-docs")
+            .unwrap();
+        let page = "<!-- Download product data for scripts to read\n\
+            PRODUCT,3.55.0,https://evil.example/2026/sqlite-doc-3550000.zip,1,ab\n\
+            PRODUCT,3.55.0,2026/sqlite-doc-3540000.zip#x,1,ab\nPRODUCT,3.55.0\nPRODUCT,1,a\\b,1\n-->\n\
+            PRODUCT,3.56.0,2026/sqlite-doc-3560000.zip,1,ab";
+        let links = product_links(page).unwrap();
+        let hrefs: Vec<&str> = links.iter().map(|l| l.href.as_str()).collect();
+        assert_eq!(
+            hrefs,
+            [
+                "https://evil.example/2026/sqlite-doc-3550000.zip",
+                "2026/sqlite-doc-3540000.zip"
+            ]
+        );
+        let dl = downloader();
+        let items = resolver(&dl, "")
+            .pick(s, &Regex::new(&s.pattern).unwrap(), None, &s.url, &links)
+            .unwrap();
+        let urls: Vec<&str> = items.iter().map(|i| i.url.as_str()).collect();
+        assert_eq!(urls, ["https://www.sqlite.org/2026/sqlite-doc-3540000.zip"]);
+        assert_eq!(product_links("no comment").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn product_data_replaces_the_anchors() {
+        let page = br#"<a href="hp1.html">sqlite-doc-3550000.zip</a>
+            <!-- Download product data for scripts to read
+            PRODUCT,VERSION,RELATIVE-URL,SIZE-IN-BYTES,SHA3-HASH
+            PRODUCT,3.55.0,2026/sqlite-src-3550000.zip,1,ab
+            PRODUCT,3.55.0,2026/sqlite-doc-3550000.zip,1,ab
+            -->"#;
+        let srv = serve(&[("download.html", page)]);
+        let dl = downloader();
+        let r = resolver(&dl, "");
+        let mut s = scrape(
+            srv.url("download.html"),
+            &host(&srv),
+            r"/\d{4}/sqlite-doc-(\d+)\.zip$",
+        );
+        s.product_data = true;
+        let items = r.resolve(&s).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].url, srv.url("2026/sqlite-doc-3550000.zip"));
+        s.product_data = false;
+        let err = format!("{:#}", r.resolve(&s).unwrap_err());
+        assert!(err.contains("no link matches"), "{err}");
     }
 
     #[test]
