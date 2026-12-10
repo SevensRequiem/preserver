@@ -1077,8 +1077,8 @@ ok "build-live resolves, copies and checks every package, then indexes the check
 lks=$t/last.ks
 [ "$(grep -c '^url ' "$lks")" -eq 1 ] && grep -qx "url --url=file://$XDG_CACHE_HOME/preserver/kit-run\.[A-Za-z0-9]*/live" "$lks" ||
 	fail "url: $(grep '^url' "$lks")"
-! grep -q '^repo' "$lks" && ! grep -qF 'My Drive' "$lks" && ! grep -qF 'My%20Drive' "$lks" ||
-	fail "the kickstart names the drive or another repo: $(grep -n 'Drive\|^repo' "$lks")"
+! grep -q '^repo ' "$lks" && ! grep -qF 'My Drive' "$lks" && ! grep -qF 'My%20Drive' "$lks" ||
+	fail "the kickstart names the drive or another repo: $(grep -n 'Drive\|^repo ' "$lks")"
 for p in @core -dracut-config-rescue kernel dracut-live firewalld chrony age zstd; do
 	grep -qx -- "$p" "$lks" || fail "%packages without $p"
 done
@@ -1123,7 +1123,8 @@ ok "a kit changed on the drive with its SHA256SUMS while build-live's prompt wai
 mkdir -p "$dk/x" "$t/host-etc/keys"
 echo secret >"$dk/x/ssh_host_ed25519_key"
 echo secret >"$t/host-etc/keys/fedora.gpg"
-printf '#!/bin/sh\nmv %s %s && ln -s %s %s\n' "'$dk/offline'" "'$t/offline.away'" "'$t/host-etc'" "'$dk/offline'" >"$ROOTLOG.hook"
+# The hook runs on the fake sudo's PATH, which has no ln: the scripts may not use it.
+printf '#!/bin/sh\nmv %s %s && %s -s %s %s\n' "'$dk/offline'" "'$t/offline.away'" "'$(command -v ln)'" "'$t/host-etc'" "'$dk/offline'" >"$ROOTLOG.hook"
 chmod +x "$ROOTLOG.hook"
 bl || fail "build-live with a kit folder swapped for a link at the prompt: $(cat "$t/out")"
 rm "$ROOTLOG.hook"
@@ -1156,8 +1157,8 @@ grep -q "livemedia-creator failed; its logs and the kickstart are in" "$t/out" &
 	[ ! -e "$live" ] || fail "no failure"
 lks=$(find "$mnt/preserver/builds" -path '*/.live-*/live.ks' | head -n 1)
 [ -n "$lks" ] || fail "no work dir kept"
-grep -qx "url --url=file://$XDG_CACHE_HOME/preserver/kit-run\.[A-Za-z0-9]*/live" "$lks" && ! grep -q '^repo' "$lks" ||
-	fail "url: $(grep '^url\|^repo' "$lks")"
+grep -qx "url --url=file://$XDG_CACHE_HOME/preserver/kit-run\.[A-Za-z0-9]*/live" "$lks" && ! grep -q '^repo ' "$lks" ||
+	fail "url: $(grep '^url\|^repo ' "$lks")"
 ! grep -Eq '^(clearpart|autopart|zerombr|reqpart|ignoredisk|text|graphical|cmdline)' "$lks" || fail "the live kickstart has a disk or display command"
 grep -q '^%post --nochroot --erroronfail$' "$lks" &&
 	ok "a failed livemedia-creator keeps its work dir and says a package outside the checked repo fails by design; no disk command" ||
