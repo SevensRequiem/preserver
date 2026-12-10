@@ -4,15 +4,19 @@
 # The installer checks no signatures and runs every package's scriptlets as root on this machine,
 # so before root is asked the packages the image needs are copied off the drive into the run
 # directory, each checked against the Fedora keys in kit/offline/keys/fedora.gpg, and the checked
-# copies become the only repo the kickstart names. The ISO goes to
-# <drive>/preserver/builds/live-<date>.iso, which copies to other drives leave out.
+# copies become the only repo the kickstart names. The ISO is built in the run directory, so its
+# filesystem needs room for it, then copied to <drive>/preserver/builds/live-<date>.iso, which
+# copies to other drives leave out.
 # Needs Fedora with the drive's release, and the packages lorax, lorax-lmc-novirt, pykickstart and
 # createrepo_c. Run it as: sh kit/scripts/build-live.sh
 set -eu
 export LC_ALL=C
 
 # The root half: --as-root KS WORK RELEASE UID:GID, run once through pkexec or sudo. The ISO and
-# logs land in WORK, handed back to the user where the filesystem keeps owners.
+# logs land in WORK, then handed back to the user. livemedia-creator opens its result dir, its log
+# file and the program.log and anaconda/ beside it by name and follows links as root, so WORK is an
+# empty folder in the run dir (the user's, mode 0700), never on the drive, whose writers could plant
+# a link there to any file on this machine while the prompt waits.
 if [ "${1:-}" = --as-root ]; then
 	shift
 	fail() {
@@ -32,14 +36,17 @@ if [ "${1:-}" = --as-root ]; then
 	*:*) ;;
 	*) fail "refused owner: $4" ;;
 	esac
-	[ -f "$1" ] && [ -d "$2" ] && [ ! -e "$2/out" ] || fail "refused: $1 must be a file and $2 a directory without out/"
+	if [ ! -f "$1" ] || [ -h "$2" ] || [ ! -d "$2" ] || [ -n "$(ls -A -- "$2")" ]; then
+		fail "refused: $1 must be a file and $2 an empty directory, not a link"
+	fi
 	command -v livemedia-creator >/dev/null 2>&1 || fail "livemedia-creator is not installed"
 	st=0
 	livemedia-creator --make-iso --no-virt --ks "$1" --resultdir "$2/out" --iso-name live.iso \
 		--project "preserver live" --releasever "$3" --volid "PRESERVER-LIVE-$3" \
 		--logfile "$2/livemedia.log" || st=$?
-	# FAT, exFAT and NTFS keep no owners: there the mount's owner already holds every file.
-	chown -R -- "$4" "$2" 2>/dev/null || :
+	# Handed back so the user half can read the logs and its cleanup can remove WORK; a failure
+	# leaves the build's outcome as it was and is only said.
+	chown -R -- "$4" "$2" || echo "could not hand $2 back to $4; remove it as root" >&2
 	exit "$st"
 fi
 
@@ -257,24 +264,29 @@ $0 == "" { next }
 }' "$run/live.urls" >"$run/live.list" || exit 1
 [ -s "$run/live.list" ] || die "dnf named no packages for the image"
 
-# Room for the copies, before any is made: what the drive's files take, against what the run
-# dir's filesystem has free (KiB).
+# Room for the copies, before any is made: the drive's files' lengths, against what the run dir's
+# filesystem has free (KiB). Each copy takes at most the length measured here, so a file that
+# grows or is swapped after this pass cannot write past the room checked.
 need=0 n=0
 while read -r r rel; do
 	if [ "$r" = release ]; then f=$release/$rel; else f=$updates/$rel; fi
 	if [ -h "$f" ] || [ ! -f "$f" ]; then die "$f is not a regular file; refused"; fi
-	s=$(du -k -- "$f")
-	need=$((need + ${s%%[!0-9]*})) n=$((n + 1))
+	s=$(($(wc -c <"$f")))
+	printf '%s %s %s\n' "$r" "$s" "$rel" >>"$run/live.sized"
+	need=$((need + (s + 1023) / 1024)) n=$((n + 1))
 done <"$run/live.list"
 free=$(df -Pk -- "$run" | awk 'NR == 2 { print $4 }')
 case $free in '' | *[!0-9]*) die "df gave no free space for $run" ;; esac
 [ "$free" -ge "$need" ] ||
 	die "the image's $n packages need $((need / 1024 + 1)) MiB in $run, and its filesystem has $((free / 1024)) MiB free; refused"
 echo "copying the image's $n packages ($((need / 1024 + 1)) MiB) off the drive to check them"
-while read -r r rel; do
+while read -r r s rel; do
 	if [ "$r" = release ]; then f=$release/$rel; else f=$updates/$rel; fi
-	cp -- "$f" "$run/live/Packages/${rel##*/}" || die "cannot copy $f"
-done <"$run/live.list"
+	if [ -h "$f" ] || [ ! -f "$f" ]; then die "$f is not a regular file; refused"; fi
+	p=$run/live/Packages/${rel##*/}
+	head -c "$s" <"$f" >"$p" || die "cannot copy $f"
+	[ "$(($(wc -c <"$p")))" -eq "$s" ] || die "$f changed while it was copied; refused"
+done <"$run/live.sized"
 
 # Every copy signed by a key in the kit's checked fedora.gpg, in a keyring of its own (never the
 # host's rpmdb): an unsigned package or one another key signed stops the build here, before root.
@@ -292,7 +304,8 @@ createrepo_c --quiet --groupfile "$run/comps.xml" -- "$run/live" >"$run/createre
 $(tail -n 5 -- "$run/createrepo.log")"
 
 mkdir -p -- "$builds"
-work=$(mktemp -d "$builds/.live-XXXXXX")
+lw=$run/lmc
+mkdir -- "$lw"
 {
 	cat <<EOF
 # Written by the preserver kit (sh kit/scripts/build-live.sh) for livemedia-creator --make-iso
@@ -380,22 +393,40 @@ held=\$(cd "\$dst" && find . -type f ! -path ./SHA256SUMS | wc -l)
 EOF
 } >"$run/live.ks"
 
+# keep_logs: livemedia-creator's logs (not its result dir) and the kickstart, copied as this user
+# into a new folder in builds/, named by $work, since the run dir goes when the script ends.
+keep_logs() {
+	work=$(mktemp -d "$builds/.live-XXXXXX") || die "livemedia-creator failed, and its logs could not be kept in $builds"
+	for f in "$lw"/*; do
+		[ "$f" = "$lw/out" ] || [ ! -e "$f" ] || cp -R -- "$f" "$work/" || :
+	done
+	cp -- "$run/live.ks" "$work/live.ks" || :
+}
 cat <<EOF
 Building a Fedora $ver $arch live ISO from this drive. livemedia-creator runs as root and takes
-a while; its logs go to $work.
+a while.
 EOF
 # The kickstart stays in the run dir: livemedia-creator reads it only once the prompt closes and
 # runs its %post --nochroot as root on this machine, so a copy on the drive could be anything by
-# then. The one in $work is only a record.
-if ! as_root "run livemedia-creator for $iso" "$run/live.ks" "$work" "$ver" "$(id -u):$(id -g)"; then
-	cp -- "$run/live.ks" "$work/live.ks" || :
+# then. Root writes only into $lw, also in the run dir; the copy keep_logs makes is only a record.
+if ! as_root "run livemedia-creator for $iso" "$run/live.ks" "$lw" "$ver" "$(id -u):$(id -g)"; then
+	keep_logs
 	die "livemedia-creator failed; its logs and the kickstart are in $work. anaconda installs only
 from the checked repo this script made in the run directory: a package it asked for that the repo
 does not hold (its packaging log in $work names it) stops the build by design, rather than coming
 unchecked from the drive"
 fi
-[ -s "$work/out/live.iso" ] || die "livemedia-creator ended without an ISO; its logs are in $work"
-mv -- "$work/out/live.iso" "$iso"
+if [ -h "$lw/out/live.iso" ] || [ ! -f "$lw/out/live.iso" ] || [ ! -s "$lw/out/live.iso" ]; then
+	keep_logs
+	die "livemedia-creator ended without an ISO; its logs are in $work"
+fi
+# Copied into a folder of its own on the drive, then renamed into place, so a partial copy never
+# carries the ISO's name.
+work=$(mktemp -d "$builds/.live-XXXXXX") || die "cannot make a folder in $builds for the ISO"
+if ! cp -- "$lw/out/live.iso" "$work/live.iso" || ! mv -- "$work/live.iso" "$iso"; then
+	rm -rf -- "$work"
+	die "cannot copy the ISO to $iso"
+fi
 rm -rf -- "$work"
 cat <<EOF
 Wrote $iso

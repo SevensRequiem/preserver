@@ -968,12 +968,21 @@ while [ $# -gt 0 ]; do
 	case $1 in
 	--ks) ks=$2; shift ;;
 	--resultdir) res=$2; shift ;;
+	--logfile) log=$2; shift ;;
 	--iso-name) name=$2; shift ;;
 	esac
 	shift
 done
 cp -- "$ks" __T__/last.ks
-[ ! -e __T__/lmc-fail ] || exit 1
+# The logs livemedia-creator writes as root: its log file, and program.log and anaconda/ beside it.
+echo lmc-log >"$log"
+echo program-log >"${log%/*}/program.log"
+mkdir -p "${log%/*}/anaconda"
+echo anaconda-log >"${log%/*}/anaconda/anaconda.log"
+if [ -e __T__/lmc-fail ]; then
+	mkdir -p "$res" && echo partial >"$res/partial"
+	exit 1
+fi
 [ ! -e "$res" ] || exit 2
 # anaconda reads the repo the url line names: it must be indexed by now.
 u=$(sed -n 's|^url --url=file://||p' "$ks")
@@ -1044,19 +1053,24 @@ grep -qF "sudo dnf install lorax-lmc-novirt pykickstart createrepo_c" "$t/out" &
 	ok "missing host packages (createrepo_c too) are named with the dnf command, nothing installed" || fail "no package message"
 
 # livemedia-creator reads the kickstart once the prompt closes and runs its %post --nochroot as
-# root on the host, so while the prompt waits no kickstart may be on the drive to be swapped.
-printf '#!/bin/sh\necho sudo >>%s\nfind %s -name "*.ks" >>%s\n' "'$t/order'" "'$mnt/preserver/builds'" "'$t/ks-on-drive'" >"$ROOTLOG.hook"
+# root on the host, so while the prompt waits no kickstart may be on the drive to be swapped. It
+# also writes its results and logs as root, following links, so no folder it writes to may be on
+# the drive either: a drive writer could plant a link there to any file on the host.
+printf '#!/bin/sh\necho sudo >>%s\nfind %s -name "*.ks" -o -name ".live-*" >>%s\n' "'$t/order'" "'$mnt/preserver/builds'" "'$t/ks-on-drive'" >"$ROOTLOG.hook"
 chmod +x "$ROOTLOG.hook"
 : >"$t/ks-on-drive"
 bl || fail "build-live"
 rm "$ROOTLOG.hook"
-[ ! -s "$t/ks-on-drive" ] || fail "a kickstart was on the drive at the prompt: $(cat "$t/ks-on-drive")"
+[ ! -s "$t/ks-on-drive" ] || fail "a kickstart or work dir was on the drive at the prompt: $(cat "$t/ks-on-drive")"
 [ "$(wc -l <"$ROOTLOG")" -eq 1 ] &&
-	grep -q "^sudo -- /.*/sh ${runroot}build-live\.sh --as-root ${runroot%scripts/}live\.ks $mnt/preserver/builds/\.live-[^/ ]* 45 1000:1000$" "$ROOTLOG" ||
-	fail "not one sudo call with the run dir's kickstart: $(cat "$ROOTLOG")"
+	grep -q "^sudo -- /.*/sh ${runroot}build-live\.sh --as-root ${runroot%scripts/}live\.ks ${runroot%scripts/}lmc 45 1000:1000$" "$ROOTLOG" ||
+	fail "not one sudo call with the run dir's kickstart and work dir: $(cat "$ROOTLOG")"
 [ "$(cat "$live")" = iso ] || fail "no ISO at $live"
 [ -z "$(find "$mnt/preserver/builds" -name '.live-*')" ] || fail "work dir left behind"
-for a in --make-iso --no-virt --ks --resultdir; do grep -qx -- "$a" "$t/lmc.args" || fail "livemedia-creator without $a"; done
+for a in --make-iso --no-virt --ks --resultdir --logfile; do grep -qx -- "$a" "$t/lmc.args" || fail "livemedia-creator without $a"; done
+grep -A1 -x -- --resultdir "$t/lmc.args" | grep -qx "${runroot%scripts/}lmc/out" &&
+	grep -A1 -x -- --logfile "$t/lmc.args" | grep -qx "${runroot%scripts/}lmc/livemedia\.log" ||
+	fail "livemedia-creator writes outside the run dir: $(cat "$t/lmc.args")"
 grep -q "^2 packages checked against the Fedora keys$" "$t/post.out" || fail "packages not checked: $(cat "$t/post.out")"
 cmp -s "$t/sysroot/usr/local/bin/preserver" "$mnt/preserver/kit/preserver/release/preserver-$arch-unknown-linux-musl" || fail "preserver not in the image"
 (cd "$t/sysroot/usr/local/share/preserver/kit" && sha256sum -c --quiet SHA256SUMS) || fail "kit not in the image"
@@ -1157,6 +1171,31 @@ grep -q "livemedia-creator failed; its logs and the kickstart are in" "$t/out" &
 	[ ! -e "$live" ] || fail "no failure"
 lks=$(find "$mnt/preserver/builds" -path '*/.live-*/live.ks' | head -n 1)
 [ -n "$lks" ] || fail "no work dir kept"
+# The logs come along, copied by the user half; the partial result dir stays behind.
+lwd=${lks%/live.ks}
+[ "$(cat "$lwd/livemedia.log")" = lmc-log ] && [ "$(cat "$lwd/program.log")" = program-log ] &&
+	[ "$(cat "$lwd/anaconda/anaconda.log")" = anaconda-log ] && [ ! -e "$lwd/out" ] ||
+	fail "logs not kept: $(find "$lwd")"
+clean_run "failed livemedia-creator"
+
+# br WORK: the root half, called directly with WORK, the run's last kickstart and a release.
+br() {
+	rm -f "$t/order"
+	PATH=$fakes:$base "$t/base/sh" "$mnt/preserver/kit/scripts/build-live.sh" --as-root "$t/last.ks" "$1" 45 1000:1000 >"$t/out" 2>&1
+}
+# livemedia-creator follows links as root wherever it writes, so the root half refuses a work dir
+# that holds anything (a planted log link) or is itself a link.
+mkdir -p "$t/lw-full" "$t/lw-real"
+ln -s "$t/host-shadow" "$t/lw-full/livemedia.log"
+ln -s "$t/lw-real" "$t/lw-link"
+br "$t/lw-full" && fail "the root half ran with a link in its work dir"
+grep -q "an empty directory, not a link" "$t/out" && [ ! -e "$t/order" ] && [ ! -e "$t/host-shadow" ] ||
+	fail "no refusal of a link in the work dir: $(cat "$t/out")"
+br "$t/lw-link" && fail "the root half ran with a linked work dir"
+grep -q "an empty directory, not a link" "$t/out" && [ ! -e "$t/order" ] && [ -z "$(ls -A "$t/lw-real")" ] ||
+	fail "no refusal of a linked work dir: $(cat "$t/out")"
+rm -r "$t/lw-full" "$t/lw-link" "$t/lw-real"
+ok "a failed livemedia-creator's logs are copied to builds/ by the user; the root half refuses a work dir that is a link or not empty"
 grep -qx "url --url=file://$XDG_CACHE_HOME/preserver/kit-run\.[A-Za-z0-9]*/live" "$lks" && ! grep -q '^repo ' "$lks" ||
 	fail "url: $(grep '^url\|^repo ' "$lks")"
 ! grep -Eq '^(clearpart|autopart|zerombr|reqpart|ignoredisk|text|graphical|cmdline)' "$lks" || fail "the live kickstart has a disk or display command"
@@ -1247,7 +1286,14 @@ pkgs "$odd"
 FAKE_MNT=$odd bl || fail "build-live on a mount point with odd characters"
 [ -f "$odd/preserver/builds/live-$(date -u +%Y-%m-%d).iso" ] && grep -q "^2 packages checked" "$t/post.out" &&
 	[ -x "$t/sysroot/usr/local/bin/preserver" ] || fail "odd mount: $(cat "$t/out")"
-ok "quotes, \$, % and ; in the mount point survive into the kickstart's %post"
+# The kickstart names no drive path any more: what an odd mount point reaches is dnf's
+# --repofrompath URL, percent-encoded, and the matching and decoding of the URLs dnf prints back.
+grep -q -- "^--repofrompath=preserver-live,file://.*/%24releasever%20%2541%20q%27%22%5Bx%5D%23%3B%3D%5C/preserver/" "$t/live-dnf.args" &&
+	! grep -- '^--repofrompath=' "$t/live-dnf.args" | grep -qF '$releasever' ||
+	fail "odd mount dnf repos: $(grep repofrompath "$t/live-dnf.args")"
+[ "$(cat "$t/createrepo.pkgs")" = "$(printf 'bash-5.3-1.fc45.%s.rpm\nkernel-6.18-1.fc45.%s.rpm' "$arch" "$arch")" ] ||
+	fail "odd mount packages: $(cat "$t/createrepo.pkgs")"
+ok "quotes, \$, % and ; in the mount point reach dnf percent-encoded, and its URLs map back to the drive's packages"
 
 # rebuild-srpm.sh: fakes for id (user "tester", groups from FAKE_GROUPS, the group database from
 # FAKE_DB_GROUPS), dnf, mock, rpmbuild and usermod, ahead of the fakes above. The root half's
