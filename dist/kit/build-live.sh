@@ -441,8 +441,9 @@ fi
 # keep_iso WHY: the drive did not take the ISO. It is moved out of the run dir, which goes when the
 # script ends, into a folder of its own beside it (same filesystem, so a rename), and said.
 keep_iso() {
-	kept=$(mktemp -d "${run%/*}/live-XXXXXX") && mv -- "$lw/out/live.iso" "$kept/${iso##*/}" ||
+	if ! kept=$(mktemp -d "${run%/*}/live-XXXXXX") || ! mv -- "$lw/out/live.iso" "$kept/${iso##*/}"; then
 		die "$1, and the ISO could not be kept out of the run directory, which goes now"
+	fi
 	die "$1. The ISO is kept in $kept/${iso##*/}; move it to $builds once there is room"
 }
 isz=$(($(wc -c <"$lw/out/live.iso")))
