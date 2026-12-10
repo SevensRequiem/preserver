@@ -129,7 +129,14 @@ todo = "URL not verified: find the rdna2 ISA PDF under amd.com radeon-tech-docs 
 name = "arm-arm"
 kind = "http"
 enabled = false
-todo = "developer.arm.com/documentation/ddi0487/latest is an HTML page that links the PDF: needs a scrape resolver"
+todo = "scrape config written without network access (2026-12-09): fetch the page with curl and check that its HTML (not only its JavaScript) links the PDF at documentation-service.arm.com; if it does not, the site needs a resolver for its documentation API instead"
+resolve = "scrape"
+url = "https://developer.arm.com/documentation/ddi0487/latest"
+pattern = '^https://documentation-service\.arm\.com/static/(?P<v>[0-9a-f]{20,40})(?:\?token=[A-Za-z0-9]*)?$'
+hosts = ["documentation-service.arm.com"]
+assets = ["arm-arm-ddi0487.pdf"]
+license = "Arm (free to read)"
+est = 0.04
 
 [[set.source]]
 name = "riscv-isa"
@@ -151,7 +158,14 @@ license = "free"
 name = "elf-gabi"
 kind = "http"
 enabled = false
-todo = "sco.com/developers/gabi/latest is a tree of HTML pages: needs a recursive-mirror resolver"
+todo = "crawl config written without network access (2026-12-09): run 'preserver public --dry-run --sets specs' with this source enabled and check it lists contents.html and the ch4/ch5 pages, all in latest/ (a page in a subdirectory is not taken)"
+resolve = "crawl"
+url = "https://www.sco.com/developers/gabi/latest/contents.html"
+depth = 3
+max_pages = 200
+max_bytes = 16777216
+license = "SCO (free to read)"
+est = 0.002
 
 [[set.source]]
 name = "abi-aa"
@@ -180,16 +194,41 @@ license = "free"
 est = 0.003
 
 [[set.source]]
+name = "c23-n3220"
+kind = "http"
+enabled = false
+todo = "URL not fetched (no network access when written, 2026-12-09): confirm it serves the C23 working draft PDF"
+resolve = "static"
+urls = ["https://www.open-std.org/jtc1/sc22/wg14/www/docs/n3220.pdf"]
+license = "ISO working draft (free to read)"
+est = 0.003
+
+[[set.source]]
 name = "c-drafts"
 kind = "http"
 enabled = false
-todo = "newest WG14 working draft is found by parsing wg14_document_log: needs a scrape resolver. N3220 (C23) is the pinned fallback"
+todo = "scrape config written without network access (2026-12-09): check that the document log links each paper as docs/nNNNN.pdf with 'Working Draft' and 9899 in the same row, and that the dry run picks the newest such draft"
+resolve = "scrape"
+url = "https://www.open-std.org/jtc1/sc22/wg14/www/wg14_document_log.htm"
+pattern = '^https://www\.open-std\.org/jtc1/sc22/wg14/www/docs/n(\d+)\.pdf$'
+text = '(?i)9899.*working draft|working draft.*9899'
+hosts = ["www.open-std.org"]
+license = "ISO working draft (free to read)"
+est = 0.003
 
 [[set.source]]
 name = "cpp-drafts"
 kind = "http"
 enabled = false
-todo = "newest WG21 working draft is found by parsing the papers index: needs a scrape resolver"
+todo = "scrape config written without network access (2026-12-09): check that papers/ links each year as YYYY/ and a year page has one row per paper with the title after the nNNNN.pdf link, and that the dry run picks the newest working draft"
+resolve = "scrape"
+url = "https://www.open-std.org/jtc1/sc22/wg21/docs/papers/"
+dirs = '^https://www\.open-std\.org/jtc1/sc22/wg21/docs/papers/(\d{4})/$'
+pattern = '^https://www\.open-std\.org/jtc1/sc22/wg21/docs/papers/\d{4}/n(\d+)\.pdf$'
+text = '(?i)^N\d+ Working Draft,? (?:Standard for )?Programming Languages?\b'
+hosts = ["www.open-std.org"]
+license = "ISO working draft (free to read)"
+est = 0.01
 
 [[set.source]]
 name = "cpp-draft-src"
@@ -259,7 +298,13 @@ license = "CC-BY-4.0/Apache-2.0"
 name = "uefi-acpi"
 kind = "http"
 enabled = false
-todo = "uefi.org/specifications lists the newest UEFI and ACPI PDFs on a page: needs a scrape resolver"
+todo = "scrape config written without network access (2026-12-09): check that uefi.org/specifications links the PDFs as /sites/default/files/resources/{UEFI,ACPI}_Spec_<version>.pdf and that the dry run picks one newest UEFI and one newest ACPI PDF"
+resolve = "scrape"
+url = "https://uefi.org/specifications"
+pattern = '^https://uefi\.org/sites/default/files/resources/(?P<f>UEFI|ACPI)_Spec_(?P<v>\d+[._]\d+[A-Za-z0-9._]*)\.pdf$'
+hosts = ["uefi.org"]
+license = "UEFI Forum (free to read)"
+est = 0.03
 
 [[set]]
 name = "books"
@@ -365,10 +410,55 @@ est = 0.1
 license = "MIT/Apache-2.0"
 
 [[set.source]]
+name = "ostep"
+kind = "http"
+enabled = false
+todo = "crawl config written without network access (2026-12-09): check that index.html links the chapter PDFs in the same directory and that the dry run lists them (about 50 files)"
+resolve = "crawl"
+url = "https://pages.cs.wisc.edu/~remzi/OSTEP/index.html"
+depth = 1
+max_pages = 300
+max_bytes = 4194304
+license = "free to read (authors' terms)"
+est = 0.03
+
+[[set.source]]
+name = "ldd3"
+kind = "http"
+enabled = false
+todo = "scrape config written without network access (2026-12-09): check that lwn.net/Kernel/LDD3/ links each chapter at static.lwn.net/images/pdf/LDD3/<name>.pdf and that the dry run lists every chapter once"
+resolve = "scrape"
+url = "https://lwn.net/Kernel/LDD3/"
+pattern = '^https://static\.lwn\.net/images/pdf/LDD3/(?P<f>[a-z0-9_-]+)\.pdf$'
+hosts = ["static.lwn.net"]
+license = "CC-BY-SA-2.0"
+est = 0.01
+
+[[set.source]]
+name = "wirth-compilers"
+kind = "http"
+enabled = false
+todo = "URLs not fetched (no network access when written, 2026-12-09): confirm both PDFs are served over https"
+resolve = "static"
+urls = ["https://people.inf.ethz.ch/wirth/CompilerConstruction/CompilerConstruction1.pdf", "https://people.inf.ethz.ch/wirth/CompilerConstruction/CompilerConstruction2.pdf"]
+license = "free to read (author's terms)"
+est = 0.002
+
+[[set.source]]
+name = "pgu"
+kind = "http"
+enabled = false
+todo = "URL not fetched (no network access when written, 2026-12-09): savannah redirects downloads to a mirror, which must be https or the download is refused"
+resolve = "static"
+urls = ["https://download.savannah.gnu.org/releases/pgubook/ProgrammingGroundUp-1-0-booksize.pdf"]
+license = "GFDL-1.1"
+est = 0.002
+
+[[set.source]]
 name = "scraped-books"
 kind = "http"
 enabled = false
-todo = "OSTEP, Mogensen, Wirth, Beej, Modern C, Dive into Systems, Kuphaldt, Tarnoff, PGU, LDD3, Jorgensen, dbdesign and the SQLite docs are links on HTML pages: add static urls once each PDF address is confirmed"
+todo = "Mogensen, Beej, Modern C, Dive into Systems, Kuphaldt, Tarnoff, Jorgensen and dbdesign: no PDF address confirmed (no network access, 2026-12-09); give each its own static or scrape source once one is. SQLite's download page sets its links from JavaScript and publishes SHA3-256 only, so the SQLite docs need a reader for its product-data comment"
 
 [[set]]
 name = "toolchains"

@@ -1,8 +1,10 @@
 //! Turns a catalog source into the files to fetch: names, URLs, versions and whatever hashes
 //! the upstream index publishes. Everything read here is untrusted until `verify` has run.
 
+mod href;
 mod json;
 pub(crate) mod listing;
+mod scrape;
 
 use crate::catalog::{Kind, Resolve, SigOver, Source};
 use crate::net::download::{Downloader, HttpStatus};
@@ -163,6 +165,8 @@ impl Resolver<'_> {
             (_, Some(Resolve::GhTags)) => self.github(s, true)?,
             (_, Some(Resolve::Json)) => self.json_index(s)?,
             (_, Some(Resolve::YamlLite)) => self.yaml_lite(s)?,
+            (_, Some(Resolve::Scrape)) => self.scrape(s)?,
+            (_, Some(Resolve::Crawl)) => self.crawl(s)?,
             (_, None) => bail!("no resolver"),
         };
         if items.is_empty() {
@@ -226,24 +230,33 @@ impl Resolver<'_> {
                 ..Item::default()
             };
             self.check_url(u)?;
-            if !s.stored.is_empty() {
+            if s.stored.is_empty() {
+                self.head_version(&mut it);
+            } else {
                 // A key file's version is its content, so a changed key makes a new set version.
                 let sum = Sha256::digest(self.get(u, 8 << 20)?);
                 it.version = hex(&sum[..8]);
-            } else if let Ok(h) = self.dl.head(u) {
-                let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default();
-                it.size = get("content-length").parse().ok().and_then(size);
-                let etag = get("etag");
-                let etag = etag.strip_prefix("W/").unwrap_or(etag).trim_matches('"');
-                if !etag.is_empty() {
-                    it.version = etag.to_string();
-                } else if !get("last-modified").is_empty() {
-                    it.version = get("last-modified").to_string();
-                }
             }
             items.push(it);
         }
         Ok(items)
+    }
+
+    /// Size, and a version from the `ETag` or `Last-Modified`, of a file with no other
+    /// version: an unchanged label carries the file into the next set version.
+    fn head_version(&self, it: &mut Item) {
+        let Ok(h) = self.dl.head(&it.url) else {
+            return;
+        };
+        let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        it.size = get("content-length").parse().ok().and_then(size);
+        let etag = get("etag");
+        let etag = etag.strip_prefix("W/").unwrap_or(etag).trim_matches('"');
+        if !etag.is_empty() {
+            it.version = etag.to_string();
+        } else if !get("last-modified").is_empty() {
+            it.version = get("last-modified").to_string();
+        }
     }
 
     /// The latest release, or with `tags` the newest release whose tag matches the pattern:

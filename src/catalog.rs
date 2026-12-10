@@ -148,7 +148,14 @@ pub(crate) enum Resolve {
     GhTags,
     Json,
     YamlLite,
+    Scrape,
+    Crawl,
 }
+
+/// Ceilings on a crawl's own caps, so a catalog typo cannot ask for an unbounded walk.
+pub(crate) const CRAWL_MAX_DEPTH: usize = 10;
+pub(crate) const CRAWL_MAX_PAGES: usize = 5000;
+pub(crate) const CRAWL_MAX_BYTES: u64 = 256 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -239,6 +246,15 @@ pub(crate) struct Source {
     pub dirs: String,
     pub dir_top: usize,
     pub exclude: String,
+
+    /// Scrape sources: a regex over a link's visible text and the rest of its table row.
+    pub text: String,
+    /// Scrape sources: the authorities (`host` or `host:port`) a result may point at.
+    pub hosts: Vec<String>,
+    /// Crawl sources: link hops from `url`, files found, and HTML bytes read.
+    pub depth: usize,
+    pub max_pages: usize,
+    pub max_bytes: u64,
 }
 
 impl Source {
@@ -296,6 +312,7 @@ impl Source {
         }
         self.validate_format(kind)?;
         self.validate_listing()?;
+        self.validate_scrape()?;
         if !self.pattern.is_empty() {
             Regex::new(&self.pattern.replace("{dir}", "x"))?;
         }
@@ -463,8 +480,11 @@ impl Source {
         if self.dirs.is_empty() && self.dir_top == 0 && self.exclude.is_empty() {
             return Ok(());
         }
+        if self.resolve == Some(Resolve::Scrape) && self.dir_top == 0 && self.exclude.is_empty() {
+            return Ok(());
+        }
         if self.resolve != Some(Resolve::Listing) {
-            bail!("dirs, dir_top and exclude need resolve = \"listing\"");
+            bail!("dirs, dir_top and exclude need resolve = \"listing\" (scrape takes dirs only)");
         }
         if !self.dirs.is_empty() {
             if !(self.dirs.starts_with('^') && self.dirs.ends_with("/$")) {
@@ -477,6 +497,70 @@ impl Source {
         }
         Ok(())
     }
+
+    fn validate_scrape(&self) -> Result<()> {
+        let scrape = self.resolve == Some(Resolve::Scrape);
+        let crawl = self.resolve == Some(Resolve::Crawl);
+        if !scrape && (!self.text.is_empty() || !self.hosts.is_empty()) {
+            bail!("text and hosts need resolve = \"scrape\"");
+        }
+        if !crawl && (self.depth > 0 || self.max_pages > 0 || self.max_bytes > 0) {
+            bail!("depth, max_pages and max_bytes need resolve = \"crawl\"");
+        }
+        let grouped = |re: &str| -> Result<bool> { Ok(Regex::new(re)?.captures_len() > 1) };
+        if scrape {
+            if self.url.is_empty() || self.pattern.is_empty() || self.hosts.is_empty() {
+                bail!("scrape needs url, pattern and hosts");
+            }
+            if !grouped(&self.pattern)? {
+                bail!("scrape pattern needs a capture group, the version");
+            }
+            if !self.dirs.is_empty() && !grouped(&self.dirs)? {
+                bail!("scrape dirs needs a capture group, the version");
+            }
+            if !self.text.is_empty() {
+                Regex::new(&self.text)?;
+            }
+            if let Some(h) = self.hosts.iter().find(|h| !valid_authority(h)) {
+                bail!("bad host {h:?}: a lower-case host name, optionally with :port");
+            }
+            if self.assets.len() > 1 {
+                bail!("scrape takes at most one asset, the name of its single result");
+            }
+        }
+        if crawl {
+            if self.url.is_empty() || self.url.ends_with('/') || self.url.contains(['?', '#']) {
+                bail!("crawl needs a url naming a page, without a query or fragment");
+            }
+            if !(self.pattern.is_empty()
+                && self.assets.is_empty()
+                && self.sig.is_empty()
+                && self.sums.is_empty())
+            {
+                bail!("crawl takes no pattern, assets, sig or sums");
+            }
+            if !(1..=CRAWL_MAX_DEPTH).contains(&self.depth)
+                || !(1..=CRAWL_MAX_PAGES).contains(&self.max_pages)
+                || !(1..=CRAWL_MAX_BYTES).contains(&self.max_bytes)
+            {
+                bail!(
+                    "crawl needs depth 1..={CRAWL_MAX_DEPTH}, max_pages 1..={CRAWL_MAX_PAGES} and max_bytes 1..={CRAWL_MAX_BYTES}"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn valid_authority(s: &str) -> bool {
+    let (host, port) = s.split_once(':').unwrap_or((s, "1"));
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && !port.is_empty()
+        && port.len() <= 5
+        && port.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Every arch of an Alpine source needs a pinned key, or its index could not be verified.
@@ -1128,6 +1212,192 @@ mod tests {
         let err = key_coverage(&arches(&["x86_64", "riscv64"]), &pinned).unwrap_err();
         assert!(err.to_string().contains("riscv64"), "{err}");
         assert!(key_coverage(&arches(&["x86_64"]), &[]).is_err());
+    }
+
+    #[test]
+    fn scrape_validation() {
+        const SCRAPE: &str = "name = \"a\"\nkind = \"http\"\nresolve = \"scrape\"\nurl = \"https://h/p\"\npattern = 'n(\\d+)\\.pdf$'\nhosts = [\"h\"]";
+        for good in [
+            SCRAPE.to_string(),
+            format!("{SCRAPE}\ntext = 'Working Draft'\ndirs = '/(\\d{{4}})/$'"),
+            format!("{SCRAPE}\nassets = [\"one.pdf\"]"),
+            SCRAPE.replace("[\"h\"]", "[\"h.example:8443\"]"),
+        ] {
+            Catalog::parse(&one(&good)).unwrap_or_else(|e| panic!("{good}: {e:#}"));
+        }
+        let cases = [
+            (
+                "scrape without hosts",
+                SCRAPE.replace("hosts = [\"h\"]", ""),
+                "needs url, pattern and hosts",
+            ),
+            (
+                "scrape without a group",
+                SCRAPE.replace("n(\\d+)", "n\\d+"),
+                "capture group",
+            ),
+            (
+                "dirs without a group",
+                format!("{SCRAPE}\ndirs = '/x/$'"),
+                "dirs needs a capture group",
+            ),
+            (
+                "upper-case host",
+                SCRAPE.replace("[\"h\"]", "[\"H\"]"),
+                "bad host",
+            ),
+            (
+                "host with a path",
+                SCRAPE.replace("[\"h\"]", "[\"h/x\"]"),
+                "bad host",
+            ),
+            (
+                "host with userinfo",
+                SCRAPE.replace("[\"h\"]", "[\"u@h\"]"),
+                "bad host",
+            ),
+            (
+                "bad port",
+                SCRAPE.replace("[\"h\"]", "[\"h:\"]"),
+                "bad host",
+            ),
+            (
+                "two assets",
+                format!("{SCRAPE}\nassets = [\"a\", \"b\"]"),
+                "at most one asset",
+            ),
+            ("bad text", format!("{SCRAPE}\ntext = '('"), "s/a"),
+            (
+                "scrape with dir_top",
+                format!("{SCRAPE}\ndirs = '/(x)/$'\ndir_top = 1"),
+                "scrape takes dirs only",
+            ),
+            (
+                "scrape with depth",
+                format!("{SCRAPE}\ndepth = 1"),
+                "need resolve = \"crawl\"",
+            ),
+            (
+                "hosts on a listing",
+                "name = \"a\"\nkind = \"http\"\nresolve = \"listing\"\nhosts = [\"h\"]".into(),
+                "need resolve = \"scrape\"",
+            ),
+        ];
+        for (name, source, want) in cases {
+            let err = format!("{:#}", Catalog::parse(&one(&source)).unwrap_err());
+            assert!(err.contains(want), "{name}: {err}");
+        }
+    }
+
+    #[test]
+    fn crawl_validation() {
+        const CRAWL: &str = "name = \"a\"\nkind = \"http\"\nresolve = \"crawl\"\nurl = \"https://h/d/index.html\"\ndepth = 2\nmax_pages = 10\nmax_bytes = 1000";
+        Catalog::parse(&one(CRAWL)).unwrap();
+        let cases = [
+            (
+                "crawl of a directory",
+                CRAWL.replace("index.html", ""),
+                "naming a page",
+            ),
+            (
+                "crawl with a query",
+                CRAWL.replace("index.html", "i.html?x"),
+                "naming a page",
+            ),
+            (
+                "crawl with a pattern",
+                format!("{CRAWL}\npattern = 'x'"),
+                "takes no pattern",
+            ),
+            (
+                "crawl depth 0",
+                CRAWL.replace("depth = 2", "depth = 0"),
+                "crawl needs depth",
+            ),
+            (
+                "crawl too deep",
+                CRAWL.replace("depth = 2", "depth = 11"),
+                "crawl needs depth",
+            ),
+            (
+                "crawl without max_pages",
+                CRAWL.replace("max_pages = 10", ""),
+                "crawl needs depth",
+            ),
+            (
+                "crawl over the byte ceiling",
+                CRAWL.replace("1000", "268435457"),
+                "crawl needs depth",
+            ),
+            (
+                "crawl over http",
+                CRAWL.replace("https", "http"),
+                "not an https url",
+            ),
+        ];
+        for (name, source, want) in cases {
+            let err = format!("{:#}", Catalog::parse(&one(&source)).unwrap_err());
+            assert!(err.contains(want), "{name}: {err}");
+        }
+    }
+
+    /// The scrape and crawl sources wait for a live check, so `validate` skips them; their
+    /// configuration must still be one that loads once the todo is gone.
+    #[test]
+    fn disabled_scrape_and_crawl_sources_would_load() {
+        let c = Catalog::embedded().unwrap();
+        let mut n = 0;
+        for src in c.sets.iter().flat_map(|s| &s.sources) {
+            if !matches!(src.resolve, Some(Resolve::Scrape | Resolve::Crawl)) {
+                continue;
+            }
+            let mut on = src.clone();
+            on.enabled = None;
+            on.todo.clear();
+            on.validate()
+                .unwrap_or_else(|e| panic!("{}: {e:#}", src.name));
+            n += 1;
+        }
+        assert!(n >= 7, "{n} scrape and crawl sources");
+        let find = |name: &str| {
+            c.sets
+                .iter()
+                .flat_map(|s| &s.sources)
+                .find(|s| s.name == name)
+                .unwrap()
+        };
+        let pat = |name: &str| Regex::new(&find(name).pattern).unwrap();
+        let wg14 = pat("c-drafts");
+        assert!(wg14.is_match("https://www.open-std.org/jtc1/sc22/wg14/www/docs/n3550.pdf"));
+        assert!(!wg14.is_match("https://www.open-std.org/jtc1/sc22/wg14/www/docs/n3550.htm"));
+        let text = Regex::new(&find("c-drafts").text).unwrap();
+        assert!(text.is_match("N3550 2025/05/04 Meneide, ISO/IEC 9899:202y Working Draft"));
+        let wg21 = find("cpp-drafts");
+        assert!(
+            Regex::new(&wg21.dirs)
+                .unwrap()
+                .is_match("https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/")
+        );
+        assert!(
+            pat("cpp-drafts")
+                .is_match("https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/n5032.pdf")
+        );
+        assert!(
+            !pat("cpp-drafts")
+                .is_match("https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2026/p3000r1.pdf")
+        );
+        let uefi = pat("uefi-acpi");
+        for (url, fam, ver) in [
+            ("UEFI_Spec_2_11.pdf", "UEFI", "2_11"),
+            ("ACPI_Spec_6_5_Aug29.pdf", "ACPI", "6_5_Aug29"),
+        ] {
+            let full = format!("https://uefi.org/sites/default/files/resources/{url}");
+            let g = uefi.captures(&full).unwrap();
+            assert_eq!((&g["f"], &g["v"]), (fam, ver), "{url}");
+        }
+        assert!(
+            !uefi.is_match("https://uefi.org/sites/default/files/resources/UEFI_PI_Spec_1_9.pdf")
+        );
     }
 
     fn one_set(name: &str, prio: u32) -> String {

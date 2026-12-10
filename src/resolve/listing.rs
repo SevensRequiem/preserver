@@ -88,7 +88,7 @@ pub(crate) fn join(base: &str, href: &str) -> Option<String> {
 }
 
 /// `%XX` escapes decoded; `None` when the result isn't UTF-8.
-fn percent_decode(s: &str) -> Option<String> {
+pub(super) fn percent_decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;

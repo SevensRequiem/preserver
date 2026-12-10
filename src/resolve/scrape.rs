@@ -1,0 +1,506 @@
+//! Resolvers over ordinary HTML pages: `scrape` picks the newest linked file, `crawl` takes a
+//! small flat tree of pages. Pages are hostile input: size and link caps, https only, results
+//! confined to an allowlist (scrape) or the start page's directory (crawl).
+
+use super::href::{self, Link};
+use super::listing::{join, percent_decode, ver_less};
+use super::{Item, Resolver, dir_url, hex, url_base, valid_file_name};
+use crate::catalog::Source;
+use anyhow::{Context, Result, bail};
+use regex::Regex;
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::collections::{HashSet, VecDeque};
+
+/// One page, in bytes. The largest index used (the WG14 document log) is about 1 MiB.
+const PAGE_LIMIT: u64 = 8 << 20;
+const MAX_LINKS: usize = 50_000;
+/// `dirs` pages tried, newest first, before a scrape gives up: a new year's page may not
+/// list a draft yet.
+const DIR_TRIES: usize = 3;
+
+/// The numbers in a version, left to right, then the whole string: `2_10` and `2.11` compare
+/// by 2,10 against 2,11 whatever the separators.
+fn newer(a: &str, b: &str) -> Ordering {
+    fn nums(s: &str) -> Vec<u64> {
+        s.split(|c: char| !c.is_ascii_digit())
+            .filter(|d| !d.is_empty())
+            .map(|d| d.parse().unwrap_or(u64::MAX))
+            .collect()
+    }
+    nums(b).cmp(&nums(a)).then_with(|| {
+        if ver_less(b, a) {
+            Ordering::Less
+        } else if ver_less(a, b) {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    })
+}
+
+/// `scheme://authority`'s authority, lower-cased; `None` with userinfo, which would put the
+/// real host after an `@` that a naive reader takes for part of the name.
+fn authority(url: &str) -> Option<String> {
+    let rest = url.split_once("://")?.1;
+    let auth = rest.split(['/', '?', '#']).next()?;
+    (!auth.is_empty() && !auth.contains('@')).then(|| auth.to_ascii_lowercase())
+}
+
+impl Resolver<'_> {
+    /// An absolute https URL (http only on the test loopback), so `javascript:`, `data:`,
+    /// `mailto:` and scheme-relative tricks never become a fetch.
+    fn web(&self, url: &str) -> bool {
+        (url.starts_with("https://") || (self.plain_http && url.starts_with("http://")))
+            && authority(url).is_some()
+    }
+
+    fn page_links(&self, url: &str) -> Result<(Vec<Link>, Vec<u8>)> {
+        let body = self.get(url, PAGE_LIMIT)?;
+        let links = href::links(&String::from_utf8_lossy(&body), MAX_LINKS)
+            .with_context(|| url.to_string())?;
+        Ok((links, body))
+    }
+
+    /// The newest files a page links to. `pattern` runs on each anchor's absolute URL: the
+    /// group named `v` (else the first) is the version, an optional group `f` the family, and
+    /// each family keeps its newest `top` versions. `text` must match the link's text and the
+    /// rest of its table row. With `dirs`, the newest link matching it is the page searched.
+    pub(super) fn scrape(&self, s: &Source) -> Result<Vec<Item>> {
+        let re = Regex::new(&s.pattern)?;
+        let text = (!s.text.is_empty())
+            .then(|| Regex::new(&s.text))
+            .transpose()?;
+        let pages = if s.dirs.is_empty() {
+            vec![s.url.clone()]
+        } else {
+            let (links, _) = self.page_links(&s.url)?;
+            let dirs = Regex::new(&s.dirs)?;
+            let mut found: Vec<(String, String)> = Vec::new();
+            for l in links.iter().filter(|l| l.anchor) {
+                let Some(u) = join(&s.url, &l.href).filter(|u| self.allowed(s, u)) else {
+                    continue;
+                };
+                if let Some(g) = dirs.captures(&u)
+                    && !found.iter().any(|(x, _)| *x == u)
+                {
+                    let v = g.name("v").or_else(|| g.get(1)).map_or("", |m| m.as_str());
+                    found.push((u.clone(), v.to_string()));
+                }
+            }
+            found.sort_by(|a, b| newer(&a.1, &b.1));
+            found.into_iter().take(DIR_TRIES).map(|(u, _)| u).collect()
+        };
+        if pages.is_empty() {
+            bail!("{}: no link matches {}", s.url, s.dirs);
+        }
+        let mut refused = Vec::new();
+        for page in &pages {
+            let (links, _) = self.page_links(page)?;
+            let mut cands: Vec<(String, String, Item)> = Vec::new();
+            for l in links.iter().filter(|l| l.anchor) {
+                let Some(u) = join(page, &l.href).filter(|u| self.web(u)) else {
+                    continue;
+                };
+                let Some(g) = re.captures(&u) else { continue };
+                if text.as_ref().is_some_and(|t| !t.is_match(&l.text))
+                    || cands.iter().any(|c| c.2.url == u)
+                {
+                    continue;
+                }
+                if !self.allowed(s, &u) {
+                    refused.push(u);
+                    continue;
+                }
+                let group = |n: &str| g.name(n).map_or("", |m| m.as_str()).to_string();
+                let ver = g
+                    .name("v")
+                    .or_else(|| g.get(1))
+                    .map_or("", |m| m.as_str())
+                    .to_string();
+                let Some(name) = percent_decode(url_base(&u)) else {
+                    continue;
+                };
+                cands.push((
+                    group("f"),
+                    ver.clone(),
+                    Item {
+                        name,
+                        url: u,
+                        version: ver,
+                        ..Item::default()
+                    },
+                ));
+            }
+            if cands.is_empty() {
+                continue;
+            }
+            let mut items = keep_newest(cands, s.top.max(1));
+            if let [only] = s.assets.as_slice() {
+                if items.len() != 1 {
+                    bail!(
+                        "{page}: {} links match, but assets names a single file",
+                        items.len()
+                    );
+                }
+                items[0].name.clone_from(only);
+            }
+            return Ok(items);
+        }
+        if refused.is_empty() {
+            bail!("{}: no link matches {}", pages.join(", "), s.pattern);
+        }
+        bail!(
+            "{}: the links matching {} point outside hosts {:?}: {}",
+            pages.join(", "),
+            s.pattern,
+            s.hosts,
+            refused.join(" ")
+        )
+    }
+
+    fn allowed(&self, s: &Source, url: &str) -> bool {
+        self.web(url) && authority(url).is_some_and(|a| s.hosts.contains(&a))
+    }
+
+    /// The pages under the start page's directory, breadth first: HTML pages (`.html`, `.htm`)
+    /// up to `depth` hops from `url` are read for links (anchors, images, stylesheets), and
+    /// every other file there is taken as it is. Links with a query, into a subdirectory or out
+    /// of the directory are not followed. Passing `max_pages` files or `max_bytes` of HTML
+    /// fails the resolve: a cut-off tree must not become a version.
+    pub(super) fn crawl(&self, s: &Source) -> Result<Vec<Item>> {
+        let prefix = dir_url(&s.url).to_string();
+        let mut seen: HashSet<String> = HashSet::from([s.url.clone()]);
+        let mut queue = VecDeque::from([(s.url.clone(), 0usize)]);
+        let mut read: u64 = 0;
+        let mut items = Vec::new();
+        while let Some((url, hops)) = queue.pop_front() {
+            let Some(name) = percent_decode(url_base(&url)).filter(|n| valid_file_name(n)) else {
+                continue;
+            };
+            let page = std::path::Path::new(&name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+            if !page {
+                let mut it = Item {
+                    name,
+                    url,
+                    version: "static".into(),
+                    ..Item::default()
+                };
+                self.head_version(&mut it);
+                items.push(it);
+                continue;
+            }
+            let (links, body) = self.page_links(&url)?;
+            read = read.saturating_add(u64::try_from(body.len()).unwrap_or(u64::MAX));
+            if read > s.max_bytes {
+                bail!("{}: crawl read more than {} bytes", s.url, s.max_bytes);
+            }
+            // A page's version is its content: the resolver read it anyway, and an HTML page
+            // often has no validator. Not a hash for `verify`, which would vouch for itself.
+            items.push(Item {
+                name,
+                version: hex(&Sha256::digest(&body)[..8]),
+                url: url.clone(),
+                ..Item::default()
+            });
+            if hops >= s.depth {
+                continue;
+            }
+            for l in &links {
+                let Some(u) = join(&url, &l.href) else {
+                    continue;
+                };
+                let flat = u
+                    .strip_prefix(&prefix)
+                    .is_some_and(|rest| !rest.is_empty() && !rest.contains(['/', '?']));
+                if !flat || !self.web(&u) || !seen.insert(u.clone()) {
+                    continue;
+                }
+                if seen.len() > s.max_pages {
+                    bail!("{}: crawl found more than {} files", s.url, s.max_pages);
+                }
+                queue.push_back((u, hops + 1));
+            }
+        }
+        Ok(items)
+    }
+}
+
+/// Each family's newest `top` versions, in page order.
+fn keep_newest(cands: Vec<(String, String, Item)>, top: usize) -> Vec<Item> {
+    let mut keep: HashSet<(String, String)> = HashSet::new();
+    let families: HashSet<&String> = cands.iter().map(|c| &c.0).collect();
+    for fam in families {
+        let mut vers: Vec<&String> = cands.iter().filter(|c| &c.0 == fam).map(|c| &c.1).collect();
+        vers.sort_by(|a, b| newer(a, b));
+        vers.dedup();
+        for v in vers.into_iter().take(top) {
+            keep.insert((fam.clone(), v.clone()));
+        }
+    }
+    cands
+        .into_iter()
+        .filter(|c| keep.contains(&(c.0.clone(), c.1.clone())))
+        .map(|c| c.2)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{downloader, resolver, serve};
+    use super::*;
+    use crate::catalog::{Kind, Resolve};
+
+    #[test]
+    fn ranks_by_the_numbers_in_a_version() {
+        let mut v = ["2_9", "2.11", "2_10_A_Aug8", "2_10", "10.0", "6_5a", "6_5"];
+        v.sort_by(|a, b| newer(a, b));
+        assert_eq!(
+            v,
+            ["10.0", "6_5a", "6_5", "2.11", "2_10_A_Aug8", "2_10", "2_9"]
+        );
+        assert_eq!(newer("5008", "4950"), Ordering::Less);
+        assert_eq!(newer("99999999999999999999999", "1"), Ordering::Less);
+    }
+
+    #[test]
+    fn authorities() {
+        assert_eq!(authority("https://UEFI.org/x").as_deref(), Some("uefi.org"));
+        assert_eq!(authority("https://h:8443?q").as_deref(), Some("h:8443"));
+        assert_eq!(authority("https://uefi.org@evil.example/x"), None);
+        assert_eq!(authority("https:///x"), None);
+        assert_eq!(authority("javascript:alert(1)"), None);
+    }
+
+    fn scrape(url: String, host: &str, pattern: &str) -> Source {
+        Source {
+            name: "s".into(),
+            kind: Some(Kind::Http),
+            resolve: Some(Resolve::Scrape),
+            url,
+            pattern: pattern.into(),
+            hosts: vec![host.into()],
+            ..Source::default()
+        }
+    }
+
+    fn host(srv: &crate::net::testserver::Server) -> String {
+        authority(&srv.url("")).unwrap()
+    }
+
+    /// The shape of the WG21 papers index: a table row per paper, the title in a later cell.
+    const PAPERS: &[u8] = br#"<table>
+        <tr><th>WG21 Number</th><th>Title</th></tr>
+        <tr><td><a href="n4950.pdf">N4950</a></td><td>Working Draft, Standard for Programming Language C++</td></tr>
+        <tr><td><a href="n5008.pdf">N5008</a></td><td>Working Draft, Programming Languages &mdash; C++</td></tr>
+        <tr><td><a href="n5009.pdf">N5009</a></td><td>Editors' Report, Programming Languages &mdash; C++</td></tr>
+        <tr><td><a href="p9999r0.pdf">P9999R0</a></td><td>Comments on the Working Draft</td></tr>
+        <tr><td><a href="javascript:void('n9000.pdf')">N9000</a></td><td>Working Draft, Programming Languages C++</td></tr>
+        <tr><td><a href="data:application/pdf,n9001.pdf">N9001</a></td><td>Working Draft, Programming Languages C++</td></tr>
+        <tr><td><a href="https://evil.example/papers/n9002.pdf">N9002</a></td><td>Working Draft, Programming Languages C++</td></tr>
+        </table>"#;
+
+    #[test]
+    fn picks_the_newest_working_draft_by_row_text() {
+        let srv = serve(&[("papers/2026/", PAPERS)]);
+        let dl = downloader();
+        let r = resolver(&dl, "");
+        let mut s = scrape(
+            srv.url("papers/2026/"),
+            &host(&srv),
+            r"/papers/\d{4}/n(\d+)\.pdf$",
+        );
+        s.text = r"(?i)^N\d+ Working Draft,? (?:Standard for )?Programming Languages?\b".into();
+        let items = r.resolve(&s).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].url, srv.url("papers/2026/n5008.pdf"));
+        assert!(
+            items[0].sha256.is_empty() && items[0].sums_url.is_none(),
+            "left to TOFU"
+        );
+        assert_eq!(
+            (items[0].name.as_str(), items[0].version.as_str()),
+            ("n5008.pdf", "5008")
+        );
+
+        s.top = 2;
+        let names: Vec<_> = r.resolve(&s).unwrap().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["n4950.pdf", "n5008.pdf"]);
+
+        // Off-allowlist links are refused, and the error says so.
+        s.pattern = r"n(9\d+)\.pdf".into();
+        let err = format!("{:#}", r.resolve(&s).unwrap_err());
+        assert!(
+            err.contains("outside hosts") && err.contains("evil.example"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("javascript") && !err.contains("data:"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn dirs_walks_back_to_a_page_that_lists_one() {
+        let index = br#"<a href="2024/">2024</a> <a href="2025/">2025</a> <a href="2026/">2026</a>
+            <a href="https://evil.example/papers/2099/">2099</a> <a href="../">up</a>"#;
+        let srv = serve(&[
+            ("papers/", index),
+            (
+                "papers/2026/",
+                br#"<tr><td><a href="p1.pdf">P1</a><td>Not a draft</tr>"#,
+            ),
+            ("papers/2025/", PAPERS),
+        ]);
+        let dl = downloader();
+        let r = resolver(&dl, "");
+        let mut s = scrape(srv.url("papers/"), &host(&srv), r"/n(\d+)\.pdf$");
+        s.dirs = r"/papers/(\d{4})/$".into();
+        s.text = "Working Draft, Programming".into();
+        let items = r.resolve(&s).unwrap();
+        assert_eq!(items[0].url, srv.url("papers/2025/n5008.pdf"));
+        let paths: Vec<_> = srv.hits().into_iter().map(|h| h.path).collect();
+        assert_eq!(paths, ["papers/", "papers/2026/", "papers/2025/"]);
+    }
+
+    #[test]
+    fn families_and_a_named_single_result() {
+        let page =
+            br#"<a href="/res/UEFI_Spec_2_9.pdf">a</a> <a href="/res/UEFI_Spec_2.11.pdf">b</a>
+            <a href="/res/UEFI_Spec_2_10_Aug29.pdf">c</a> <a href="/res/UEFI_PI_Spec_1_9.pdf">pi</a>
+            <a href="/res/ACPI_Spec_6_5a_Final.pdf">d</a> <a href="/res/ACPI_Spec_6_5.pdf">e</a>"#;
+        let srv = serve(&[("specifications", page)]);
+        let dl = downloader();
+        let r = resolver(&dl, "");
+        let mut s = scrape(
+            srv.url("specifications"),
+            &host(&srv),
+            r"/res/(?P<f>UEFI|ACPI)_Spec_(?P<v>\d+[._]\d+[A-Za-z0-9._]*)\.pdf$",
+        );
+        let names: Vec<_> = r.resolve(&s).unwrap().into_iter().map(|i| i.name).collect();
+        assert_eq!(names, ["UEFI_Spec_2.11.pdf", "ACPI_Spec_6_5a_Final.pdf"]);
+
+        s.pattern = r"/res/UEFI_Spec_(?P<v>[\d._]+[A-Za-z0-9_]*)\.pdf$".into();
+        s.assets = vec!["uefi-spec.pdf".into()];
+        let it = r.resolve(&s).unwrap().remove(0);
+        assert_eq!(
+            (it.name.as_str(), it.version.as_str()),
+            ("uefi-spec.pdf", "2.11")
+        );
+        s.top = 2;
+        assert!(r.resolve(&s).is_err(), "two results under one name");
+    }
+
+    #[test]
+    fn a_page_over_the_link_cap_or_the_size_cap_fails() {
+        let many = "<a href=x.pdf>x</a>".repeat(MAX_LINKS + 1);
+        let big = vec![b' '; usize::try_from(PAGE_LIMIT).unwrap() + 1];
+        let srv = serve(&[("many", many.as_bytes()), ("big", &big)]);
+        let dl = downloader();
+        let r = resolver(&dl, "");
+        for page in ["many", "big"] {
+            let s = scrape(srv.url(page), &host(&srv), r"(x)\.pdf");
+            assert!(r.resolve(&s).is_err(), "{page}");
+        }
+    }
+
+    fn crawl(url: String) -> Source {
+        Source {
+            name: "gabi".into(),
+            kind: Some(Kind::Http),
+            resolve: Some(Resolve::Crawl),
+            url,
+            depth: 3,
+            max_pages: 50,
+            max_bytes: 1 << 20,
+            ..Source::default()
+        }
+    }
+
+    #[test]
+    fn crawls_a_flat_tree_and_nothing_else() {
+        let contents = br#"<a href="ch4.intro.html">4</a> <a href="ch4.symtab.html#binding">sym</a>
+            <a href="ch5.intro.html">5</a> <a href="../">up</a> <a href="../../index.html">home</a>
+            <a href="sub/page.html">sub</a> <a href="search.html?q=elf">q</a>
+            <a href="https://evil.example/latest/x.html">off</a> <a href="mailto:a@b">m</a>
+            <a href="javascript:go()">js</a> <a href="%2e%2e">dots</a> <a href="..%2Fx.html">enc</a>
+            <img src="fig.gif"> <link rel=stylesheet href="style.css">"#;
+        let srv = serve(&[
+            ("gabi/latest/contents.html", contents),
+            (
+                "gabi/latest/ch4.intro.html",
+                br#"<a href="contents.html">toc</a> <a href="ch4.eheader.html">eh</a>"#,
+            ),
+            ("gabi/latest/ch4.symtab.html", b"symbols"),
+            ("gabi/latest/ch5.intro.html", b"five"),
+            (
+                "gabi/latest/ch4.eheader.html",
+                br#"<a href="deep.html">deeper than depth</a>"#,
+            ),
+            ("gabi/latest/deep.html", b"d"),
+            ("gabi/latest/fig.gif", b"GIF89a"),
+            ("gabi/latest/style.css", b"a{}"),
+        ]);
+        let dl = downloader();
+        let r = resolver(&dl, "");
+        let mut s = crawl(srv.url("gabi/latest/contents.html"));
+        s.depth = 2;
+        let items = r.resolve(&s).unwrap();
+        let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "contents.html",
+                "ch4.intro.html",
+                "ch4.symtab.html",
+                "ch5.intro.html",
+                "fig.gif",
+                "style.css",
+                "ch4.eheader.html",
+            ]
+        );
+        assert_eq!(items[3].version, hex(&Sha256::digest(b"five")[..8]));
+        assert!(
+            items.iter().all(|i| i.sha256.is_empty()),
+            "never self-vouched"
+        );
+        let paths: Vec<_> = srv.hits().into_iter().map(|h| h.path).collect();
+        assert!(
+            paths
+                .iter()
+                .all(|p| p.starts_with("gabi/latest/") && !p.contains("deep")),
+            "{paths:?}"
+        );
+
+        s.max_pages = 5;
+        let err = format!("{:#}", r.resolve(&s).unwrap_err());
+        assert!(err.contains("more than 5 files"), "{err}");
+        s.max_pages = 50;
+        s.max_bytes = 100;
+        let err = format!("{:#}", r.resolve(&s).unwrap_err());
+        assert!(err.contains("more than 100 bytes"), "{err}");
+    }
+
+    #[test]
+    fn a_crawl_link_loop_ends() {
+        let srv = serve(&[
+            (
+                "t/a.html",
+                br#"<a href="b.html">b</a> <a href="a.html">self</a>"#,
+            ),
+            (
+                "t/b.html",
+                br#"<a href="./a.html">a</a> <a href="b.html">b</a>"#,
+            ),
+        ]);
+        let dl = downloader();
+        let r = resolver(&dl, "");
+        let mut s = crawl(srv.url("t/a.html"));
+        s.depth = 10;
+        let items = r.resolve(&s).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(srv.hits().len(), 2);
+    }
+}
