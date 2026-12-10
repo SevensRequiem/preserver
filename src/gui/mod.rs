@@ -1,9 +1,10 @@
 //! preserver-gui: one window over the same state and actions as the tray and the CLI. It reads
 //! the status files and the queue, and every button calls the function the tray or CLI calls
-//! (`actions`, `copy`, `public`, `config_edit`); nothing here writes state of its own. Long
+//! (`actions`, `copy`, `public`, `config_edit`, `write_iso`); nothing here writes state of its own. Long
 //! actions run on std threads that send a `Done` back and wake the window.
 
 mod copy;
+mod iso;
 mod public;
 mod settings;
 mod status;
@@ -45,6 +46,7 @@ enum Page {
     Settings,
     Copy,
     Public,
+    Iso,
 }
 
 /// A finished background task.
@@ -57,6 +59,8 @@ enum Done {
     PublicList(Result<String, String>),
     Drives(Result<Vec<(String, String)>, String>),
     Saved(Result<String, String>),
+    IsoChoices(Result<crate::write_iso::Choices, String>),
+    Wrote(Result<String, String>),
 }
 
 /// The status files, queue and copy rules as last read.
@@ -85,6 +89,7 @@ struct App {
     settings: settings::Form,
     copy: copy::Form,
     public: Option<Result<String, String>>,
+    iso: iso::Form,
 }
 
 impl App {
@@ -105,6 +110,7 @@ impl App {
             settings: settings::Form::default(),
             copy: copy::Form::default(),
             public: None,
+            iso: iso::Form::default(),
         }
     }
 
@@ -185,6 +191,13 @@ impl App {
                     }
                     self.toast = Some(r);
                 }
+                Done::IsoChoices(r) => self.iso.loaded(r),
+                Done::Wrote(r) => {
+                    self.iso.running = None;
+                    // Mounts changed under it, and the written disk is a new one to udisks.
+                    self.iso.choices = None;
+                    self.toast = Some(r);
+                }
             }
         }
     }
@@ -218,6 +231,7 @@ impl App {
             (Page::Settings, "Settings"),
             (Page::Copy, "Copy rules"),
             (Page::Public, "Public sets"),
+            (Page::Iso, "Write ISO"),
         ] {
             ui.selectable_value(&mut self.page, page, name);
         }
@@ -247,9 +261,12 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain();
         self.refresh();
-        let wait = self.snap.as_ref().map_or(Duration::from_secs(1), |s| {
+        let mut wait = self.snap.as_ref().map_or(Duration::from_secs(1), |s| {
             tray_model::refresh_interval(&s.inputs.jobs)
         });
+        if self.iso.running.is_some() {
+            wait = wait.min(Duration::from_millis(500));
+        }
         ctx.request_repaint_after(wait);
     }
 
@@ -269,6 +286,7 @@ impl eframe::App for App {
                 Page::Settings => settings::page(self, ui),
                 Page::Copy => copy::page(self, ui),
                 Page::Public => public::page(self, ui),
+                Page::Iso => iso::page(self, ui),
             });
         });
     }

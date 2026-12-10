@@ -1,17 +1,19 @@
 use crate::config::DriveId;
-use crate::platform::{DriveAt, DriveEvent, FsInfo};
+use crate::platform::{Disk, DriveAt, DriveEvent, FsInfo};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
+use std::fs::File;
 use std::path::PathBuf;
 use std::time::Duration;
 use zbus::MatchRule;
 use zbus::blocking::{Connection, MessageIterator};
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 const UDISKS: &str = "org.freedesktop.UDisks2";
 const BLOCK: &str = "org.freedesktop.UDisks2.Block";
 const FILESYSTEM: &str = "org.freedesktop.UDisks2.Filesystem";
 const DRIVE: &str = "org.freedesktop.UDisks2.Drive";
+const PARTITION: &str = "org.freedesktop.UDisks2.Partition";
 
 type Interfaces = HashMap<String, HashMap<String, OwnedValue>>;
 type Objects = HashMap<OwnedObjectPath, Interfaces>;
@@ -133,6 +135,96 @@ pub(crate) fn mount_added(object: &str, wanted: &[DriveId]) -> Result<Option<(Dr
         return Ok(None);
     };
     Ok(Some((id.clone(), mount_object(&bus, path, info)?)))
+}
+
+/// Whole disks: block objects on a drive that are not partitions. Mapped devices (LUKS
+/// cleartext, LVM) have no drive and count through what they sit on.
+fn disks(objs: &Objects) -> Vec<Disk> {
+    let path_prop = |ifs: &Interfaces, iface: &str, name: &str| {
+        prop::<OwnedObjectPath>(ifs, iface, name).filter(|p| p.as_str() != "/")
+    };
+    let mut out: Vec<Disk> = objs
+        .iter()
+        .filter(|(_, ifs)| ifs.contains_key(BLOCK) && !ifs.contains_key(PARTITION))
+        .filter_map(|(path, ifs)| {
+            let drive = objs.get(&path_prop(ifs, BLOCK, "Drive")?)?;
+            let mut members = vec![path];
+            members.extend(
+                objs.iter()
+                    .filter(|(_, i)| path_prop(i, PARTITION, "Table").as_ref() == Some(path))
+                    .map(|(p, _)| p),
+            );
+            // Unlocked devices, to a fixpoint for LUKS inside LUKS.
+            loop {
+                let more: Vec<&OwnedObjectPath> = objs
+                    .iter()
+                    .filter(|(p, i)| {
+                        !members.contains(p)
+                            && path_prop(i, BLOCK, "CryptoBackingDevice")
+                                .is_some_and(|b| members.contains(&&b))
+                    })
+                    .map(|(p, _)| p)
+                    .collect();
+                if more.is_empty() {
+                    break;
+                }
+                members.extend(more);
+            }
+            let member_ifs = || members.iter().filter_map(|m| objs.get(*m));
+            let text = |name| prop::<String>(drive, DRIVE, name).unwrap_or_default();
+            let model = [text("Vendor"), text("Model")]
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut d = Disk {
+                object: path.to_string(),
+                device: c_string(prop(ifs, BLOCK, "Device").unwrap_or_default()),
+                drive_id: text("Id"),
+                model,
+                size: prop(ifs, BLOCK, "Size").unwrap_or_default(),
+                read_only: prop(ifs, BLOCK, "ReadOnly").unwrap_or(false),
+                ids: member_ifs()
+                    .filter_map(|i| prop::<String>(i, BLOCK, "IdUUID"))
+                    .filter(|id| !id.is_empty())
+                    .collect(),
+                mounts: member_ifs()
+                    .filter_map(|i| prop::<Vec<Vec<u8>>>(i, FILESYSTEM, "MountPoints"))
+                    .flatten()
+                    .map(|m| PathBuf::from(c_string(m)))
+                    .collect(),
+            };
+            d.ids.sort();
+            d.mounts.sort();
+            Some(d)
+        })
+        .collect();
+    out.sort_by(|a, b| a.device.cmp(&b.device));
+    out
+}
+
+pub(crate) fn list_disks() -> Result<Vec<Disk>> {
+    Ok(disks(&objects(&Connection::system()?)?))
+}
+
+/// Opens a whole disk through udisks, which asks polkit (`org.freedesktop.udisks2.open-device`,
+/// `auth_admin_keep` for an active session) and opens it `O_EXCL`, so a disk anything holds
+/// (a mount, a mapping, swap) is refused by the kernel too. Writing opens it `O_SYNC`.
+pub(crate) fn open_disk(object: &str, write: bool) -> Result<File> {
+    let bus = Connection::system()?;
+    let path = ObjectPath::try_from(object).with_context(|| format!("udisks object {object}"))?;
+    let method = if write {
+        "OpenForRestore"
+    } else {
+        "OpenForBackup"
+    };
+    let options: HashMap<&str, Value> = HashMap::new();
+    let reply = bus
+        .call_method(Some(UDISKS), &path, Some(BLOCK), method, &(options,))
+        .with_context(|| format!("udisks {method}"))?;
+    let fd: zbus::zvariant::OwnedFd = reply.body().deserialize()?;
+    Ok(File::from(std::os::fd::OwnedFd::from(fd)))
 }
 
 /// A filesystem appeared, or one was mounted or unmounted. One plug-in sends several of these;
@@ -401,6 +493,114 @@ mod tests {
         let _ = bus.kill();
         let _ = bus.wait();
         assert!(seen, "no drive event within 5 s");
+    }
+
+    fn ov<'a>(v: impl Into<Value<'a>>) -> OwnedValue {
+        v.into().try_to_owned().unwrap()
+    }
+
+    fn opath(p: &str) -> OwnedObjectPath {
+        OwnedObjectPath::try_from(p).unwrap()
+    }
+
+    fn object(ifaces: Vec<(&str, Vec<(&str, OwnedValue)>)>) -> Interfaces {
+        ifaces
+            .into_iter()
+            .map(|(i, props)| {
+                let props = props.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+                (i.to_string(), props)
+            })
+            .collect()
+    }
+
+    const BD: &str = "/org/freedesktop/UDisks2/block_devices/";
+
+    fn block(
+        name: &str,
+        drive: &str,
+        uuid: &str,
+        extra: Vec<(&'static str, OwnedValue)>,
+    ) -> Interfaces {
+        let mut props = vec![
+            ("Device", ov(format!("/dev/{name}\0").into_bytes())),
+            ("Drive", ov(ObjectPath::try_from(drive).unwrap())),
+            ("IdUUID", ov(uuid)),
+            ("Size", ov(16_000_000_000u64)),
+        ];
+        props.extend(extra);
+        object(vec![(BLOCK, props)])
+    }
+
+    #[test]
+    fn disks_gather_partitions_and_unlocked_devices() {
+        let stick = "/org/freedesktop/UDisks2/drives/Stick";
+        let mut objs = Objects::new();
+        objs.insert(
+            opath(stick),
+            object(vec![(
+                DRIVE,
+                vec![
+                    ("Vendor", ov("SanDisk ")),
+                    ("Model", ov("Cruzer Blade")),
+                    ("Id", ov("SanDisk-Cruzer-Blade-4C53")),
+                ],
+            )]),
+        );
+        objs.insert(opath(&format!("{BD}sdb")), block("sdb", stick, "", vec![]));
+        let mut sdb1 = block("sdb1", stick, "AAAA-0001", vec![]);
+        sdb1.insert(
+            PARTITION.into(),
+            HashMap::from([(
+                "Table".into(),
+                ov(ObjectPath::try_from(format!("{BD}sdb")).unwrap()),
+            )]),
+        );
+        sdb1.insert(
+            FILESYSTEM.into(),
+            HashMap::from([("MountPoints".into(), ov(vec![b"/run/media/u/S\0".to_vec()]))]),
+        );
+        objs.insert(opath(&format!("{BD}sdb1")), sdb1);
+        let mut sdb2 = block("sdb2", stick, "cafe-luks", vec![]);
+        sdb2.insert(
+            PARTITION.into(),
+            HashMap::from([(
+                "Table".into(),
+                ov(ObjectPath::try_from(format!("{BD}sdb")).unwrap()),
+            )]),
+        );
+        objs.insert(opath(&format!("{BD}sdb2")), sdb2);
+        let backing = ov(ObjectPath::try_from(format!("{BD}sdb2")).unwrap());
+        let mut dm = block(
+            "dm-0",
+            "/",
+            "BBBB-0002",
+            vec![("CryptoBackingDevice", backing)],
+        );
+        dm.insert(
+            FILESYSTEM.into(),
+            HashMap::from([("MountPoints".into(), ov(vec![b"/mnt/x\0".to_vec()]))]),
+        );
+        objs.insert(opath(&format!("{BD}dm_2d0")), dm);
+        objs.insert(
+            opath(&format!("{BD}loop0")),
+            block("loop0", "/", "", vec![]),
+        );
+
+        let got = disks(&objs);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            got[0],
+            Disk {
+                object: format!("{BD}sdb"),
+                device: "/dev/sdb".into(),
+                drive_id: "SanDisk-Cruzer-Blade-4C53".into(),
+                model: "SanDisk Cruzer Blade".into(),
+                size: 16_000_000_000,
+                read_only: false,
+                ids: vec!["AAAA-0001".into(), "BBBB-0002".into(), "cafe-luks".into()],
+                mounts: vec!["/mnt/x".into(), "/run/media/u/S".into()],
+            }
+        );
     }
 
     #[test]

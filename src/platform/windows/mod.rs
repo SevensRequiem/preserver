@@ -1,7 +1,7 @@
 //! Windows arrives in phase 5. Until then every call that needs the OS reports that.
 
 use crate::config::DriveId;
-use crate::platform::{DriveAt, DriveEvent, FsInfo};
+use crate::platform::{Disk, DriveAt, DriveEvent, FsInfo, HostDisks};
 use anyhow::Result;
 use std::fs::File;
 use std::io;
@@ -17,6 +17,22 @@ fn unsupported() -> io::Error {
 
 pub(crate) fn list_filesystems() -> Result<Vec<FsInfo>> {
     Err(unsupported().into())
+}
+
+fn linux_only() -> io::Error {
+    io::Error::new(io::ErrorKind::Unsupported, "write-iso runs on Linux only")
+}
+
+pub(crate) fn list_disks() -> Result<Vec<Disk>> {
+    Err(linux_only().into())
+}
+
+pub(crate) fn host_disks() -> io::Result<HostDisks> {
+    Err(linux_only())
+}
+
+pub(crate) fn open_disk(_object: &str, _write: bool) -> Result<File> {
+    Err(linux_only().into())
 }
 
 pub(crate) fn mount(_id: &DriveId) -> Result<PathBuf> {

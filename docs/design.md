@@ -157,7 +157,8 @@ tools/sign-sums/       release signer (a workspace member); examples/release-key
 src/scrub.rs           verify [--repair], rotating quarter, par2 exec
 src/tray_model.rs      platform-neutral tray state: labels, overdue (4 days), icon/status, menu items (unit-tested)
 src/platform/mod.rs    cfg re-export
-src/platform/linux/{udisks.rs, notify.rs, tray.rs (ksni), fs.rs}
+src/write_iso.rs       write an ISO to a whole disk: refusals, confirmation, write and read-back behind an Env seam (§3.9)
+src/platform/linux/{udisks.rs, notify.rs, tray.rs (ksni), fs.rs, blockdev.rs (system and in-use disks from /proc and /sys)}
 src/platform/windows/{volumes.rs, devnotify.rs, tray.rs (Shell_NotifyIcon + balloons + TaskbarCreated re-add), tasks.rs (schtasks XML), fs.rs}
 ```
 
@@ -330,6 +331,20 @@ Milestone K2b of `docs/kit-design.md`: other machines on the LAN install package
 | Firewall (Linux) | Not for loopback. When `firewall-cmd --state` succeeds: the interface of the bound address from `ip -o addr show` (a link-local IPv6 address also by its scope index), its zone (`--get-zone-of-interface`, else `--get-default-zone`); nothing to do if `--query-port` says it is open. Otherwise, on a terminal only, it asks once, then runs `pkexec firewall-cmd --zone=Z --add-port=P/tcp --timeout=<--hours>h` (runtime only, expires by itself, default 8 h); if pkexec fails, `--query-port` decides whether the rule exists anyway (a signal can end pkexec after firewalld applied it). On Ctrl-C, SIGTERM or SIGHUP (async-signal, a thread waiting on its pipe) and on any other exit it runs `pkexec firewall-cmd --zone=Z --remove-port=P/tcp`, always after serving has stopped: a signal while serving shuts the listener and every connection down (one accepted while that runs is closed unanswered), and `run` then removes the rule and exits with 128 + the signal number; a signal before that removes it from the signal's thread (after waiting for an add in flight) and exits with 128 + the signal number. A second signal ends the process at once (the rule then expires by its timeout). Messages on that path drop write errors, since the terminal may be gone after SIGHUP. Values always travel inside one `--option=value` argument, and zone and interface names are checked (no leading `-`, a plain character set) |
 | Trust | Plain HTTP. Packages are protected by their RPM signatures (`gpgcheck=1`); Fedora's `repomd.xml` is unsigned, so an attacker on the LAN can freeze clients on old metadata or roll them back, but not make dnf install a package Fedora did not sign, since the key dnf checks against comes from the client's disk. `--help` says so |
 
+### 3.9 Writing an ISO to a stick (`preserver write-iso`)
+
+Milestone K3a of `docs/kit-design.md`: a verified ISO from a public set, written over a whole USB stick or card. Linux only; on Windows the command fails with "write-iso runs on Linux only". `src/write_iso.rs` holds all of it; the GUI's Write ISO page (`src/gui/iso.rs`) calls the same `write_iso::write`.
+
+| Aspect | Design |
+|---|---|
+| Which ISO | Only a file a published version of a set lists in its `SHA256SUMS`. The path is canonicalized, and the part after its last `preserver/public/` must be `<set>/<version>/<rel>` with a `SET.toml` in the version and `rel` in its sums. Downloads elsewhere, `.staging/` and in-place trees are refused. The ISO may sit on the primary or on a copy |
+| Which disk | A whole disk as udisks lists it: a block object on a drive that is not a partition. The argument is its udisks `Drive.Id`, its device (`/dev/sdb`) or the id of a filesystem or LUKS container on it. Two disks matching (sticks written from the same ISO share its volume id) is an error. With no argument the CLI lists every disk and what refuses it |
+| Refusals | A disk holding the primary's filesystem; the target of a copy rule (`copy.toml`); a registered drive (`drives.d`); the system disk, the one under `/`, `/boot`, `/boot/efi` or the running binary; a disk with anything mounted or used as swap; a read-only disk; a disk smaller than the ISO. Ids are matched over the disk, its partitions and the devices unlocked on them. The system and in-use disks come from the kernel: `/proc/self/mountinfo` (the source device, since btrfs reports an anonymous `0:N`), `/proc/swaps` and `/sys/dev/block/M:m/slaves` followed down to the partitions and their disk, so a filesystem on LUKS, LVM or md counts against the disks under it. An unreadable mountinfo refuses everything. udisks opens with `O_EXCL`, so the kernel refuses any disk something holds as well |
+| Confirmation | The model and size as printed (`SanDisk Cruzer Blade 16.01 GB`; the device when udisks has no model), typed back exactly in the CLI; only surrounding spaces are forgiven. The GUI shows the same phrase beside a confirm tick and passes it on. `write` resolves the disk again and checks the phrase against it, so a stick swapped after the prompt is not written |
+| Writing | The ISO is hashed against the sums before the disk is opened (a bad ISO wipes nothing). `Block.OpenForRestore` (polkit `org.freedesktop.udisks2.open-device`, `auth_admin_keep`; udisks opens `O_WRONLY \| O_SYNC \| O_EXCL`), 4 MiB writes hashed as they go, `fsync`, `fadvise(DONTNEED)` so the read-back cannot come from the page cache, close. Then `Block.OpenForBackup`, the cache dropped again, the ISO's length read back and hashed. The ISO hash, the written bytes' hash and the read-back hash must all equal the published one |
+| Polkit | One prompt when the read-back opens within polkit's keep window (five minutes) of the write's; a longer write asks again. Both udisks calls are `O_EXCL`, so the read fd cannot be taken before the write fd is closed |
+| Progress and stop | `write_iso::Progress`: stage (checking, writing, reading back), bytes done and total, and a stop flag checked between chunks. The CLI prints a line on each stage change and every 5 s and sets the flag on Ctrl-C, SIGTERM or SIGHUP; the GUI shows a bar and a Stop button. A stop while writing leaves a partial image, and the error says so |
+
 ## 4. CLI
 
 **On the drive** (`<drive>/preserver/`):
@@ -360,6 +375,7 @@ On the host: `~/.config/preserver/{config.toml,drives.d/,personal/{identity.age,
 | `install` | Windows only: Task Scheduler tasks + tray at logon |
 | `serve --bind ADDR[:PORT] [--tree SET/SOURCE …] [--hours N]` | serves the drive's repo trees read-only over HTTP to the LAN until Ctrl-C (§3.8) |
 | `kit [--dry-run] [--foreground]` | queues the recovery kit job (§3.7); `public` with no set names queues it too. `--dry-run` prints the resolution and the layout |
+| `write-iso ISO [DRIVE]` | Linux: writes a verified ISO of a public set over a whole stick or card through udisks and reads it back (§3.9); without DRIVE lists the disks and what refuses each |
 
 **Local-folder format (new, because the `tar` crate can't write GNU `--listed-incremental` dumps):**
 - Layout: `<name>/YYYY-MM/{L0,Dnn}.tar.zst.age`.

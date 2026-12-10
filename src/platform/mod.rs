@@ -24,6 +24,34 @@ pub(crate) struct FsInfo {
     pub removable: bool,
 }
 
+/// A whole disk as udisks reports it, with what sits on it: its partitions and anything
+/// unlocked on them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(windows, allow(dead_code, reason = "write-iso is Linux only"))]
+pub(crate) struct Disk {
+    /// The udisks block object, what `open_disk` opens.
+    pub object: String,
+    pub device: String,
+    /// udisks' `Drive.Id`: vendor, model and serial, stable across ports and plug-ins.
+    pub drive_id: String,
+    /// Vendor and model, as the confirmation asks for them.
+    pub model: String,
+    pub size: u64,
+    pub read_only: bool,
+    /// Filesystem and LUKS ids on the disk, its partitions and their unlocked devices.
+    pub ids: Vec<String>,
+    pub mounts: Vec<PathBuf>,
+}
+
+/// The whole disks the running system uses, by kernel name (`sda`, `nvme0n1`), each with what
+/// makes it so: a mount point, a swap device, or `/`, `/boot` and the running binary.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg_attr(windows, allow(dead_code, reason = "write-iso is Linux only"))]
+pub(crate) struct HostDisks {
+    pub system: Vec<(String, String)>,
+    pub busy: Vec<(String, String)>,
+}
+
 /// Where a drive is, as far as a lane may know: lanes locate drives and never mount them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(

@@ -95,6 +95,31 @@ fn serve_refuses_wide_binds_before_anything_else() {
 }
 
 #[test]
+fn write_iso_refuses_a_file_outside_the_public_sets_before_any_disk_is_looked_at() {
+    let root = fresh_dir("write-iso");
+    write_config(&root);
+    let iso = root.join("Downloads/Fedora.iso");
+    std::fs::create_dir_all(iso.parent().unwrap()).unwrap();
+    std::fs::write(&iso, b"not verified").unwrap();
+    for args in [vec![], vec!["/dev/sdb"]] {
+        let out = preserver(&root)
+            .arg("write-iso")
+            .arg(&iso)
+            .args(&args)
+            // Nothing may reach udisks: a missing socket makes any attempt fail loudly.
+            .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        let err = stderr(&out);
+        assert!(
+            err.contains("not a file of a public set"),
+            "{args:?}: {err}"
+        );
+    }
+}
+
+#[test]
 fn copy_rules_are_checked_before_any_drive_is_touched() {
     let root = fresh_dir("copy");
     write_config(&root);

@@ -1,9 +1,11 @@
+mod blockdev;
 mod fs;
 mod notify;
 mod signal;
 mod tray;
 mod udisks;
 
+pub(crate) use blockdev::host_disks;
 pub(crate) use fs::{
     block_size, disk_free, drop_cache, exchange, fs_type, is_mounted, link_self, open_beneath,
     open_regular, open_rw_regular, private_dir_all, private_dir_new, private_file,
@@ -12,7 +14,9 @@ pub(crate) use fs::{
 pub(crate) use notify::notify;
 pub(crate) use signal::on_stop;
 pub(crate) use tray::run_tray;
-pub(crate) use udisks::{list_filesystems, locate, mount, mount_added, watch_drives};
+pub(crate) use udisks::{
+    list_disks, list_filesystems, locate, mount, mount_added, open_disk, watch_drives,
+};
 
 use super::TouchMissing;
 use anyhow::{Context, Result, bail};
