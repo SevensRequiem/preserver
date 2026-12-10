@@ -151,7 +151,9 @@ ventoy/ventoy.json, so Ventoy offers the drive install at boot. Before anything 
 Root is asked for once (a password dialog on a desktop, sudo in a terminal), only to run
 Ventoy2Disk.sh -I (which also replaces a Ventoy already on the stick, so an interrupted run can
 simply be repeated). Before it runs, the disk must still be the one you confirmed: a different
-disk plugged in under the same name while the password prompt waited is refused. The stick is
+disk plugged in under the same name while the password prompt waited is refused, and the disk is
+held open until Ventoy2Disk.sh ends, so no other disk can take its name. The model and size you
+typed also answer Ventoy2Disk.sh's own two questions, so it asks nothing more. The stick is
 then mounted with udisksctl and filled as your user, and read back after a remount, so what is
 checked is what the stick holds.
 

@@ -81,8 +81,10 @@ unescape() {
 }
 
 # on_drive: sets $drive to the mount point holding the kit and $archive to its preserver folder,
-# refusing a kit anywhere but <drive>/preserver/kit and paths with control characters, which
-# could not stand in a repo file, a kickstart or a message.
+# refusing a kit anywhere but <drive>/preserver/kit, paths with control characters, which could
+# not stand in a repo file, a kickstart or a message, and a mount point with the sticky bit: that
+# is a shared scratch mount such as /tmp or /dev/shm (no drive's root has it), where anyone may
+# have put a preserver folder and the sets beside the kit.
 on_drive() {
 	case $kit in
 	*[[:cntrl:]]*) die "the kit's path holds a control character; refused" ;;
@@ -94,6 +96,9 @@ on_drive() {
 	*[[:cntrl:]]* | *'\x'[01][0-9a-fA-F]* | *'\x7'[fF]*) die "the drive's mount point holds a control character; refused" ;;
 	esac
 	drive=$(printf '%s\n' "$raw" | unescape)
+	# find -perm, since POSIX test has no -k.
+	[ -z "$(find "$drive" -prune -perm -1000)" ] ||
+		die "the kit is under $drive, a shared scratch directory anyone can write to, not a drive; run the kit on the drive that holds the repos"
 	archive=${drive%/}/preserver
 	[ "$kit" = "$archive/kit" ] ||
 		die "this kit is at $kit, not in the preserver folder of the drive mounted at $drive; run the kit on the drive that holds the repos"

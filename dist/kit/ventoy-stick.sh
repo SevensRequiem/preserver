@@ -31,7 +31,8 @@ ident() {
 
 # busy DEV: why DEV cannot be erased, one "PATH what" line per reason, empty when nothing on it is
 # in use. A mount point shows only on the device mountinfo names, so a member of a mounted
-# multi-device btrfs is caught by its filesystem UUID; an open LUKS, LVM or md device shows as a
+# multi-device btrfs or bcachefs is caught by its filesystem UUID (only those: an ISO9660 UUID is
+# the image's, shared by every copy of it); an open LUKS, LVM or md device shows as a
 # node stacked on DEV; ZFS holds its pool members with neither, so a zfs_member is refused outright.
 # Each column that can be empty comes last, since lsblk -r leaves an empty field blank.
 busy() {
@@ -42,19 +43,25 @@ busy() {
 	l=$(lsblk -nr -o PATH,FSTYPE -- "$1") || return 1
 	printf '%s\n' "$l" | awk '$2 == "zfs_member" { print $1 " is a ZFS pool member (if its pool is really gone: wipefs -a " $1 ")" }'
 	u=$(lsblk -nr -o UUID,PATH,MOUNTPOINT) || return 1
-	l=$(lsblk -nr -o PATH,UUID -- "$1") || return 1
+	l=$(lsblk -nr -o PATH,FSTYPE,UUID -- "$1") || return 1
 	{
 		printf '%s\n' "$u" | awk 'NF == 3 { print "M", $0 }'
-		printf '%s\n' "$l" | awk 'NF == 2 { print "D", $0 }'
+		printf '%s\n' "$l" | awk 'NF == 3 && ($2 == "btrfs" || $2 == "bcachefs") { print "D", $1, $3 }'
 	} | awk '$1 == "M" { dev[$2] = $3; at[$2] = $4; next }
 		($3 in dev) && dev[$3] != $2 { print $2 " shares its filesystem with " dev[$3] ", mounted at " at[$3] }'
 }
 
 # The root half: --as-root DIR DEV IDENT, run once through pkexec or sudo. A kernel name is reused
-# when a disk is unplugged and another plugged in, so it refuses unless DEV is still the disk the
-# user confirmed (IDENT, from ident) and nothing on it came into use while they typed or the
-# password prompt waited. Then it runs Ventoy2Disk.sh -I from its own directory, as it needs: -I,
-# since -i refuses a disk that holds Ventoy already, such as one an interrupted run left.
+# when a disk is unplugged and another plugged in, so it opens DEV first and holds it on fd 3 until
+# Ventoy2Disk.sh ends: while a descriptor holds a disk, its kernel name and device numbers go to no
+# other disk, so a stick pulled after the checks makes Ventoy's writes fail instead of landing on
+# a disk plugged in since. Then it refuses unless DEV is still the disk the user confirmed (IDENT,
+# from ident) and nothing on it came into use while they typed or the password prompt waited, and
+# runs Ventoy2Disk.sh -I from its own directory, as it needs: -I, since -i refuses a disk that
+# holds Ventoy already, such as one an interrupted run left. The user typed the disk's model and
+# size before the prompt, so Ventoy's own two "Continue? (y/n)" questions are answered here and no
+# window is left open after the checks; an answer it asks for beyond those reads end of input,
+# which it takes as no. PRESERVER_DEV stands in for /dev in tests.
 if [ "${1:-}" = --as-root ]; then
 	shift
 	fail() {
@@ -68,12 +75,18 @@ if [ "${1:-}" = --as-root ]; then
 	*) fail "refused disk identity: $3" ;;
 	esac
 	[ -f "$1/Ventoy2Disk.sh" ] || fail "no Ventoy2Disk.sh in $1"
+	node=${PRESERVER_DEV:-/dev}/${2#/dev/}
+	# A failed exec redirection ends the shell before fail could say why, hence the probe; the
+	# exec still fails closed should the disk go between the two.
+	(: <"$node") 2>/dev/null || fail "cannot open $2 (unplugged?); nothing was written"
+	exec 3<"$node"
 	now=$(ident "$2") || fail "lsblk cannot read $2"
 	[ "$now" = "$3" ] || fail "$2 is no longer the disk you confirmed (it was: $3; it is now: $now); nothing was written"
 	m=$(busy "$2") || fail "lsblk cannot read $2"
 	[ -z "$m" ] || fail "$2 is in use now ($m); nothing was written"
 	cd -- "$1"
-	exec sh ./Ventoy2Disk.sh -I "$2"
+	printf 'y\ny\n' | sh ./Ventoy2Disk.sh -I "$2"
+	exit
 fi
 
 # shellcheck source=common.sh
@@ -211,7 +224,7 @@ About to erase $dev ($confirm) and install Ventoy $vver on it.
 This runs Ventoy2Disk.sh, a third-party script from the Ventoy project, as root. preserver
 checked it only against the sha256.txt Ventoy publishes on GitHub, over HTTPS; Ventoy signs
 nothing, so it is as trustworthy as the Ventoy GitHub account. Every partition and file on
-$dev is lost. Ventoy2Disk.sh asks for its own confirmation too.
+$dev is lost. Your answer below also answers Ventoy2Disk.sh's own two questions.
 
 Then the stick gets:
 $(for r in $isos; do printf '  %s\n' "${r##*/}"; done)  kit/ (this recovery kit)
@@ -229,14 +242,16 @@ part=$(lsblk -nr -o PATH,LABEL -- "$dev" | awk '$2 == "Ventoy" { print $1; exit 
 [ -n "$part" ] || die "Ventoy2Disk.sh ended, but $dev has no partition labelled Ventoy"
 
 # mount_part: sets $mnt to where $part is mounted, mounting it with udisksctl unless something
-# (a desktop that automounts the new partition) already has.
+# (a desktop that automounts the new partition) already has. An automount can also land between
+# the look and udisksctl, which then fails as already mounted: what counts is that it is mounted.
 mount_part() {
 	mnt=$(lsblk -nr -o MOUNTPOINT -- "$part" | unescape)
 	if [ -z "$mnt" ]; then
-		udisksctl mount --block-device "$part" >/dev/null || die "udisksctl could not mount $part"
+		err=$(udisksctl mount --block-device "$part" 2>&1 >/dev/null) || :
 		mnt=$(lsblk -nr -o MOUNTPOINT -- "$part" | unescape)
+		[ -n "$mnt" ] || die "udisksctl could not mount $part${err:+: $err}"
 	fi
-	[ -n "$mnt" ] && [ -d "$mnt" ] || die "$part is not mounted after udisksctl mount"
+	[ -d "$mnt" ] || die "$part is mounted at $mnt, which is not a directory here"
 }
 mount_part
 

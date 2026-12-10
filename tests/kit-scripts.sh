@@ -226,11 +226,12 @@ clean_run "refused install"
 
 # offline-dnf.sh: a drive mounted at a path with a space, fakes for findmnt, id, pkexec and sudo,
 # and /etc under PRESERVER_ETC. The fake pkexec and sudo clear the environment as the real ones
-# do, but for PRESERVER_ETC, so the root half gets nothing else from the user half.
+# do, but for PRESERVER_ETC and PRESERVER_DEV (the fake device nodes ventoy-stick's root half
+# opens), so the root half gets nothing else from the user half.
 unset DISPLAY WAYLAND_DISPLAY
 fakes=$t/fakes
-mkdir -p "$fakes" "$t/etc/yum.repos.d" "$t/etc/pki/rpm-gpg"
-export ROOTLOG=$t/rootlog PRESERVER_ETC=$t/etc
+mkdir -p "$fakes" "$t/etc/yum.repos.d" "$t/etc/pki/rpm-gpg" "$t/dev"
+export ROOTLOG=$t/rootlog PRESERVER_ETC=$t/etc PRESERVER_DEV=$t/dev
 cat >"$fakes/findmnt" <<'FINDMNT'
 #!/bin/sh
 # Answers "findmnt -n -r -o TARGET -T PATH" for FAKE_MNT, escaped the way -r escapes, and the
@@ -253,7 +254,7 @@ cat >"$fakes/pkexec" <<'PKEXEC'
 echo "pkexec $*" >>"$ROOTLOG"
 [ -z "${FAKE_DENY:-}" ] || exit 126
 case $1 in /*) ;; *) exit 127 ;; esac
-exec env -i PATH="$PATH" PRESERVER_ETC="$PRESERVER_ETC" "$@"
+exec env -i PATH="$PATH" PRESERVER_ETC="$PRESERVER_ETC" PRESERVER_DEV="$PRESERVER_DEV" "$@"
 PKEXEC
 cat >"$fakes/sudo" <<'SUDO'
 #!/bin/sh
@@ -261,7 +262,7 @@ echo "sudo $*" >>"$ROOTLOG"
 # $ROOTLOG.hook plays what happens while the password prompt waits.
 [ ! -x "$ROOTLOG.hook" ] || "$ROOTLOG.hook"
 [ "$1" = -- ] && shift
-exec env -i PATH="$PATH" PRESERVER_ETC="$PRESERVER_ETC" "$@"
+exec env -i PATH="$PATH" PRESERVER_ETC="$PRESERVER_ETC" PRESERVER_DEV="$PRESERVER_DEV" "$@"
 SUDO
 chmod +x "$fakes"/*
 rf=$t/etc/yum.repos.d/preserver-offline.repo
@@ -495,15 +496,22 @@ safe_ks "$odd/preserver/kit-extra/ks-1234-ABCD.cfg" && ok "make-ks works under a
 # ventoy-stick.sh: fake disks for lsblk under $devs, an info file ("TYPE|BYTES|SIZE|MODEL|SEQ|SERIAL")
 # and a tree file ("PATH|MOUNTPOINT|LABEL|UUID|TYPE|FSTYPE" lines, mount points escaped as lsblk -r
 # does; an empty TYPE is disk on the first line, part below) per disk; $devs/old-lsblk plays a
-# util-linux without the DISK-SEQ column. A Ventoy release whose Ventoy2Disk.sh only rewrites the
+# util-linux without the DISK-SEQ column, and $PRESERVER_DEV/<disk> its node. A Ventoy release
+# whose Ventoy2Disk.sh checks that the root half holds the disk's node on fd 3, reads its two
+# answers as the real one does (anything but y twice ends it without a change), only rewrites the
 # fake partition table (mounting the new partition at once while $t/automount exists) and, like
 # the real one, refuses -i on a disk that holds Ventoy; a udisksctl that mounts the Ventoy partition
-# at a path with blanks and, while $t/lossy exists, empties the stick's ISOs on unmount, as a stick
-# that kept only what the page cache had would; a sync that logs to udisks.log, so the order of
-# writing out and remounting shows, and fails while $t/sync-fail exists.
+# at a path with blanks, fails as already mounted after mounting while $t/mount-race exists (an
+# automount landing just before it) and, while $t/lossy exists, empties the stick's ISOs on
+# unmount, as a stick that kept only what the page cache had would; a sync that logs to
+# udisks.log, so the order of writing out and remounting shows, and fails while $t/sync-fail exists.
 devs=$t/devs stick="$t/run media/Ventoy stick"
 mkdir -p "$devs"
-disk() { printf '%s\n' "$2" >"$devs/$1.info"; printf '%s\n' "${@:3}" >"$devs/$1.tree"; }
+disk() {
+	printf '%s\n' "$2" >"$devs/$1.info"
+	printf '%s\n' "${@:3}" >"$devs/$1.tree"
+	: >"$PRESERVER_DEV/$1"
+}
 esc_mnt=$(printf '%s' "$mnt" | sed 's/ /\\x20/g')
 disk sda 'disk|500107862016|465.8G|Samsung SSD 870|1|S1' '/dev/sda||' '/dev/sda1|/boot/efi|' '/dev/sda2|/|' \
 	'/dev/sda3|/home||b7f0-home||btrfs'
@@ -549,14 +557,14 @@ case "$1 $3" in
 "-nr PATH,MOUNTPOINT") sub '$1 " " $2' ;;
 "-nr TYPE,PATH") sub '$5 " " $1' ;;
 "-nr PATH,FSTYPE") sub '$1 " " $6' ;;
-"-nr PATH,UUID") sub '$1 " " $4' ;;
+"-nr PATH,FSTYPE,UUID") sub '$1 " " $6 " " $4' ;;
 "-nr PATH") sub '$1' ;;
 "-nr MOUNTPOINT") sub '$2' ;;
 "-nr PATH,LABEL") sub '$1 " " $3' ;;
 *) exit 64 ;;
 esac
 LSBLK
-sed "s|__DEVS__|$devs|; s|__T__|$t|; s|__STICK__|$stick|" >"$fakes/udisksctl" <<'UDISKS'
+sed "s|__DEVS__|$devs|g; s|__T__|$t|g; s|__STICK__|$stick|g" >"$fakes/udisksctl" <<'UDISKS'
 #!/bin/sh
 echo "udisksctl $*" >>__T__/udisks.log
 [ "$2" = --block-device ] || exit 64
@@ -569,6 +577,10 @@ unmount)
 *) exit 64 ;;
 esac
 P=$3 M=$M awk -F'|' 'BEGIN { OFS = "|" } $1 == ENVIRON["P"] { $2 = ENVIRON["M"] } { print }' "$f" >"$f.new" && mv "$f.new" "$f"
+if [ "$1" = mount ] && [ -e __T__/mount-race ]; then
+	echo "Error mounting $3: GDBus.Error:org.freedesktop.UDisks2.Error.AlreadyMounted: Device $3 is already mounted" >&2
+	exit 1
+fi
 UDISKS
 sed "s|__T__|$t|" >"$fakes/sync" <<'SYNC'
 #!/bin/sh
@@ -579,7 +591,7 @@ SYNC
 mkdir -p "$t/vt/ventoy-1.0.99/boot"
 echo boot >"$t/vt/ventoy-1.0.99/boot/boot.img"
 # The fake pkexec and sudo clear the environment, so the paths are written into the script.
-sed "s|__DEVS__|$devs|; s|__T__|$t|; s|__STICK__|$stick|" >"$t/vt/ventoy-1.0.99/Ventoy2Disk.sh" <<'VENTOY'
+sed "s|__DEVS__|$devs|g; s|__T__|$t|g; s|__STICK__|$stick|g" >"$t/vt/ventoy-1.0.99/Ventoy2Disk.sh" <<'VENTOY'
 #!/bin/sh
 echo "ventoy $PWD $*" >>__T__/ventoy.log
 [ -f ./boot/boot.img ] || exit 9
@@ -590,6 +602,10 @@ case $1 in
 -I) ;;
 *) exit 64 ;;
 esac
+[ /dev/fd/3 -ef "$PRESERVER_DEV/${2#/dev/}" ] || { echo "$2 is not held on fd 3" >&2; exit 8; }
+read -r a || a=
+read -r b || b=
+[ "$a$b" = yy ] || exit 0
 rm -rf "__STICK__"
 M=
 if [ -e __T__/automount ]; then mkdir -p "__STICK__"; M=$(printf '%s' "__STICK__" | sed 's/ /\\x20/g'); fi
@@ -655,7 +671,18 @@ touch "$t/automount"
 vs /dev/sdb || fail "ventoy-stick when the desktop mounts the new partition"
 rm "$t/automount"
 [ "$(cat "$t/udisks.log")" = "$(udisks_log mounted)" ] && [ -f "$stick/kit/SHA256SUMS" ] || fail "automounted: $(cat "$t/udisks.log")"
-ok "a stick that holds Ventoy already, or whose new partition the desktop mounts, is finished"
+target
+touch "$t/mount-race"
+vs /dev/sdb || fail "ventoy-stick when the desktop mounts the new partition just before udisksctl: $(cat "$t/out")"
+rm "$t/mount-race"
+[ "$(cat "$t/udisks.log")" = "$(udisks_log)" ] && [ -f "$stick/kit/SHA256SUMS" ] || fail "mount race: $(cat "$t/udisks.log")"
+target
+disk sdb 'disk|30752636928|28.6G|SanDisk Ultra|7|4C53' '/dev/sdb||' '/dev/sdb1||Fedora-WS|2024-10-24-21-30-00-00||iso9660'
+disk sr0 'rom|1073741824|1G|DVD|11|' '/dev/sr0|/run/media/u/Fedora-WS|Fedora-WS|2024-10-24-21-30-00-00|rom|iso9660'
+vs /dev/sdb || fail "ventoy-stick on a stick written from the ISO a mounted DVD holds: $(cat "$t/out")"
+rm "$devs/sr0.info" "$devs/sr0.tree" "$PRESERVER_DEV/sr0"
+grep -q -- "-I /dev/sdb$" "$vlog" || fail "no Ventoy2Disk.sh run on the ISO stick"
+ok "a stick that holds Ventoy already or an ISO that is also mounted elsewhere, or whose new partition the desktop mounts before or while udisksctl does, is finished"
 
 target
 touch "$t/lossy"
@@ -692,8 +719,10 @@ grep -qF "/dev/sdb is no longer the disk you confirmed (it was: $sdb_id; it is n
 	fail "no refusal of a disk plugged in under the same name"
 swap "printf '%s\\n' '/dev/sdb||' '/dev/sdb1|/run/media/u/OLD|OLD' >'$devs/sdb.tree'"
 grep -q "/dev/sdb is in use now (/dev/sdb1 is mounted at /run/media/u/OLD)" "$t/out" || fail "no refusal of a disk mounted at the prompt"
+swap "rm '$PRESERVER_DEV/sdb'"
+grep -q "cannot open /dev/sdb (unplugged?); nothing was written" "$t/out" || fail "no refusal of a disk unplugged at the prompt"
 target
-ok "the root half refuses a disk swapped in under the same name, or mounted, while the password prompt waited"
+ok "the root half refuses a disk swapped in under the same name, mounted or unplugged while the password prompt waited"
 
 target
 vs GUI /dev/sdb "$fiso" debian-13.2.0-amd64-netinst.iso || fail "ventoy-stick with a graphical session"
@@ -804,7 +833,7 @@ case $5 in
 *) exit 64 ;;
 esac
 RPMKEYS
-sed "s|__T__|$t|" >"$fakes/livemedia-creator" <<'LMC'
+sed "s|__T__|$t|g" >"$fakes/livemedia-creator" <<'LMC'
 #!/bin/sh
 printf '%s\n' "$@" >__T__/lmc.args
 while [ $# -gt 0 ]; do
@@ -1194,7 +1223,17 @@ grep -q "not in the preserver folder of the drive" "$t/out" && [ ! -e "$gopfx" ]
 	[ -z "$(find "$HOME/.local/opt" -mindepth 1 -maxdepth 1 2>/dev/null)" ] && clean_run go-away ||
 	fail "kit off the drive: $(cat "$t/out")"
 rm -rf "$t/away"
-ok "a recipe refuses a kit that is not at <drive>/preserver/kit, and installs nothing"
+# The same at <mount>/preserver/kit of a sticky, world-writable mount such as /tmp or /dev/shm.
+mkdir "$t/scratch"
+cp -r "$tcd" "$t/scratch/"
+chmod 1777 "$t/scratch"
+FAKE_MNT=$t/scratch PATH=$k4:$fakes:$base "$t/base/sh" "$t/scratch/preserver/kit/scripts/recipes/go.sh" >"$t/out" 2>&1 &&
+	fail "a recipe ran from a kit on a scratch mount"
+grep -q "a shared scratch directory anyone can write to" "$t/out" && [ ! -e "$gopfx" ] &&
+	[ -z "$(find "$HOME/.local/opt" -mindepth 1 -maxdepth 1 2>/dev/null)" ] && clean_run go-scratch ||
+	fail "kit on a scratch mount: $(cat "$t/out")"
+rm -rf "$t/scratch"
+ok "a recipe refuses a kit that is not at <drive>/preserver/kit or sits on a scratch mount, and installs nothing"
 
 tc go || fail "go recipe: $(cat "$t/out")"
 [ -x "$gopfx/bin/go" ] && [ "$(head -n 1 "$gopfx/.preserver-recipe")" = "recipe go go1.25.5" ] || fail "Go not installed in $gopfx"
