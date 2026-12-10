@@ -10,10 +10,19 @@ use crate::{actions, public};
 use anyhow::{Result, bail};
 pub(crate) use job::{BlockReason, Job, JobKind, JobState, Lane, Progress, Target};
 pub(crate) use sched::{
-    Halt, Pass, Planned, Whole, Work, Worker, apply_control, halt_requested, reset, runnable,
+    Halt, Pass, Planned, Stop, Stopped, Whole, Work, Worker, apply_control, halt_requested, reset,
+    runnable,
 };
 use std::time::Duration;
 pub(crate) use store::Store;
+
+/// `s` cut to `n` characters, with "..." where it was cut.
+pub(crate) fn trunc(s: &str, n: usize) -> String {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => format!("{}...", &s[..i]),
+        None => s.to_string(),
+    }
+}
 
 fn print(jobs: &[Job]) {
     println!(

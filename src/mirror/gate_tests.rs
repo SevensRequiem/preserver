@@ -13,7 +13,7 @@ use crate::mirror::rel_path;
 use crate::mirror::testrepo::Site as Debian;
 use crate::net::testserver::{Behaviour, Server};
 use crate::platform::DriveAt;
-use crate::queue::Planned;
+use crate::queue::{Planned, Stop};
 use crate::resolve::hex;
 use base64ct::{Base64, Encoding};
 use sha2::{Digest, Sha256};
@@ -288,8 +288,8 @@ impl<U: Upstream> Rig<U> {
             Worker {
                 store: &e.store,
                 dl: &e.dl,
-                plan: &|job: &Job, root: &Path, ok: &[usize]| {
-                    let work = p.plan(job, root, ok)?;
+                plan: &|job: &Job, root: &Path, ok: &[usize], stop: &Stop<'_>| {
+                    let work = p.plan(job, root, ok, stop)?;
                     if let Work::Fetch(planned) = &work {
                         hook(job, planned);
                     }

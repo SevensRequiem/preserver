@@ -316,7 +316,9 @@ impl Verifier<'_> {
             self.check_stored_key(s, file)?;
             how.push("pinned-key".into());
         }
-        if how.is_empty() {
+        if how.is_empty() && it.as_served {
+            how.push("as-served".into());
+        } else if how.is_empty() {
             self.tofu(&it.url, &h256)?;
             how.push("tofu".into());
         }
@@ -783,5 +785,29 @@ mod tests {
             "{}",
             notes[0]
         );
+    }
+
+    #[test]
+    fn a_page_that_changes_upstream_is_recorded_as_served() {
+        let env = Env::new();
+        let file = env.write("index.html", DATA);
+        let mut it = item("index.html");
+        it.as_served = true;
+        env.with(&[], |v| {
+            assert_eq!(v.item(&source(), &it, &file).unwrap().0, "as-served");
+            std::fs::write(&file, b"edited upstream\n").unwrap();
+            let (how, sum) = v.item(&source(), &it, &file).unwrap();
+            assert_eq!(
+                (how.as_str(), sum),
+                ("as-served", sha256(b"edited upstream\n"))
+            );
+
+            // Anything that does vouch for the file still decides.
+            it.sha256 = sha256(DATA);
+            let err = v.item(&source(), &it, &file).unwrap_err();
+            assert!(err.to_string().contains("does not match"), "{err}");
+        });
+        assert!(!env.tmp.path().join("state/tofu.json").exists());
+        assert_eq!(env.notes(), Vec::<String>::new());
     }
 }

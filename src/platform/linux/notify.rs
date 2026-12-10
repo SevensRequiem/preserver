@@ -22,6 +22,24 @@ fn send(
     expire_ms: i32,
 ) -> zbus::Result<u32> {
     let hints = HashMap::from([("urgency", Value::U8(if urgent { 2 } else { 1 }))]);
+    // Bodies carry names and errors from drives and servers: a server that reads markup must
+    // not turn them into links or images. One that does not shows the text as it is; a
+    // server that will not say gets the escaped text, since `&amp;` on screen harms nothing.
+    let markup = bus
+        .call_method(
+            Some(NOTIFICATIONS),
+            PATH,
+            Some(NOTIFICATIONS),
+            "GetCapabilities",
+            &(),
+        )
+        .and_then(|r| r.body().deserialize::<Vec<String>>())
+        .map_or(true, |caps| caps.iter().any(|c| c == "body-markup"));
+    let body = if markup {
+        escape(body)
+    } else {
+        body.to_string()
+    };
     bus.call_method(
         Some(NOTIFICATIONS),
         PATH,
@@ -40,6 +58,12 @@ fn send(
     )?
     .body()
     .deserialize()
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 pub(crate) fn notify(urgent: bool, title: &str, body: &str) {
@@ -96,5 +120,16 @@ impl Reminder {
             Ok(id) => self.shown.store(id, Ordering::Relaxed),
             Err(e) => tracing::warn!("reminder: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn markup_in_a_body_is_shown_as_text() {
+        assert_eq!(
+            super::escape(r#"removed <a href="x">a&b</a>.pdf"#),
+            r#"removed &lt;a href="x"&gt;a&amp;b&lt;/a&gt;.pdf"#
+        );
     }
 }

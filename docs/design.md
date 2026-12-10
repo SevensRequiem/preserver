@@ -145,7 +145,7 @@ src/personal/{github.rs, local.rs, restore.rs}
 src/git/{mirror.rs (gix fetch, refs state), bundle.rs (exec git bundle create; native reader), http.rs (gix Http over ureq), ssh.rs (shim + mux args)}
 src/net/{client.rs (ureq Agent, https-only incl. redirects, timeouts, doc size limits), throttle.rs (token bucket), download.rs (resumable Range/If-Range, sidecars), hash.rs (ResumableSha256/512 on sha2::compress*)}
 src/queue/{job.rs, store.rs, sched.rs}
-src/resolve/{mod.rs (Item, dispatch, name/URL checks), listing.rs, github.rs, json.rs (kernel/go/rust/node/zig), hf.rs, yaml_lite.rs, static_.rs, href.rs}
+src/resolve/{mod.rs (Item, dispatch, name/URL checks), listing.rs, github.rs, json.rs (kernel/go/rust/node/zig), hf.rs, yaml_lite.rs, static_.rs, href.rs, scrape.rs (scrape and crawl)}
 src/verify/{mod.rs (verify_item, TOFU), sums.rs (findSum port), pgp.rs, minisign.rs, sigsum.rs (Sigsum proofs), release.rs + mldsa.rs (ML-DSA-65 release signatures, release key setup)}
 src/public/{mod.rs (enqueue, budget, record), versioned.rs (staging/hardlinks/SET.toml/SHA256SUMS/prune), index.rs (INDEX.html), dry_run.rs}
 src/mirror/{generation.rs (stage -> verify -> swap -> prune, done.tsv), fedora.rs, debian.rs, deb822.rs, alpine.rs}
@@ -248,6 +248,15 @@ enum RepoFormat { Fedora, Debian, Alpine }    // enum + match: three walkers in 
 - rsync kinds become `kind = "repo"`.
 - `rfcs` (`rsync.rfc-editor.org::rfcs`) becomes https from `www.ietf.org/rfc/` (`catalog.toml`), txt and xml only.
 - `gcc` and `gnu-latest` become https `listing` with a two-level resolver.
+
+**Resolvers over HTML pages** (`resolve/href.rs`, `resolve/scrape.rs`):
+
+| Kind | Reads | Picks | Confined to | Caps |
+|---|---|---|---|---|
+| `scrape` | `url`, or with `dirs` the newest matching page it links (up to three tried) | anchors whose absolute URL matches `pattern` and whose link text plus row matches `text`; newest `top` per family by the version's digit runs | https URLs whose authority is in `hosts` | 8 MiB per page, 50 000 links |
+| `crawl` | `url` and the `.html`/`.htm` pages it reaches within `depth` hops | every file directly in the start page's directory | that directory: no subdirectories, queries or other hosts | `max_pages` files, `max_bytes` of HTML, both failing the resolve when passed |
+
+Links are pulled out by hand (no HTML crate): `<a href>`, `<img src>`, `<link href>`, skipping comments, scripts and styles, dropping values with backslashes or control characters. Neither kind publishes a hash, so the files are trust on first use per URL, like the other unsigned static files. The exception is a crawled HTML page: it is versioned by its content and changes whenever upstream edits it, so TOFU could only turn each edit into a refused file that holds back the whole set version. Such a page is accepted as served and recorded with `verify = "as-served"`; nothing vouches for it. That leaves the crawled file list unpinned too, since an edited page can link a new file that TOFU takes on first use. So when a version is published, each crawled source is compared with the newest version already on the drive, and one notification names the files it gained and lost and the pages whose bytes changed. A resolve asks the job's pause, cancel and outrank controls before every request, and a crawl HEAD that gets no HTTP answer fails the resolve, so a crawl of a few hundred files can neither hold the download lane for hours nor ignore Pause. The URL is the key for carrying a file into the next version and for TOFU, so a `pattern` must not match a per-request query such as a token.
 - Fix the 3 dry-run failures: debian-cd-key 404, musl `/releases/` 404, the geofabrik pattern.
 
 ### 3.5 GitHub personal path

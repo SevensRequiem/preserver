@@ -1,11 +1,14 @@
 //! Turns a catalog source into the files to fetch: names, URLs, versions and whatever hashes
 //! the upstream index publishes. Everything read here is untrusted until `verify` has run.
 
+mod href;
 mod json;
 pub(crate) mod listing;
+mod scrape;
 
 use crate::catalog::{Kind, Resolve, SigOver, Source};
 use crate::net::download::{Downloader, HttpStatus};
+use crate::queue::{Stop, Stopped};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -25,6 +28,10 @@ pub(crate) struct Item {
     pub sig_url: Option<String>,
     pub sums_url: Option<String>,
     pub sums_sig_url: Option<String>,
+    /// A page that changes upstream as a matter of course (a crawled HTML page, versioned by
+    /// its content): with nothing else vouching for it, `verify` records it as served instead
+    /// of holding it to the hash first seen at its URL, which every edit would break.
+    pub as_served: bool,
 }
 
 pub(crate) struct Resolver<'a> {
@@ -35,6 +42,14 @@ pub(crate) struct Resolver<'a> {
     pub hf_base: &'a str,
     /// Tests only: the loopback server speaks plain http.
     pub plain_http: bool,
+    /// Asked before every request: a resolve can send hundreds (a crawl HEADs each file), and
+    /// the job's pause, cancel or a job that outranks it must not wait for all of them.
+    pub stop: &'a Stop<'a>,
+}
+
+/// The `stop` of a resolve that nothing interrupts: the dry run and tests.
+pub(crate) fn never() -> bool {
+    false
 }
 
 pub(crate) const GH_API: &str = "https://api.github.com/repos/";
@@ -145,12 +160,22 @@ impl Resolver<'_> {
 
     fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>> {
         self.check_url(url)?;
+        if (self.stop)() {
+            return Err(Stopped.into());
+        }
         self.dl.get(url, limit)
+    }
+
+    fn head(&self, url: &str) -> Result<ureq::http::HeaderMap> {
+        if (self.stop)() {
+            return Err(Stopped.into());
+        }
+        self.dl.head(url)
     }
 
     /// The content length of `url`, for the dry run; `None` when the server won't say.
     pub(crate) fn head_size(&self, url: &str) -> Option<u64> {
-        let h = self.dl.head(url).ok()?;
+        let h = self.head(url).ok()?;
         size(h.get("content-length")?.to_str().ok()?.parse().ok()?)
     }
 
@@ -163,6 +188,8 @@ impl Resolver<'_> {
             (_, Some(Resolve::GhTags)) => self.github(s, true)?,
             (_, Some(Resolve::Json)) => self.json_index(s)?,
             (_, Some(Resolve::YamlLite)) => self.yaml_lite(s)?,
+            (_, Some(Resolve::Scrape)) => self.scrape(s)?,
+            (_, Some(Resolve::Crawl)) => self.crawl(s)?,
             (_, None) => bail!("no resolver"),
         };
         if items.is_empty() {
@@ -226,24 +253,38 @@ impl Resolver<'_> {
                 ..Item::default()
             };
             self.check_url(u)?;
-            if !s.stored.is_empty() {
+            if s.stored.is_empty() {
+                // A failed HEAD leaves the label as it is; the download reports the error. A
+                // stop is no failure: "static" labels would be cached as this source's result.
+                if let Err(e) = self.head_version(&mut it)
+                    && e.is::<Stopped>()
+                {
+                    return Err(e);
+                }
+            } else {
                 // A key file's version is its content, so a changed key makes a new set version.
                 let sum = Sha256::digest(self.get(u, 8 << 20)?);
                 it.version = hex(&sum[..8]);
-            } else if let Ok(h) = self.dl.head(u) {
-                let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default();
-                it.size = get("content-length").parse().ok().and_then(size);
-                let etag = get("etag");
-                let etag = etag.strip_prefix("W/").unwrap_or(etag).trim_matches('"');
-                if !etag.is_empty() {
-                    it.version = etag.to_string();
-                } else if !get("last-modified").is_empty() {
-                    it.version = get("last-modified").to_string();
-                }
             }
             items.push(it);
         }
         Ok(items)
+    }
+
+    /// Size, and a version from the `ETag` or `Last-Modified`, of a file with no other
+    /// version: an unchanged label carries the file into the next set version.
+    fn head_version(&self, it: &mut Item) -> Result<()> {
+        let h = self.head(&it.url)?;
+        let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default();
+        it.size = get("content-length").parse().ok().and_then(size);
+        let etag = get("etag");
+        let etag = etag.strip_prefix("W/").unwrap_or(etag).trim_matches('"');
+        if !etag.is_empty() {
+            it.version = etag.to_string();
+        } else if !get("last-modified").is_empty() {
+            it.version = get("last-modified").to_string();
+        }
+        Ok(())
     }
 
     /// The latest release, or with `tags` the newest release whose tag matches the pattern:
@@ -455,6 +496,7 @@ pub(crate) mod tests {
             gh_api: base,
             hf_base: base,
             plain_http: true,
+            stop: &never,
         }
     }
 
@@ -688,5 +730,32 @@ pub(crate) mod tests {
         t.urls = vec![srv.url("a/file.bin")];
         t.assets = vec!["../evil".into()];
         assert!(r.resolve(&t).is_err());
+    }
+
+    #[test]
+    fn a_static_source_stops_between_heads_when_asked() {
+        let srv = serve(&[("a/1.pdf", b"1"), ("a/2.pdf", b"2"), ("a/3.pdf", b"3")]);
+        let dl = downloader();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1;
+        let r = Resolver {
+            stop: &stop,
+            ..resolver(&dl, "")
+        };
+        let mut s = http(Resolve::Static);
+        s.urls = ["a/1.pdf", "a/2.pdf", "a/3.pdf"]
+            .map(|p| srv.url(p))
+            .to_vec();
+        let err = r.resolve(&s).unwrap_err();
+        assert!(err.is::<Stopped>(), "{err:#}");
+        assert_eq!(srv.hits().len(), 1);
+
+        // Any other HEAD failure still leaves the label for the download.
+        srv.set(|b| {
+            b.replies.insert("a/2.pdf".into(), (405, String::new()));
+        });
+        let items = resolver(&dl, "").resolve(&s).unwrap();
+        assert_eq!(items[1].version, "static");
+        assert_ne!(items[0].version, "static");
     }
 }
