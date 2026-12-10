@@ -9,9 +9,10 @@ rem Before anything else it copies the kit's SHA256SUMS and itself into the run 
 rem its copy against that SHA256SUMS copy and goes on in the copy. cmd reads a batch file while
 rem it runs it, going back to the file at a saved offset after every command, so a script run
 rem from the drive would run whatever someone who can write the drive put past the current line
-rem while preserver or age waits for the password. The copy is started without call, which ends
-rem the drive file's run for good, and every later check reads the SHA256SUMS copy, so the kit
-rem counts as it was when the person started the script.
+rem while preserver or age waits for the password. The copy is called on one line that ends the
+rem drive file's run with exit /b, so cmd never reads another line of the drive's file, and every
+rem later check reads the SHA256SUMS copy, so the kit counts as it was when the person started the
+rem script.
 setlocal EnableExtensions DisableDelayedExpansion
 if "%~2"=="" (
   echo usage: restore.bat FILE DEST
@@ -44,7 +45,11 @@ call :fetch "scripts/restore.bat" "%RUN%\restore.bat" || (
 )
 set "PRESERVER_KIT=%KIT%"
 set "PRESERVER_KIT_RUN=%RUN%"
-"%RUN%\restore.bat" "%~f1" "%~f2"
+rem One line, parsed whole before it runs: whatever the copy does, even when it cannot start, the
+rem drive file's run ends here without cmd reading another line of it. The copy removes RUN when
+rem it ends; RUN still there means it never got that far. exit /b alone keeps the copy's
+rem errorlevel.
+call "%RUN%\restore.bat" "%~f1" "%~f2" & if exist "%RUN%\restore.bat" (echo the checked copy "%RUN%\restore.bat" did not start or did not finish; nothing more runs from the drive & rd /s /q "%RUN%" 2>nul & exit /b 1) else exit /b
 
 :copied
 set "KIT=%PRESERVER_KIT%"
@@ -53,6 +58,12 @@ set "PRESERVER_KIT="
 set "PRESERVER_KIT_RUN="
 set "FILE=%~f1"
 set "DEST=%~f2"
+rem A DEST ending in a backslash (D:\ or .\out\) would reach preserver.exe as a path ending in a
+rem quote, since the C runtime reads \" as a literal one: the backslash goes, or a drive root
+rem gets a dot after it.
+if "%DEST:~-1%"=="\" (
+  if "%DEST:~-2,1%"==":" (set "DEST=%DEST%.") else set "DEST=%DEST:~0,-1%"
+)
 if not exist "%FILE%" (
   echo "%FILE%": no such file
   set "RC=1"

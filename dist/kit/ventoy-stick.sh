@@ -123,7 +123,7 @@ for d in "$archive"/public/isos/*/; do
 	if [ -f "$d/SET.toml" ] && [ -f "$d/SHA256SUMS" ]; then vd=${d%/}; fi
 done
 isums=$run/isos.sums
-if [ -n "$vd" ]; then cp -- "$vd/SHA256SUMS" "$isums"; fi
+if [ -n "$vd" ]; then copy_meta "$vd/SHA256SUMS" "$isums"; fi
 names() {
 	[ -n "$vd" ] || return 0
 	awk 'substr($0, 65, 2) == "  " { print substr($0, 67) }' "$isums"

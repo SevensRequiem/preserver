@@ -42,8 +42,8 @@ toolchain() {
 	done
 	[ -n "$dir" ] || die "the drive has no toolchains set ($sets); 'preserver public toolchains' fetches it on a machine with a network"
 	# The set's sums are copied once (fetch, common.sh), and SET.toml is read from its checked copy.
-	[ -f "$dir/SHA256SUMS" ] || die "$dir/SHA256SUMS is missing: the toolchains set is incomplete"
-	cp -- "$dir/SHA256SUMS" "$run/set.sums"
+	[ -e "$dir/SHA256SUMS" ] || die "$dir/SHA256SUMS is missing: the toolchains set is incomplete"
+	copy_meta "$dir/SHA256SUMS" "$run/set.sums"
 	fetch SET.toml "$run/SET.toml" "$dir" "$run/set.sums" || exit 1
 	version=$(awk -v s="$recipe" '
 		/^\[/ { in_src = ($0 == "[[source]]"); hit = 0; next }

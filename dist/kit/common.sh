@@ -54,15 +54,29 @@ listed() {
 	awk -v f="$1" 'substr($0, 65, 2) == "  " && substr($0, 67) == f { print substr($0, 1, 64); exit }' "${2:-$run/SHA256SUMS}"
 }
 
+# copy_meta FILE OUT: copies FILE, a SHA256SUMS on the drive, to OUT, refusing anything but a
+# regular file (a link, a FIFO, a device) and anything over 32 MiB, the cap preserver puts on the
+# drive's metadata (read_meta). The size is checked on the copy, which is what is read later, and
+# at most one byte past the cap is ever written.
+copy_meta() {
+	if [ -h "$1" ] || [ ! -f "$1" ]; then die "$1 is not a regular file; refused"; fi
+	head -c 33554433 -- "$1" >"$2" || die "cannot read $1"
+	if [ "$(($(wc -c <"$2")))" -gt 33554432 ]; then
+		rm -f -- "$2"
+		die "$1 is larger than 32 MiB; refused"
+	fi
+}
+
 # fetch REL OUT [DIR SUMS]: copies DIR/REL (DIR is the kit by default) to OUT and checks the copy
-# against SUMS, the run dir's copy of DIR/SHA256SUMS (for the kit, the copy taken when the script
-# started), so what is checked is what runs. A set's SHA256SUMS is copied once, before the script
-# waits for anything, and only that copy is read: a file and its line changed together while a
-# question or a password prompt waits then count for nothing.
+# against SUMS, by default the run dir's copy of the kit's SHA256SUMS taken when the script started,
+# so what is checked is what runs. A caller that fetches from a set passes the run dir's copy of
+# that set's SHA256SUMS (copy_meta), taken once, before the script waits for anything, and only
+# that copy is read: a file and its line changed together while a question or a password prompt
+# waits then count for nothing.
 fetch() {
 	base=${3:-$kit}
 	sums_name="the kit's SHA256SUMS"
-	[ "$base" = "$kit" ] || sums_name=$base/SHA256SUMS
+	[ -z "${4:-}" ] || sums_name=$base/SHA256SUMS
 	want=$(listed "$1" "${4:-$run/SHA256SUMS}")
 	[ -n "$want" ] || {
 		printf '%s\n' "$1: not listed in $sums_name" >&2
@@ -304,7 +318,7 @@ if [ -z "$script" ]; then
 	mkdir -p -- "$base/preserver"
 	run=$(mktemp -d "$base/preserver/kit-run.XXXXXX")
 	[ -f "$kit/SHA256SUMS" ] || die "$kit/SHA256SUMS is missing: the kit is incomplete"
-	cp -- "$kit/SHA256SUMS" "$run/SHA256SUMS"
+	copy_meta "$kit/SHA256SUMS" "$run/SHA256SUMS"
 	script=$run/${here#"$kit"/}/${0##*/}
 	for f in "${script#"$run"/}" scripts/common.sh ${kit_also:+"$kit_also"}; do
 		mkdir -p -- "$run/${f%/*}"

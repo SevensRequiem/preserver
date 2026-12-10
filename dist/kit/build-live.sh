@@ -191,12 +191,20 @@ echo "\$n packages checked against the Fedora keys"
 mkdir -p "\$root/usr/local/bin" "\$root/usr/local/share/preserver"
 cp -- "\$bin" "\$root/usr/local/bin/preserver"
 chmod 755 "\$root/usr/local/bin/preserver"
-cp -R -- "\$kit" "\$root/usr/local/share/preserver/kit"
+dst=\$root/usr/local/share/preserver/kit
+cp -R -- "\$kit" "\$dst"
+# cp -R keeps links and special files as they are, and this runs on the host, where a link still
+# reads the file it names: a kit swapped for links during the long build would pass the checks
+# below and land in the image as dangling links or device nodes. Only files and folders go in, and
+# every check reads the copy in the image, never the drive.
+odd=\$(find "\$dst" ! -type f ! -type d | head -n 3)
+[ -z "\$odd" ] ||
+	{ echo "the kit on the drive holds something other than files and folders (\$odd); not putting it in the image" >&2; exit 1; }
 # The kit is copied long after the prompt: its SHA256SUMS must be the one build-live took at the
 # start before it vouches for the rest.
-[ "\$(sha256sum <"\$sums")" = "\$(sha256sum <"\$root/usr/local/share/preserver/kit/SHA256SUMS")" ] ||
+[ "\$(sha256sum <"\$sums")" = "\$(sha256sum <"\$dst/SHA256SUMS")" ] ||
 	{ echo "the kit's SHA256SUMS on the drive changed after build-live started; not putting it in the image" >&2; exit 1; }
-(cd "\$root/usr/local/share/preserver/kit" && sha256sum -c --quiet SHA256SUMS)
+(cd "\$dst" && sha256sum -c --quiet SHA256SUMS)
 %end
 EOF
 } >"$run/live.ks"

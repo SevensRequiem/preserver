@@ -692,7 +692,16 @@ fn a_kit_before_format_3_holding_only_listed_files_is_not_taken_as_built() {
     let kit = fx.kit();
     // Nothing unlisted is left to give howto.txt away: only the format can.
     assert!(!pristine(&kit));
-    assert!(sums(&kit).is_none());
+    // Holding a copy to the sums needs no provenance: every line, the person's too.
+    let listed = sums(&kit).expect("a kit listing every file it holds has sums");
+    assert_eq!(listed.get("howto.txt"), Some(&sha256_hex(b"howto")));
+    assert_eq!(
+        listed.keys().cloned().collect::<Vec<_>>(),
+        files(&kit)
+            .into_iter()
+            .filter(|f| f != "SHA256SUMS" && f != ".DS_Store")
+            .collect::<Vec<_>>()
+    );
     fx.host(b"host v2");
     let done = fx.assemble().unwrap();
     assert_eq!(done.kept.len(), 1);
@@ -1091,10 +1100,19 @@ fn restore_bat_runs_from_its_checked_copy() {
     let at = |l: &str| lines.iter().position(|x| *x == l).unwrap();
     let chain = lines
         .iter()
-        .position(|l| l.starts_with(r#""%RUN%\restore.bat" "#))
+        .position(|l| l.starts_with(r#"call "%RUN%\restore.bat" "#))
         .expect("no chain to the copy");
     let copied = at(":copied");
     assert!(chain < copied);
+    // The drive file's run ends on the chain's own line, parsed before the copy runs, both when
+    // the copy returns and when it cannot start (RUN, which the copy removes, is still there).
+    let l = lines[chain];
+    assert!(
+        l.contains(r#" & if exist "%RUN%\restore.bat" (echo "#)
+            && l.contains(r#" & rd /s /q "%RUN%" 2>nul & exit /b 1) else exit /b"#)
+            && l.ends_with(" else exit /b"),
+        "{l}"
+    );
     assert!(at(r#"call :fetch "scripts/restore.bat" "%RUN%\restore.bat" || ("#) < chain);
     // Before the chain nothing waits for the person, and after it the drive's SHA256SUMS is gone.
     for (i, l) in lines.iter().enumerate() {
@@ -1118,6 +1136,18 @@ fn restore_bat_runs_from_its_checked_copy() {
         .filter(|l| l.starts_with(r#"rd /s /q "%RUN%""#))
         .collect();
     assert_eq!(rd, [&r#"rd /s /q "%RUN%" 2>nul & exit /b %RC%"#]);
+    // DEST loses a trailing backslash (a drive root gets a dot) before preserver.exe sees it.
+    let fix = at(r#"if "%DEST:~-1%"=="\" ("#);
+    assert_eq!(
+        lines[fix + 1],
+        r#"if "%DEST:~-2,1%"==":" (set "DEST=%DEST%.") else set "DEST=%DEST:~0,-1%""#
+    );
+    assert!(at(r#"set "DEST=%~f2""#) < fix);
+    let run = lines
+        .iter()
+        .position(|l| l.contains(r#"preserver.exe" restore -- "%FILE%" "%DEST%""#))
+        .unwrap();
+    assert!(fix < run);
 }
 
 #[test]

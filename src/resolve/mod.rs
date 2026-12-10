@@ -77,6 +77,24 @@ fn size(n: u64) -> Option<u64> {
     (n > 0).then_some(n)
 }
 
+/// Whether a HEAD failed because the server does not answer HEAD for this URL at all (405,
+/// 501). It says so on every run, so the file keeps the label "static" from run to run. Any
+/// other failure (a stop, a 5xx after retries, a 403, no answer) may pass by the next run,
+/// whose HEAD then labels the file by its validator; a label that changes makes the file a new
+/// set version, downloaded again, so those fail the resolve instead.
+fn no_head(e: &anyhow::Error) -> bool {
+    matches!(e.downcast_ref::<HttpStatus>(), Some(HttpStatus(405 | 501)))
+}
+
+/// A URL as an error names it, cut to 200 bytes: errors reach logs, job files and the dry
+/// run, and an untrusted page chooses how long its links are.
+fn shown(u: &str) -> String {
+    match u.get(..u.floor_char_boundary(200)) {
+        Some(head) if head.len() < u.len() => format!("{head}..."),
+        _ => u.to_string(),
+    }
+}
+
 /// The URL up to and including its last slash.
 fn dir_url(u: &str) -> &str {
     &u[..u.rfind('/').map_or(0, |i| i + 1)]
@@ -153,7 +171,7 @@ impl Resolver<'_> {
             .or_else(|| u.strip_prefix("http://").filter(|_| self.plain_http));
         let host = rest.map(|r| r.split(['/', '?', '#']).next().unwrap_or_default());
         if host.is_none_or(str::is_empty) || u.bytes().any(|b| b <= b' ' || b == 0x7f) {
-            bail!("refusing non-https url {u:?}");
+            bail!("refusing non-https url {:?}", shown(u));
         }
         Ok(())
     }
@@ -254,12 +272,10 @@ impl Resolver<'_> {
             };
             self.check_url(u)?;
             if s.stored.is_empty() {
-                // A failed HEAD leaves the label as it is; the download reports the error. A
-                // stop is no failure: "static" labels would be cached as this source's result.
-                if let Err(e) = self.head_version(&mut it)
-                    && e.is::<Stopped>()
-                {
-                    return Err(e);
+                match self.head_version(&mut it) {
+                    Ok(()) => {}
+                    Err(e) if no_head(&e) => {}
+                    Err(e) => return Err(e),
                 }
             } else {
                 // A key file's version is its content, so a changed key makes a new set version.
@@ -685,7 +701,11 @@ pub(crate) mod tests {
 
     #[test]
     fn static_names_versions_and_side_files() {
-        let srv = serve(&[("a/file.bin", b"x"), ("pks/lookup?op=get", b"key")]);
+        let srv = serve(&[
+            ("a/file.bin", b"x"),
+            ("a/SUMS", b"s"),
+            ("pks/lookup?op=get", b"key"),
+        ]);
         let dl = downloader();
         let r = resolver(&dl, "");
         let mut s = http(Resolve::Static);
@@ -750,12 +770,23 @@ pub(crate) mod tests {
         assert!(err.is::<Stopped>(), "{err:#}");
         assert_eq!(srv.hits().len(), 1);
 
-        // Any other HEAD failure still leaves the label for the download.
+        // A server that never answers HEAD keeps the label from run to run.
         srv.set(|b| {
             b.replies.insert("a/2.pdf".into(), (405, String::new()));
         });
         let items = resolver(&dl, "").resolve(&s).unwrap();
         assert_eq!(items[1].version, "static");
         assert_ne!(items[0].version, "static");
+
+        // Any other failure may pass, and the next run's label would differ: no "static".
+        srv.set(|b| {
+            b.replies.insert("a/2.pdf".into(), (403, String::new()));
+        });
+        let err = resolver(&dl, "").resolve(&s).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<HttpStatus>(),
+            Some(&HttpStatus(403)),
+            "{err:#}"
+        );
     }
 }

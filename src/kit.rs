@@ -480,12 +480,12 @@ fn holds(files: &BTreeMap<String, String>, dir: &str) -> bool {
         .is_some_and(|(k, _)| k.starts_with(&p))
 }
 
-/// Gives back the listed names of a `kit/` that holds only what an assembly wrote, for a copy
-/// to hold the primary's kit to.
+/// Gives back the lines of a `kit/` whose `SHA256SUMS` parses and lists every file in it, for a
+/// copy to hold each hash to. Holding bytes to the tree's own sums is an integrity check that
+/// needs no proof of who wrote a line, so unlike `pristine` it does not ask for the assembler's
+/// `KIT.toml`: a format 2 kit or one with a person's appended line is checked too.
 pub(crate) fn sums(kit: &Path) -> Option<BTreeMap<String, String>> {
-    listed(kit)
-        .filter(|l| !l.inputs.is_empty())
-        .map(|l| l.files)
+    listed(kit).map(|l| l.files)
 }
 
 /// Whether `kit` holds only what an assembly wrote, or is not there. A copy deletes a target's

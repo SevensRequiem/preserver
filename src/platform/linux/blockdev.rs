@@ -1,7 +1,9 @@
 //! Which whole disks the running system uses, from the kernel's own view: `/proc/self/mountinfo`,
 //! `/proc/swaps` and the holder links in `/sys`. A filesystem on LUKS, LVM or md resolves through
 //! `slaves/` to the partitions under it, and a partition to its disk, which udisks' mount points
-//! alone do not show (they sit on the mapped device, not the disk).
+//! alone do not show (they sit on the mapped device, not the disk). A loop device resolves
+//! through its `loop/backing_file` when that is a block device, and every bound one marks the
+//! disk under it busy, mounted or not.
 
 use crate::platform::{DiskIdent, HostDisks};
 use std::ffi::OsStr;
@@ -81,7 +83,7 @@ fn scan(
             .filter(|s| s.starts_with("/dev/"))
             .and_then(|s| dev_of(Path::new(s)))
             .or((m.dev.0 != 0).then_some(m.dev));
-        dev.map(|d| disks_of(sys, d)).unwrap_or_default()
+        dev.map(|d| disks_of(sys, d, dev_of)).unwrap_or_default()
     };
     let mut out = HostDisks::default();
     for m in mounts {
@@ -91,10 +93,30 @@ fn scan(
     }
     for dev in swap_devices(swaps) {
         for d in dev_of(Path::new(&dev))
-            .map(|n| disks_of(sys, n))
+            .map(|n| disks_of(sys, n, dev_of))
             .unwrap_or_default()
         {
             out.busy.push((d, format!("swap {dev}")));
+        }
+    }
+    // A bound loop device reads its disk whether or not anything is mounted from it, and
+    // nothing else marks that disk as taken.
+    for e in std::fs::read_dir(sys.join("block"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Ok(dir) = std::fs::canonicalize(e.path()) else {
+            continue;
+        };
+        if !dir.join("loop/backing_file").exists() {
+            continue;
+        }
+        let mut under = Vec::new();
+        leaves(sys, &dir, 0, dev_of, &mut under);
+        for d in under.into_iter().filter(|d| *d != name) {
+            out.busy.push((d, format!("loop device /dev/{name}")));
         }
     }
     let wanted = [
@@ -183,28 +205,54 @@ fn swap_devices(text: &str) -> Vec<String> {
 
 /// The whole disks under a block device, by kernel name: through every holder layer down to
 /// the partitions, then to the disk each one is on.
-fn disks_of(sys: &Path, (major, minor): (u32, u32)) -> Vec<String> {
+fn disks_of(
+    sys: &Path,
+    dev: (u32, u32),
+    dev_of: &dyn Fn(&Path) -> Option<(u32, u32)>,
+) -> Vec<String> {
     let mut out = Vec::new();
-    if let Ok(dir) = std::fs::canonicalize(sys.join(format!("dev/block/{major}:{minor}"))) {
-        leaves(&dir, 0, &mut out);
+    if let Some(dir) = sys_dir(sys, dev) {
+        leaves(sys, &dir, 0, dev_of, &mut out);
     }
     out.sort();
     out.dedup();
     out
 }
 
-fn leaves(dir: &Path, depth: u8, out: &mut Vec<String>) {
+fn sys_dir(sys: &Path, (major, minor): (u32, u32)) -> Option<PathBuf> {
+    std::fs::canonicalize(sys.join(format!("dev/block/{major}:{minor}"))).ok()
+}
+
+fn leaves(
+    sys: &Path,
+    dir: &Path,
+    depth: u8,
+    dev_of: &dyn Fn(&Path) -> Option<(u32, u32)>,
+    out: &mut Vec<String>,
+) {
+    // Real stacks are a few layers deep; the bound only keeps a looping fake tree finite.
+    let deeper = depth < 16;
     let slaves: Vec<PathBuf> = std::fs::read_dir(dir.join("slaves"))
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|e| std::fs::canonicalize(e.path()).ok())
         .collect();
-    // Real stacks are a few layers deep; the bound only keeps a looping fake tree finite.
-    if !slaves.is_empty() && depth < 16 {
+    if !slaves.is_empty() && deeper {
         for s in slaves {
-            leaves(&s, depth + 1, out);
+            leaves(sys, &s, depth + 1, dev_of, out);
         }
+        return;
+    }
+    // A loop device registers no holder link on what it reads, and the loop driver does not
+    // claim it either: only `loop/backing_file` names it. A regular backing file lives on a
+    // mount, which counts by itself, so only a block device is followed.
+    let backing = std::fs::read_to_string(dir.join("loop/backing_file"))
+        .ok()
+        .and_then(|f| dev_of(Path::new(f.trim_end_matches('\n'))))
+        .and_then(|d| sys_dir(sys, d));
+    if let Some(b) = backing.filter(|_| deeper) {
+        leaves(sys, &b, depth + 1, dev_of, out);
         return;
     }
     let disk = if dir.join("partition").exists() {
@@ -324,6 +372,35 @@ mod tests {
             root.join("devices/virtual/block/md0/slaves/sdd"),
         )
         .unwrap();
+        let sde = "devices/pci0/usb2/block/sde";
+        dev(sde);
+        part(&format!("{sde}/sde1"));
+        let sdf = "devices/pci0/usb3/block/sdf";
+        dev(sdf);
+        // loop0 over sde1 (bound, nothing mounted), loop1 over all of sdf, loop2 over a file,
+        // loop3 unbound.
+        for (name, backing) in [
+            ("loop0", Some("/dev/sde1\n")),
+            ("loop1", Some("/dev/sdf\n")),
+            ("loop2", Some("/home/u/disk.img (deleted)\n")),
+            ("loop3", None),
+        ] {
+            let at = format!("devices/virtual/block/{name}");
+            dev(&at);
+            if let Some(b) = backing {
+                dev(&format!("{at}/loop"));
+                std::fs::write(root.join(&at).join("loop/backing_file"), b).unwrap();
+            }
+        }
+        dev("block");
+        for name in ["sde", "sdf", "loop0", "loop1", "loop2", "loop3"] {
+            let at = match name {
+                "sde" => sde.to_string(),
+                "sdf" => sdf.to_string(),
+                _ => format!("devices/virtual/block/{name}"),
+            };
+            symlink(root.join(at), root.join("block").join(name)).unwrap();
+        }
         dev("dev/block");
         for (num, at) in [
             ("259:2", format!("{n}/nvme0n1p2")),
@@ -331,8 +408,27 @@ mod tests {
             ("8:17", format!("{s}/sdb1")),
             ("8:16", s.into()),
             ("9:0", "devices/virtual/block/md0".into()),
+            ("8:64", sde.into()),
+            ("8:65", format!("{sde}/sde1")),
+            ("8:80", sdf.into()),
+            ("7:0", "devices/virtual/block/loop0".into()),
+            ("7:1", "devices/virtual/block/loop1".into()),
+            ("7:2", "devices/virtual/block/loop2".into()),
         ] {
             symlink(root.join(at), root.join("dev/block").join(num)).unwrap();
+        }
+    }
+
+    fn fake_devs(p: &Path) -> Option<(u32, u32)> {
+        match p.to_str()? {
+            "/dev/mapper/luks-abc" => Some((253, 0)),
+            "/dev/nvme0n1p2" => Some((259, 2)),
+            "/dev/sdb1" => Some((8, 17)),
+            "/dev/md0" => Some((9, 0)),
+            "/dev/sde1" => Some((8, 65)),
+            "/dev/sdf" => Some((8, 80)),
+            "/dev/loop1" => Some((7, 1)),
+            _ => None,
         }
     }
 
@@ -341,40 +437,31 @@ mod tests {
         let tmp = TempDir::new();
         fake_sys(tmp.path());
         let sys = tmp.path();
-        assert_eq!(disks_of(sys, (253, 0)), ["nvme0n1"], "LUKS on a partition");
-        assert_eq!(disks_of(sys, (259, 2)), ["nvme0n1"], "a partition");
-        assert_eq!(disks_of(sys, (8, 16)), ["sdb"], "a whole disk");
-        assert_eq!(
-            disks_of(sys, (9, 0)),
-            ["sdc", "sdd"],
-            "md over a partition and a disk"
-        );
-        assert_eq!(
-            disks_of(sys, (1, 1)),
-            Vec::<String>::new(),
-            "unknown numbers"
-        );
+        let of = |dev| disks_of(sys, dev, &fake_devs);
+        assert_eq!(of((253, 0)), ["nvme0n1"], "LUKS on a partition");
+        assert_eq!(of((259, 2)), ["nvme0n1"], "a partition");
+        assert_eq!(of((8, 16)), ["sdb"], "a whole disk");
+        assert_eq!(of((9, 0)), ["sdc", "sdd"], "md over a partition and a disk");
+        assert_eq!(of((1, 1)), Vec::<String>::new(), "unknown numbers");
+        assert_eq!(of((7, 0)), ["sde"], "a loop device over a partition");
+        assert_eq!(of((7, 1)), ["sdf"], "a loop device over a whole disk");
+        assert_eq!(of((7, 2)), ["loop2"], "a loop device over a file");
     }
 
     #[test]
     fn scan_names_system_and_busy_disks() {
         let tmp = TempDir::new();
         fake_sys(tmp.path());
-        let mounts = parse_mountinfo(MOUNTINFO);
-        let devs = |p: &Path| match p.to_str()? {
-            "/dev/mapper/luks-abc" => Some((253, 0)),
-            "/dev/nvme0n1p2" => Some((259, 2)),
-            "/dev/sdb1" => Some((8, 17)),
-            "/dev/md0" => Some((9, 0)),
-            _ => None,
-        };
+        let mounts = parse_mountinfo(&format!(
+            "{MOUNTINFO}27 22 7:1 / /mnt/img rw - ext4 /dev/loop1 rw\n"
+        ));
         let swaps = "Filename Type\n/dev/md0 partition 1G 0 -2\n";
         let got = scan(
             tmp.path(),
             &mounts,
             swaps,
             Some(Path::new("/proc/self")),
-            &devs,
+            &fake_devs,
         );
         let names = |v: &[(String, String)]| -> Vec<String> {
             v.iter().map(|(d, w)| format!("{d} {w}")).collect()
@@ -388,6 +475,9 @@ mod tests {
                 "sdb /run/media/u/My Stick",
                 "sdc swap /dev/md0",
                 "sdd swap /dev/md0",
+                "sde loop device /dev/loop0",
+                "sdf /mnt/img",
+                "sdf loop device /dev/loop1",
             ]
         );
         // `/proc/self` canonicalizes to /proc/<pid>, on the proc mount: no disk.

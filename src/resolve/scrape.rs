@@ -142,11 +142,13 @@ impl Resolver<'_> {
                     n @ 4.. => format!(" (and {} more)", n - 3),
                     _ => String::new(),
                 };
+                let named: Vec<String> = refused.iter().take(3).map(|u| super::shown(u)).collect();
                 bail!(
-                    "{page}: the links matching {} point outside hosts {:?}: {}{more}",
+                    "{}: the links matching {} point outside hosts {:?}: {}{more}",
+                    super::shown(page),
                     s.pattern,
                     s.hosts,
-                    refused[..refused.len().min(3)].join(" ")
+                    named.join(" ")
                 );
             }
             if cands.is_empty() {
@@ -178,7 +180,8 @@ impl Resolver<'_> {
     /// fails the resolve: a cut-off tree must not become a version. A linked file that answers
     /// 404 or 410 is a dead link, left out with a warning: the catalog has no way to exclude
     /// it, so failing would stop the source until upstream fixes the page. `publish` names it
-    /// among the files the tree lost. A HEAD that gets no HTTP answer fails the resolve.
+    /// among the files the tree lost. A HEAD refused with 405 or 501 keeps the label "static";
+    /// any other failed HEAD fails the resolve (`no_head`).
     pub(super) fn crawl(&self, s: &Source) -> Result<Vec<Item>> {
         let prefix = dir_url(&s.url).to_string();
         let mut seen: HashSet<String> = HashSet::from([s.url.clone()]);
@@ -210,11 +213,10 @@ impl Resolver<'_> {
                 match self.head_version(&mut it) {
                     Ok(()) => {}
                     Err(e) if dead(&e) => continue,
-                    // Any other refusal (a server that answers HEAD with 405) leaves the
-                    // label; the download reports the error.
-                    Err(e) if e.downcast_ref::<HttpStatus>().is_some() => {}
+                    Err(e) if super::no_head(&e) => {}
                     // No answer at all, or a stop: up to `max_pages` more HEADs, each with its
-                    // full timeout and retries, would hold the download lane for hours.
+                    // full timeout and retries, would hold the download lane for hours. Any
+                    // other status may pass by the next run and change the label (`no_head`).
                     Err(e) => return Err(e),
                 }
                 items.push(it);
@@ -446,6 +448,20 @@ mod tests {
             "{err}"
         );
         assert!(err.len() < 400, "{err}");
+
+        // A long link is cut in the error, and one past the href cap never becomes a link.
+        let long = |c: &str, n: usize| format!("https://elsewhere.example/{}.pdf", c.repeat(n));
+        let page = format!(
+            "<a href={}>a</a><a href={}>b</a>",
+            long("x", 3000),
+            long("y", 5000)
+        );
+        let srv = serve(&[("papers/", page.as_bytes())]);
+        let s = scrape(srv.url("papers/"), &host(&srv), r"/(x+|y+)\.pdf$");
+        let err = format!("{:#}", r.resolve(&s).unwrap_err());
+        assert!(err.contains("elsewhere.example/xxx"), "{err}");
+        assert!(!err.contains("yyy") && !err.contains("more)"), "{err}");
+        assert!(err.len() < 600, "{err}");
     }
 
     #[test]
@@ -639,6 +655,17 @@ mod tests {
         let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["index.html", "f0.pdf", "f1.pdf"]);
         assert_eq!(items[1].version, "static");
+
+        // Any other status may pass by the next run, whose label would differ: no "static".
+        srv.set(|b| {
+            b.replies.insert("t/f0.pdf".into(), (403, String::new()));
+        });
+        let err = r.resolve(&crawl(srv.url("t/index.html"))).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<HttpStatus>(),
+            Some(&HttpStatus(403)),
+            "{err:#}"
+        );
     }
 
     #[test]

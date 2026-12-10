@@ -996,6 +996,23 @@ rm -rf "$mnt"/preserver/builds/.live-*
 clean_run "build-live with the kit changed"
 ok "a kit changed on the drive with its SHA256SUMS while build-live's prompt waits never goes into the image"
 
+# cp -R keeps a link as a link, and on the host the %post runs on it still reads what it names: a
+# kit file swapped for a link to the same bytes while the prompt waits passes every hash, and
+# would land in the image dangling. Only files and folders may go in.
+cp "$dk/offline/keys/fedora.gpg" "$t/keys.elsewhere"
+printf '#!/bin/sh\nrm %s && ln -s %s %s\n' "'$dk/offline/keys/fedora.gpg'" "'$t/keys.elsewhere'" "'$dk/offline/keys/fedora.gpg'" >"$ROOTLOG.hook"
+chmod +x "$ROOTLOG.hook"
+bl && fail "build-live with a link in the kit"
+rm "$ROOTLOG.hook"
+[ -h "$dk/offline/keys/fedora.gpg" ] || fail "the hook did not swap in a link"
+grep -q "the kit on the drive holds something other than files and folders" "$t/post.out" &&
+	grep -q "livemedia-creator failed" "$t/out" && [ ! -e "$live" ] || fail "no refusal of a link in the kit: $(cat "$t/post.out")"
+rm "$dk/offline/keys/fedora.gpg"
+cp "$t/kit-key.bak" "$dk/offline/keys/fedora.gpg"
+rm -rf "$mnt"/preserver/builds/.live-* "$t/keys.elsewhere"
+clean_run "build-live with a link in the kit"
+ok "a kit file swapped for a link while build-live's prompt waits never goes into the image"
+
 touch "$t/lmc-fail"
 bl && fail "build-live after livemedia-creator failed"
 rm "$t/lmc-fail"

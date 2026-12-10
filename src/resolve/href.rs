@@ -7,6 +7,9 @@ use anyhow::{Result, bail};
 const CONTEXT: usize = 512;
 /// The longest character reference name `decode` reads, `#x10FFFF` and the like.
 const ENTITY: usize = 10;
+/// The longest href kept, in bytes, the cap `valid_path` puts on a name: no file the catalog
+/// fetches has a longer URL, and one that long only grows every error and log that names it.
+const HREF: usize = 4096;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Link {
@@ -22,8 +25,9 @@ pub(super) struct Link {
 
 /// Every link in `body`, in page order. More than `max` fails rather than truncating, since a
 /// page that size is not the index the catalog describes. Comments and the insides of
-/// `<script>` and `<style>` are skipped; a value that is empty, a bare fragment, or holds a
-/// backslash or a control character (which browsers would rewrite) is dropped.
+/// `<script>` and `<style>` are skipped; a value that is empty, a bare fragment, longer than
+/// `HREF`, or holds a backslash or a control character (which browsers would rewrite) is
+/// dropped.
 pub(super) fn links(body: &str, max: usize) -> Result<Vec<Link>> {
     let b = body.as_bytes();
     let mut out: Vec<Link> = Vec::new();
@@ -228,7 +232,8 @@ fn attribute(attrs: &str, want: &str) -> Option<String> {
 fn clean(v: &str) -> Option<String> {
     let v = v.trim_matches(|c: char| c.is_ascii_whitespace());
     let v = v.split('#').next().unwrap_or_default();
-    (!v.is_empty() && !v.contains('\\') && !v.chars().any(char::is_control)).then(|| v.to_string())
+    (!v.is_empty() && v.len() <= HREF && !v.contains('\\') && !v.chars().any(char::is_control))
+        .then(|| v.to_string())
 }
 
 /// The character references a link or its text plausibly uses; anything else stays as written.
@@ -336,8 +341,12 @@ mod tests {
         let started = std::time::Instant::now();
         let l = links(&format!("<a href=x>{amps}"), 1).unwrap();
         assert_eq!(l[0].text.len(), CONTEXT);
+        // Decoded in full, then dropped for its length.
         let l = links(&format!("<a href=\"{amps}\">x</a>"), 1).unwrap();
-        assert_eq!(l[0].href.len(), amps.len());
+        assert!(l.is_empty(), "{:?}", l.first().map(|l| l.href.len()));
+        let at = &amps[..HREF];
+        let l = links(&format!("<a href=\"{at}\">x</a>"), 1).unwrap();
+        assert_eq!(l[0].href.len(), HREF);
         assert_eq!(decode(&amps).len(), amps.len());
         assert!(
             started.elapsed() < std::time::Duration::from_secs(30),
@@ -356,6 +365,14 @@ mod tests {
             <style>a[href="y.pdf"]{}</style><SCRIPT type="x">"<a href='t.pdf'>"</SCRIPT>
             <a href="\\evil.example/x">b</a> <a href="a&#10;b">nl</a> <a href="ok.pdf">ok</a>"#;
         assert_eq!(hrefs(page), ["ok.pdf"]);
+    }
+
+    #[test]
+    fn an_href_past_the_cap_is_dropped() {
+        let at = format!("{}.pdf", "a".repeat(HREF - 4));
+        let over = format!("{}.pdf", "b".repeat(HREF - 3));
+        let page = format!(r#"<a href="{over}">x</a> <a href="{at}">y</a>"#);
+        assert_eq!(hrefs(&page), [at]);
     }
 
     #[test]
@@ -449,6 +466,6 @@ mod tests {
         let huge = "<a href=x>".repeat(100_000);
         assert!(links(&huge, 50_000).is_err());
         let one = format!("<a href=\"{}\">", "y".repeat(1 << 20));
-        assert_eq!(links(&one, 1).unwrap()[0].href.len(), 1 << 20);
+        assert!(links(&one, 1).unwrap().is_empty(), "past the href cap");
     }
 }
