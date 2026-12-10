@@ -81,7 +81,7 @@ pub(crate) fn valid_file_name(s: &str) -> bool {
 
 /// `STEM~N[.EXT]` with a stem of at most 8 and an extension of at most 3 bytes: the shape of
 /// a generated FAT short name.
-pub(super) fn short_alias(s: &str) -> bool {
+pub(crate) fn short_alias(s: &str) -> bool {
     let (stem, ext) = s.split_once('.').unwrap_or((s, ""));
     let Some((_, n)) = stem.rsplit_once('~') else {
         return false;

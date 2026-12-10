@@ -3,6 +3,7 @@
 //! smaller `--size`, other files on the drive) sheds sets instead of failing.
 
 use crate::public::gb;
+use crate::resolve::short_alias;
 use anyhow::{Result, bail};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -19,6 +20,10 @@ pub(crate) struct Limits {
     pub links: bool,
     /// Windows name rules, and names that differ only in case collide.
     pub windows: bool,
+    /// The filesystem may hold 8.3 short names (vfat; NTFS made with them on, which `fuseblk`
+    /// may be too). A lookup of `INSTAL~1.TXT` there finds the long name that holds that
+    /// alias, so the final rename of a file of that name replaces another file.
+    pub short_names: bool,
     pub cluster: u64,
 }
 
@@ -31,6 +36,7 @@ impl Limits {
             max_file: fat.then_some(FAT_MAX),
             links: !windows,
             windows,
+            short_names: windows && fstype != "exfat",
             cluster: cluster.max(1),
         }
     }
@@ -54,8 +60,15 @@ impl Limits {
         if self.max_file.is_some_and(|m| len > m) {
             return Some(FAT_REASON.to_string());
         }
-        (self.windows && rel.split('/').any(bad_windows_name))
-            .then(|| format!("name not allowed on {}", self.fs))
+        if self.windows && rel.split('/').any(bad_windows_name) {
+            return Some(format!("name not allowed on {}", self.fs));
+        }
+        (self.short_names && rel.split('/').any(short_alias)).then(|| {
+            format!(
+                "8.3 short name shape, which {} may resolve to another file",
+                self.fs
+            )
+        })
     }
 
     /// The files the filesystem takes; the rest go to `skipped` with the reason.
@@ -913,6 +926,38 @@ mod tests {
                 .len(),
             6
         );
+    }
+
+    #[test]
+    fn short_name_shapes_are_skipped_where_the_fs_has_short_names() {
+        // On vfat `INSTALLATION.TXT` is written first (by name) and gets the alias
+        // `INSTAL~1.TXT`; the rename of the second file onto that name would replace it.
+        let files = [
+            f("k/INSTALLATION.TXT", 1),
+            f("k/INSTAL~1.TXT", 1),
+            f("k/progra~2/x", 1),
+            f("k/a~1.tar.gz", 1),
+            f("k/toolong~1.txt", 1),
+        ];
+        for fs in ["vfat", "msdos", "ntfs", "ntfs3", "fuseblk"] {
+            let mut sk = Vec::new();
+            let got = Limits::of(fs, 1).admit(&files, "s/", &mut sk);
+            assert_eq!(
+                got.iter().map(|f| f.rel.as_str()).collect::<Vec<_>>(),
+                ["k/INSTALLATION.TXT", "k/a~1.tar.gz", "k/toolong~1.txt"],
+                "{fs}"
+            );
+            assert_eq!(
+                sk.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(),
+                ["s/k/INSTAL~1.TXT", "s/k/progra~2/x"],
+                "{fs}"
+            );
+            assert!(sk[0].1.contains("8.3 short name"), "{fs}: {sk:?}");
+        }
+        for fs in ["exfat", "ext4", "btrfs"] {
+            let got = Limits::of(fs, 1).admit(&files, "", &mut Vec::new());
+            assert_eq!(got.len(), files.len(), "{fs} has no short names");
+        }
     }
 
     #[test]
