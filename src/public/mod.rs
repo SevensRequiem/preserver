@@ -19,7 +19,7 @@ use crate::paths::Paths;
 use crate::queue::bad::{self, Bad};
 use crate::queue::{
     Halt, Job, JobKind, JobState, Lane, Pass, Planned, Stop, Stopped, Store, Work, Worker,
-    halt_requested, runnable,
+    halt_requested, runnable, trunc,
 };
 use crate::resolve::{GH_API, HF_BASE, Item, NoRelease, Resolver, never, url_base};
 use crate::verify::Verifier;
@@ -127,13 +127,6 @@ fn probe_text(head: std::io::Result<String>) -> String {
         "ok".into()
     } else {
         "not smart http".into()
-    }
-}
-
-fn trunc(s: &str, n: usize) -> String {
-    match s.char_indices().nth(n) {
-        Some((i, _)) => format!("{}...", &s[..i]),
-        None => s.to_string(),
     }
 }
 
@@ -673,7 +666,7 @@ impl Public<'_> {
                         let msg = format!("{e:#}");
                         self.record(set, "failed", "", &msg);
                         job.state = JobState::Failed;
-                        job.error = Some(trunc(&msg, 600));
+                        job.error = Some(msg);
                     }
                 }
                 // An entry whose URLs cannot all be probed now has nothing to compare later.
@@ -755,7 +748,7 @@ impl Public<'_> {
                     let note = kit::kept_note(&done.kept);
                     self.note("kit", &note);
                     if let Some(e) = job.error.as_mut() {
-                        *e = trunc(&format!("{e}; {note}"), 600);
+                        *e = format!("{e}; {note}");
                     }
                 }
                 return;
@@ -770,7 +763,7 @@ impl Public<'_> {
         };
         self.record("kit", "failed", "", &msg);
         job.state = JobState::Failed;
-        job.error = Some(trunc(&msg, 600));
+        job.error = Some(msg);
     }
 
     /// Settles a Mirror job. A repo mirror whose files all landed is committed; in every
@@ -792,9 +785,8 @@ impl Public<'_> {
         if let Some(mut g) = g {
             if job.state == JobState::Done && g.ready() {
                 if let Err(e) = self.commit_repo(set, source, root, &mut g) {
-                    let msg = trunc(&format!("{e:#}"), 600);
                     job.state = JobState::Failed;
-                    job.error = Some(msg);
+                    job.error = Some(format!("{e:#}"));
                 }
             } else if let Err(e) = g.land(ok) {
                 tracing::warn!("{id}: done ledger: {e:#}");

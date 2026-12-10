@@ -131,8 +131,44 @@ pub(crate) fn version_dirs(dir: &Path) -> Vec<String> {
         .filter_map(|e| e.file_name().into_string().ok())
         .filter(|n| !n.starts_with('.'))
         .collect();
-    out.sort_by(|a, b| b.cmp(a));
+    out.sort_by(|a, b| version_key(b).cmp(&version_key(a)));
     out
+}
+
+/// A version name as (day, publish of that day): `D` is the first, `D-N` the Nth. As plain
+/// strings `D` sorts below `D-2` and `D-10` below `D-9`.
+fn version_key(name: &str) -> (&str, u64) {
+    match name.rsplit_once('-') {
+        Some((day, n))
+            if day.len() == 10 && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (day, n.parse().unwrap_or(u64::MAX))
+        }
+        _ => (name, 1),
+    }
+}
+
+/// The name for a version published on `day`: one past the highest of that day still on the
+/// drive. Never a freed name: one below a surviving `D-N` would sort as the oldest and be
+/// pruned as soon as it is published.
+fn next_version(dir: &Path, day: &str) -> Result<String> {
+    let mut last = 0;
+    for e in std::fs::read_dir(dir).with_context(|| dir.display().to_string())? {
+        let name = e?.file_name();
+        if let Some((d, n)) = name.to_str().map(version_key)
+            && d == day
+        {
+            last = last.max(n);
+        }
+    }
+    Ok(match last {
+        0 => day.to_string(),
+        n => format!(
+            "{day}-{}",
+            n.checked_add(1)
+                .with_context(|| format!("no version name left for {day} in {}", dir.display()))?
+        ),
+    })
 }
 
 /// The most a metadata file read from a drive may hold; the drive is not trusted.
@@ -688,13 +724,7 @@ impl Staged {
             bail!(errs.join("; "));
         }
 
-        let day = now.strftime("%Y-%m-%d").to_string();
-        let mut version = day.clone();
-        let mut n = 2;
-        while self.dir.join(&version).exists() {
-            version = format!("{day}-{n}");
-            n += 1;
-        }
+        let version = next_version(&self.dir, &now.strftime("%Y-%m-%d").to_string())?;
         let mut sf = SetFile {
             set: self.set.name.clone(),
             title: self.set.title.clone(),
@@ -743,10 +773,15 @@ impl Staged {
             (verifier.note)(
                 false,
                 "Crawled pages changed upstream",
-                &super::trunc(&msg, 600),
+                &crate::queue::trunc(&msg, 600),
             );
         }
-        for old in version_dirs(&self.dir).into_iter().skip(self.set.keep) {
+        // Never the version just published, even when a clock set back makes it sort below
+        // the others: the caller records it as the set's newest.
+        let others = version_dirs(&self.dir)
+            .into_iter()
+            .filter(|v| *v != version);
+        for old in others.skip(self.set.keep.saturating_sub(1)) {
             if let Err(e) = std::fs::remove_dir_all(self.dir.join(&old)) {
                 tracing::warn!("prune {} {old}: {e}", self.set.name);
             }

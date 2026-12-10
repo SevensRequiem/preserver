@@ -136,12 +136,17 @@ impl Resolver<'_> {
             }
             // A page whose only matches are off `hosts` is upstream moving the files: falling
             // back to an older `dirs` page would leave the result quietly stale.
+            // A few name the move; the page chooses how many there are.
             if cands.is_empty() && !refused.is_empty() {
+                let more = match refused.len() {
+                    n @ 4.. => format!(" (and {} more)", n - 3),
+                    _ => String::new(),
+                };
                 bail!(
-                    "{page}: the links matching {} point outside hosts {:?}: {}",
+                    "{page}: the links matching {} point outside hosts {:?}: {}{more}",
                     s.pattern,
                     s.hosts,
-                    refused.join(" ")
+                    refused[..refused.len().min(3)].join(" ")
                 );
             }
             if cands.is_empty() {
@@ -423,6 +428,24 @@ mod tests {
         );
         let paths: Vec<_> = srv.hits().into_iter().map(|h| h.path).collect();
         assert_eq!(paths, ["papers/", "papers/2026/"]);
+    }
+
+    #[test]
+    fn the_off_host_error_names_a_few_links_and_counts_the_rest() {
+        let page = (0..1000).fold(String::new(), |mut s, i| {
+            let _ = write!(s, "<a href=https://elsewhere.example/n{i}.pdf>{i}</a>");
+            s
+        });
+        let srv = serve(&[("papers/", page.as_bytes())]);
+        let dl = downloader();
+        let r = resolver(&dl, "");
+        let s = scrape(srv.url("papers/"), &host(&srv), r"/n(\d+)\.pdf$");
+        let err = format!("{:#}", r.resolve(&s).unwrap_err());
+        assert!(
+            err.contains("elsewhere.example/n0.pdf") && err.contains("(and 997 more)"),
+            "{err}"
+        );
+        assert!(err.len() < 400, "{err}");
     }
 
     #[test]

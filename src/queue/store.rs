@@ -59,6 +59,11 @@ impl Store {
     /// Worker only.
     pub(crate) fn save(&self, job: &mut Job) -> Result<()> {
         job.updated = Timestamp::now();
+        // Errors can carry what a server chose to send; every reader of the queue parses each
+        // job file, the scheduler before each resolver request.
+        if let Some(e) = &mut job.error {
+            *e = super::trunc(e, 600);
+        }
         let file = self.file(&job.id, "json")?;
         platform::write_private(&file, &serde_json::to_vec_pretty(job)?)
             .with_context(|| file.display().to_string())
@@ -216,8 +221,11 @@ mod tests {
 
         let mut j = s.job(&a.id).unwrap();
         j.state = JobState::Paused;
+        j.error = Some("é".repeat(5000));
         s.save(&mut j).unwrap();
-        assert_eq!(s.job(&a.id).unwrap().state, JobState::Paused);
+        let saved = s.job(&a.id).unwrap();
+        assert_eq!(saved.state, JobState::Paused);
+        assert_eq!(saved.error, Some(format!("{}...", "é".repeat(600))));
 
         s.edit_control(Some(&a.id), |c| c.pause = true).unwrap();
         s.edit_control(Some(&a.id), |c| c.retry += 1).unwrap();

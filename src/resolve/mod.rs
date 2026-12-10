@@ -254,8 +254,13 @@ impl Resolver<'_> {
             };
             self.check_url(u)?;
             if s.stored.is_empty() {
-                // A failed HEAD leaves the label as it is; the download reports the error.
-                let _ = self.head_version(&mut it);
+                // A failed HEAD leaves the label as it is; the download reports the error. A
+                // stop is no failure: "static" labels would be cached as this source's result.
+                if let Err(e) = self.head_version(&mut it)
+                    && e.is::<Stopped>()
+                {
+                    return Err(e);
+                }
             } else {
                 // A key file's version is its content, so a changed key makes a new set version.
                 let sum = Sha256::digest(self.get(u, 8 << 20)?);
@@ -725,5 +730,32 @@ pub(crate) mod tests {
         t.urls = vec![srv.url("a/file.bin")];
         t.assets = vec!["../evil".into()];
         assert!(r.resolve(&t).is_err());
+    }
+
+    #[test]
+    fn a_static_source_stops_between_heads_when_asked() {
+        let srv = serve(&[("a/1.pdf", b"1"), ("a/2.pdf", b"2"), ("a/3.pdf", b"3")]);
+        let dl = downloader();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 1;
+        let r = Resolver {
+            stop: &stop,
+            ..resolver(&dl, "")
+        };
+        let mut s = http(Resolve::Static);
+        s.urls = ["a/1.pdf", "a/2.pdf", "a/3.pdf"]
+            .map(|p| srv.url(p))
+            .to_vec();
+        let err = r.resolve(&s).unwrap_err();
+        assert!(err.is::<Stopped>(), "{err:#}");
+        assert_eq!(srv.hits().len(), 1);
+
+        // Any other HEAD failure still leaves the label for the download.
+        srv.set(|b| {
+            b.replies.insert("a/2.pdf".into(), (405, String::new()));
+        });
+        let items = resolver(&dl, "").resolve(&s).unwrap();
+        assert_eq!(items[1].version, "static");
+        assert_ne!(items[0].version, "static");
     }
 }

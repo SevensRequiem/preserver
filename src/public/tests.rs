@@ -481,6 +481,50 @@ fn keep_prunes_and_unchanged_files_are_hard_links() {
 }
 
 #[test]
+fn versions_sort_by_day_then_publish_of_the_day() {
+    let tmp = TempDir::new();
+    for v in [
+        "2026-12-09-10",
+        "2026-12-08-3",
+        "2026-12-09",
+        "2026-12-09-9",
+        "2026-12-09-2",
+    ] {
+        std::fs::create_dir(tmp.path().join(v)).unwrap();
+        std::fs::write(tmp.path().join(v).join("SET.toml"), "").unwrap();
+    }
+    assert_eq!(
+        version_dirs(tmp.path()),
+        [
+            "2026-12-09-10",
+            "2026-12-09-9",
+            "2026-12-09-2",
+            "2026-12-09",
+            "2026-12-08-3"
+        ]
+    );
+}
+
+#[test]
+fn a_same_day_publish_never_reuses_a_pruned_name() {
+    let env = Env::new();
+    let cat = catalog(1, vec![env.fixed("moving", "d/b.bin")]);
+    for round in 1..=3u8 {
+        env.routes(&[("d/b.bin", &[round; 100])]);
+        let _ = std::fs::remove_file(&env.paths.tofu);
+        let job = env.sync(&cat);
+        assert_eq!(job.state, JobState::Done, "round {round}: {:?}", job.error);
+        let versions = version_dirs(&env.set_dir());
+        assert_eq!(versions.len(), 1, "round {round}: {versions:?}");
+        let got = std::fs::read(env.set_dir().join(&versions[0]).join("moving/b.bin")).unwrap();
+        assert_eq!(got, [round; 100], "round {round}: {versions:?}");
+        assert_eq!(env.status()["version"].as_str(), Some(versions[0].as_str()));
+    }
+    let versions = version_dirs(&env.set_dir());
+    assert!(versions[0].ends_with("-3"), "{versions:?}");
+}
+
+#[test]
 fn unsigned_file_that_changes_under_the_same_version_is_refused() {
     let env = Env::new();
     // A listing takes the version from the name, so new bytes under an old name are a change.
