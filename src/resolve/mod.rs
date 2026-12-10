@@ -217,10 +217,16 @@ impl Resolver<'_> {
         if items.is_empty() {
             bail!("resolved to nothing");
         }
-        let names: HashSet<String> = items.iter().map(|it| it.name.clone()).collect();
+        // Folded: the stage is often on exFAT or NTFS, where `a.pdf` and `A.pdf` are one file
+        // that two downloads would write at once and one verified hash would stand in for.
+        // `valid_file_name` allows ASCII only, so ASCII folding is the whole of it.
+        let names: HashSet<String> = items
+            .iter()
+            .map(|it| it.name.to_ascii_lowercase())
+            .collect();
         let mut seen = HashSet::new();
         for it in &mut items {
-            if !valid_file_name(&it.name) || !seen.insert(it.name.clone()) {
+            if !valid_file_name(&it.name) || !seen.insert(it.name.to_ascii_lowercase()) {
                 bail!("bad or duplicate file name {:?}", it.name);
             }
             self.check_url(&it.url)?;
@@ -248,7 +254,7 @@ impl Resolver<'_> {
             {
                 self.check_url(side)?;
                 let base = url_base(side);
-                if !valid_file_name(base) || names.contains(base) {
+                if !valid_file_name(base) || names.contains(&base.to_ascii_lowercase()) {
                     bail!(
                         "signature or sums file name {base:?} is unsafe or collides with a download"
                     );
@@ -784,6 +790,20 @@ pub(crate) mod tests {
         clash.sums = "SUMS".into();
         let err = r.resolve(&clash).unwrap_err();
         assert!(format!("{err:#}").contains("collides"), "{err:#}");
+        // Also when only the case differs: on exFAT or NTFS they are one file.
+        clash.sums = "sums".into();
+        let err = r.resolve(&clash).unwrap_err();
+        assert!(format!("{err:#}").contains("collides"), "{err:#}");
+
+        // Two downloads whose names differ only in case are one file there too.
+        let mut cased = http(Resolve::Static);
+        cased.urls = vec![srv.url("a/file.bin"), srv.url("a/SUMS")];
+        cased.assets = vec!["ch01.pdf".into(), "CH01.pdf".into()];
+        let err = r.resolve(&cased).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("bad or duplicate file name \"CH01.pdf\""),
+            "{err:#}"
+        );
 
         // Names that would leave the staging directory are refused.
         let mut t = http(Resolve::Static);

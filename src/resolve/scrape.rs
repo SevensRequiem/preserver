@@ -4,7 +4,7 @@
 
 use super::href::{self, Link};
 use super::listing::{join, percent_bytes, percent_decode, ver_cmp};
-use super::{Item, Resolver, dir_url, hex, name_byte, url_base};
+use super::{Item, Resolver, dir_url, hex, name_byte, url_base, valid_file_name};
 use crate::catalog::Source;
 use crate::net::download::HttpStatus;
 use anyhow::{Context, Result, bail};
@@ -12,6 +12,7 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 
 /// One page, in bytes. The largest index used (the WG14 document log) is about 1 MiB.
 const PAGE_LIMIT: u64 = 8 << 20;
@@ -80,6 +81,23 @@ fn held_name(base: &str) -> String {
         .collect()
 }
 
+/// `join`, with every byte a URL may not hold raw (space, DEL, non-ASCII; `href` already
+/// refuses other controls) percent-encoded as a browser sends it: a hand-written
+/// `href="Lecture 1.pdf"` is `Lecture%201.pdf` on the wire, and the raw form would fail the
+/// request or `check_url`, and with it the whole set, on every run.
+fn link(base: &str, href: &str) -> Option<String> {
+    let u = join(base, href)?;
+    let mut out = String::with_capacity(u.len());
+    for b in u.bytes() {
+        if b <= b' ' || b >= 0x7f {
+            let _ = write!(out, "%{b:02X}");
+        } else {
+            out.push(char::from(b));
+        }
+    }
+    Some(out)
+}
+
 /// `scheme://authority`'s authority, lower-cased; `None` with userinfo, which would put the
 /// real host after an `@` that a naive reader takes for part of the name.
 fn authority(url: &str) -> Option<String> {
@@ -121,7 +139,7 @@ impl Resolver<'_> {
             let mut found: Vec<(String, String)> = Vec::new();
             let mut seen = HashSet::new();
             for l in links.iter().filter(|l| l.anchor) {
-                let Some(u) = join(&s.url, &l.href).filter(|u| self.allowed(s, u)) else {
+                let Some(u) = link(&s.url, &l.href).filter(|u| self.allowed(s, u)) else {
                     continue;
                 };
                 if let Some(g) = dirs.captures(&u)
@@ -166,7 +184,7 @@ impl Resolver<'_> {
         let mut seen = HashSet::new();
         let mut refused = Vec::new();
         for l in links.iter().filter(|l| l.anchor) {
-            let Some(u) = join(page, &l.href).filter(|u| self.web(u)) else {
+            let Some(u) = link(page, &l.href).filter(|u| self.web(u)) else {
                 continue;
             };
             let Some(g) = re.captures(&u) else { continue };
@@ -253,6 +271,12 @@ impl Resolver<'_> {
             // Mapped as `scrape` maps it, never left out: a dropped file is a cut-off tree. A
             // name still invalid fails the resolve in `resolve`.
             let name = held_name(url_base(&url));
+            // Refused before it is fetched, not only in `resolve`: a name that does not start
+            // with a letter or digit may be one a server reads as a parent directory (`..;x`,
+            // `.. `, `...`), which `flat` cannot list in full.
+            if !valid_file_name(&name) {
+                bail!("bad or duplicate file name {name:?}");
+            }
             if percent_decode(url_base(&url)).as_deref() != Some(name.as_str()) {
                 tracing::warn!(
                     "{}: {} saved as {name}; the pages' links to it miss it offline",
@@ -313,7 +337,7 @@ impl Resolver<'_> {
                 continue;
             }
             for l in &links {
-                let Some(u) = join(&url, &l.href) else {
+                let Some(u) = link(&url, &l.href) else {
                     continue;
                 };
                 // Decoded too: `%2e%2e`, `..%2Fx` or `..%5Cx` is no file in this directory,
@@ -400,7 +424,6 @@ mod tests {
     use super::super::tests::{downloader, resolver, serve, total_order};
     use super::*;
     use crate::catalog::{Catalog, Kind, Resolve};
-    use std::fmt::Write as _;
 
     #[test]
     fn ranks_by_the_numbers_in_a_version() {
@@ -463,6 +486,11 @@ mod tests {
         for (page, want) in [
             (
                 br#"<a href="/res/UEFI_Spec_2_13%E2%80%93x.pdf">a</a>"#.as_slice(),
+                Ok("UEFI_Spec_2_13_x.pdf"),
+            ),
+            // A raw space is sent as `%20`, never refused by `check_url`.
+            (
+                br#"<a href="/res/UEFI Spec 2_13 x.pdf">a</a>"#.as_slice(),
                 Ok("UEFI_Spec_2_13_x.pdf"),
             ),
             // Escapes that are not UTF-8 (a Latin-1 é) are no reason to skip the newest file.
@@ -1014,13 +1042,17 @@ mod tests {
 
     #[test]
     fn a_crawl_maps_names_a_file_cannot_hold() {
-        let index = br#"<a href="Lecture%201.pdf">1</a> <a href="Notes%E9.txt">n</a>
+        let index = r#"<a href="Lecture%201.pdf">1</a> <a href="Notes%E9.txt">n</a>
             <a href="%2e%2e">dots</a> <a href="..%2Fx.html">slash</a> <a href="..%5Cx.html">bs</a>
-            <a href="%2E">dot</a>"#;
+            <a href="%2E">dot</a> <a href="Lecture 1.pdf">raw</a> <a href="Part 2.html">p</a>
+            <a href="Café.pdf">c</a>"#
+            .as_bytes();
         let srv = serve(&[
             ("t/index.html", index),
             ("t/Lecture%201.pdf", b"pdf"),
             ("t/Notes%E9.txt", b"txt"),
+            ("t/Part%202.html", b"part"),
+            ("t/Caf%C3%A9.pdf", b"cafe"),
         ]);
         let dl = downloader();
         let r = resolver(&dl, "");
@@ -1035,10 +1067,20 @@ mod tests {
                 ("index.html", srv.url("t/index.html").as_str()),
                 ("Lecture_1.pdf", srv.url("t/Lecture%201.pdf").as_str()),
                 ("Notes_.txt", srv.url("t/Notes%E9.txt").as_str()),
+                // A raw space or non-ASCII href is sent encoded, as a browser sends it, and
+                // the raw `Lecture 1.pdf` is the same file as `Lecture%201.pdf`.
+                ("Part_2.html", srv.url("t/Part%202.html").as_str()),
+                ("Caf_.pdf", srv.url("t/Caf%C3%A9.pdf").as_str()),
             ]
         );
         let paths: Vec<_> = srv.hits().into_iter().map(|h| h.path).collect();
-        let tree = ["t/index.html", "t/Lecture%201.pdf", "t/Notes%E9.txt"];
+        let tree = [
+            "t/index.html",
+            "t/Lecture%201.pdf",
+            "t/Notes%E9.txt",
+            "t/Part%202.html",
+            "t/Caf%C3%A9.pdf",
+        ];
         assert!(
             paths.iter().all(|p| tree.contains(&p.as_str())),
             "{paths:?}"
@@ -1057,6 +1099,22 @@ mod tests {
             err.contains("bad or duplicate file name \"_x.pdf\""),
             "{err}"
         );
+
+        // ... and is never requested: a server may read `..;x` or `.. ` as the parent.
+        for (href, name) in [("..;x", ".._x"), ("..%20", ".._"), ("...", "...")] {
+            let page = format!(r#"<a href="{href}">x</a>"#);
+            let srv = serve(&[("t/index.html", page.as_bytes())]);
+            let err = format!(
+                "{:#}",
+                r.resolve(&crawl(srv.url("t/index.html"))).unwrap_err()
+            );
+            assert!(
+                err.contains(&format!("bad or duplicate file name {name:?}")),
+                "{err}"
+            );
+            let paths: Vec<_> = srv.hits().into_iter().map(|h| h.path).collect();
+            assert_eq!(paths, ["t/index.html"], "{href}");
+        }
     }
 
     /// A start page linking `n` files, all of them served.
