@@ -19,6 +19,18 @@ pub(crate) fn sync_fs(path: &Path) -> io::Result<()> {
     Ok(rustix::fs::syncfs(File::open(path)?)?)
 }
 
+/// `id` names the filesystem whose udisks id is `found`.
+pub(crate) fn id_matches(id: &crate::config::DriveId, found: &str) -> bool {
+    id.matches(found)
+}
+
+/// Flushes what a caller changed: `changed` lists every file it wrote and every directory it
+/// renamed or deleted entries in, all on the filesystem of `root`, which one syncfs covers.
+/// Windows flushes the listed paths one by one, so the list, not a tree walk, bounds the work.
+pub(crate) fn sync_paths(root: &Path, _changed: &[std::path::PathBuf]) -> io::Result<()> {
+    sync_fs(root)
+}
+
 /// Opens an owner-only file, creating or truncating it; a symlink at `path` is refused.
 pub(crate) fn private_file(path: &Path) -> io::Result<File> {
     OpenOptions::new()

@@ -13,6 +13,14 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::*;
 
+// The Windows modules with no FFI, so their tests run on Linux too.
+#[cfg(all(test, not(windows)))]
+#[path = "windows/drives.rs"]
+mod windows_drives;
+#[cfg(all(test, not(windows)))]
+#[path = "windows/tasks.rs"]
+mod windows_tasks;
+
 #[derive(Debug)]
 pub(crate) struct FsInfo {
     pub device: String,
@@ -62,10 +70,6 @@ pub(crate) struct HostDisks {
 
 /// Where a drive is, as far as a lane may know: lanes locate drives and never mount them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    windows,
-    allow(dead_code, reason = "Windows drive lookup arrives in phase 5")
-)]
 pub(crate) enum DriveAt {
     Absent,
     Unmounted,
@@ -73,12 +77,8 @@ pub(crate) enum DriveAt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    windows,
-    allow(dead_code, reason = "Windows drive events arrive in phase 5")
-)]
 pub(crate) enum DriveEvent {
-    /// A filesystem appeared (a plug-in): its udisks object path.
+    /// A filesystem appeared (a plug-in): its udisks object path, on Windows its volume GUID path.
     Added(String),
     /// A mount changed, or events may have been missed.
     Changed,
@@ -96,6 +96,26 @@ impl std::fmt::Display for TouchMissing {
 
 impl std::error::Error for TouchMissing {}
 
+/// `paths` (each under `root`) and every directory from their parents up to `root` itself, each
+/// once: the `sync_paths` list for paths written, renamed or created under `root`. Every
+/// ancestor is listed, not only the parent, because a directory made on the way (`ensure_dir`,
+/// `create_dir_all`) is an entry in the one above it.
+pub(crate) fn with_parents<'a>(
+    root: &Path,
+    paths: impl IntoIterator<Item = &'a Path>,
+) -> Vec<PathBuf> {
+    let mut out = std::collections::BTreeSet::new();
+    for p in paths {
+        out.insert(p.to_path_buf());
+        for dir in p.ancestors().skip(1).take_while(|a| a.starts_with(root)) {
+            if !out.insert(dir.to_path_buf()) {
+                break;
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
 /// Writes an owner-only file through `<file>.tmp` and a rename, creating the parent directory.
 pub(crate) fn write_private(file: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = file.parent() {
@@ -110,4 +130,46 @@ pub(crate) fn write_private(file: &Path, data: &[u8]) -> std::io::Result<()> {
     }
     private_file_new(tmp)?.write_all(data)?;
     std::fs::rename(tmp, file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn with_parents_lists_each_file_and_directory_once() {
+        let got = with_parents(
+            Path::new("/t"),
+            [Path::new("/t/a/x"), Path::new("/t/a/y"), Path::new("/t/z")],
+        );
+        let want: Vec<PathBuf> = ["/t", "/t/a", "/t/a/x", "/t/a/y", "/t/z"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn with_parents_lists_every_directory_up_to_root_and_none_above() {
+        // `m/n` may be new, so `m` gained an entry and `r` may have too.
+        let got = with_parents(Path::new("/d/r"), [Path::new("/d/r/m/n/f")]);
+        let want: Vec<PathBuf> = ["/d/r", "/d/r/m", "/d/r/m/n", "/d/r/m/n/f"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(got, want);
+        let shallow_first = with_parents(
+            Path::new("/d"),
+            [
+                Path::new("/d/a"),
+                Path::new("/d/a/b/c"),
+                Path::new("/d/x/y"),
+            ],
+        );
+        let want: Vec<PathBuf> = ["/d", "/d/a", "/d/a/b", "/d/a/b/c", "/d/x", "/d/x/y"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(shallow_first, want);
+    }
 }

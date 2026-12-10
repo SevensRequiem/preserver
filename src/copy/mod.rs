@@ -80,7 +80,7 @@ fn real_fstype(target: &Target, root: &Path) -> String {
     if let Target::Drive { id, .. } = target {
         let listed = platform::list_filesystems()
             .ok()
-            .and_then(|fs| fs.into_iter().find(|f| id.matches(&f.id)))
+            .and_then(|fs| fs.into_iter().find(|f| platform::id_matches(id, &f.id)))
             .map(|f| f.fstype)
             .filter(|t| !t.is_empty());
         if let Some(t) = listed {
@@ -713,7 +713,17 @@ fn execute(
     write_state(&state_file, &state)?;
     let _ = std::fs::remove_file(dst.join(".INDEX.html.tmp"));
     index::write(&cat, &dst)?;
-    platform::sync_fs(&dst)?;
+    // Personal files, sets and the kit were flushed as each was written; what is left is the
+    // state file, the index and the entries deletes and swaps changed in these directories, up
+    // to the target's root, which gained `preserver/` on a first run.
+    let mut listed = vec![
+        state_file.clone(),
+        dst.join("INDEX.html"),
+        dst.join("public"),
+    ];
+    listed.extend(plan.sets.iter().map(|s| dst.join("public").join(&s.name)));
+    let changed = platform::with_parents(&root, listed.iter().map(PathBuf::as_path));
+    platform::sync_paths(&root, &changed)?;
     if !skipped.is_empty() {
         let names: Vec<&str> = skipped.iter().take(5).map(|(n, _)| n.as_str()).collect();
         let fix = if skipped.iter().any(|(_, r)| r == plan::FAT_REASON) {
@@ -1134,7 +1144,10 @@ fn resolve_target(
             .filter_map(|f| Some((f, f.mount.as_ref()?.canonicalize().ok()?)))
             .filter(|(_, m)| path.starts_with(m))
             .max_by_key(|(_, m)| m.components().count());
-        if let Some((f, _)) = on.as_ref().filter(|(f, _)| primary.matches(&f.id)) {
+        if let Some((f, _)) = on
+            .as_ref()
+            .filter(|(f, _)| platform::id_matches(primary, &f.id))
+        {
             bail!("{} is on the primary drive ({})", path.display(), f.id);
         }
         if let Some(pm) = primary_mount.and_then(|p| p.canonicalize().ok())
@@ -1166,7 +1179,7 @@ fn resolve_target(
         return Ok(Target::Dir { path });
     }
     let drive = |f: &FsInfo| -> Result<Target> {
-        if primary.matches(&f.id) {
+        if platform::id_matches(primary, &f.id) {
             bail!("{arg} is the primary drive; copy to another one");
         }
         Ok(Target::Drive {
@@ -1346,7 +1359,7 @@ pub(crate) fn resolve(paths: &Paths, cfg: &Config, arg: &str) -> Result<Target> 
     });
     let primary_mount = fss
         .iter()
-        .find(|f| cfg.primary_uuid.matches(&f.id))
+        .find(|f| platform::id_matches(&cfg.primary_uuid, &f.id))
         .and_then(|f| f.mount.clone())
         .or_else(|| platform::is_mounted(&paths.mnt).then(|| paths.mnt.clone()));
     resolve_target(arg, &fss, &cfg.primary_uuid, primary_mount.as_deref())

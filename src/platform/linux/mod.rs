@@ -7,9 +7,10 @@ mod udisks;
 
 pub(crate) use blockdev::{disk_ident, host_disks};
 pub(crate) use fs::{
-    block_size, disk_free, drop_cache, exchange, fs_type, is_mounted, link_self, open_beneath,
-    open_regular, open_rw_regular, private_dir_all, private_dir_new, private_file,
+    block_size, disk_free, drop_cache, exchange, fs_type, id_matches, is_mounted, link_self,
+    open_beneath, open_regular, open_rw_regular, private_dir_all, private_dir_new, private_file,
     private_file_new, remove_beneath, restrict_dir, set_mode, symlink, sync_dir, sync_fs,
+    sync_paths,
 };
 pub(crate) use notify::notify;
 pub(crate) use signal::on_stop;
@@ -41,6 +42,15 @@ pub(crate) fn open_path(path: &Path) -> Result<()> {
         bail!("xdg-open: {status}");
     }
     Ok(())
+}
+
+/// Task Scheduler entries are Windows only; on Linux `install.sh` installs the binary and the
+/// systemd units (design §3.1, `install_schedule`).
+pub(crate) fn install(_uninstall: bool) -> Result<()> {
+    bail!(
+        "on Linux, install.sh installs preserver and its systemd units: ./install.sh in a \
+         checkout, ./install.sh RELEASE_DIR for a release, ./install.sh --uninstall to remove them"
+    )
 }
 
 pub(crate) const SSH: &str = "/usr/bin/ssh";

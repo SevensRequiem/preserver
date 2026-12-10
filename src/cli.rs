@@ -153,8 +153,12 @@ pub enum Command {
     Tray,
     /// Run the background service: the queue, config.toml schedules and copy rules, woken by drive events
     Daemon,
-    /// Install scheduled tasks (Windows)
-    Install,
+    /// Register the tray and daemon logon tasks (Windows; on Linux install.sh does it)
+    Install {
+        /// Remove the tasks instead
+        #[arg(long)]
+        uninstall: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -206,7 +210,8 @@ fn drives(paths: &Paths, cfg: &Config) -> Result<()> {
     let filesystems = platform::list_filesystems().context("udisks2")?;
     println!("filesystems udisks2 sees (removable, primary or registered):");
     for f in filesystems {
-        let known = cfg.primary_uuid.matches(&f.id) || registered.iter().any(|d| d.id == f.id);
+        let known = platform::id_matches(&cfg.primary_uuid, &f.id)
+            || registered.iter().any(|d| d.id == f.id);
         if !f.removable && !known {
             continue;
         }
@@ -346,6 +351,6 @@ pub fn run(cli: Cli) -> Result<()> {
             write_iso::cli(&paths, &cfg, &iso, drive.as_deref())
         }
         Command::Verify { .. } => bail!("not implemented yet (phase 4)"),
-        Command::Install => bail!("not implemented yet (phase 5)"),
+        Command::Install { uninstall } => platform::install(uninstall),
     }
 }

@@ -54,8 +54,12 @@ zbus = { version = "=5.19.0", default-features = false, features = ["async-io", 
 # dlopen libwayland at run time, so preserver-gui NEEDs no libwayland-client
 winit = { version = "=0.30.13", default-features = false, features = ["wayland-dlopen"], optional = true }
 
+[target.'cfg(windows)'.dependencies]
+# volumes, serials, free space and flushes (design §1); already in the lock through several crates
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+
 [features]
-gui = ["dep:eframe", "dep:winit"]
+gui =["dep:eframe", "dep:winit"]
 
 [[bin]]
 name = "preserver"

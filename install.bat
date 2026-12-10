@@ -4,7 +4,7 @@ rem Installs preserver, preserver-gui and the Task Scheduler tasks. See CLAUDE.m
 rem   install.bat [RELEASE_DIR]   preserver-TARGET.exe (and preserver-gui-TARGET.exe) and SHA256SUMS from a release, or build this checkout
 rem   install.bat /rollback       swap back to the previous binaries
 rem   install.bat /uninstall      remove the binaries, the Start Menu shortcut and the tasks (data and keys stay)
-rem The binary's own "install" subcommand is not implemented yet (phase 5), so the tasks are made here.
+rem The tasks themselves come from the installed binary: "preserver install [--uninstall]".
 
 set "BIN=%LOCALAPPDATA%\preserver\bin"
 set "EXE=%BIN%\preserver.exe"
@@ -67,20 +67,9 @@ rem /rollback undoes the last install, so a .prev it did not write (an older ins
 if defined PLACED_EXE if not defined PLACED_GUI del /f /q "%GPREV%" 2>nul
 if defined PLACED_GUI if not defined PLACED_EXE del /f /q "%PREV%" 2>nul
 
-chcp 65001 >nul
-call :tasklogon "%WORK%\tray.xml" tray
-call :tasklogon "%WORK%\daemon.xml" daemon
-schtasks /Create /TN "\preserver\tray" /XML "%WORK%\tray.xml" /F >nul || goto fail
-schtasks /Create /TN "\preserver\daemon" /XML "%WORK%\daemon.xml" /F >nul || goto fail
-rem The daemon runs these jobs now, on the times under [schedule] in config.toml.
-for %%t in (local public) do (
-  schtasks /End /TN "\preserver\%%t" >nul 2>&1
-  schtasks /Delete /TN "\preserver\%%t" /F >nul 2>&1
-)
-schtasks /Run /TN "\preserver\tray" >nul 2>&1
-schtasks /Run /TN "\preserver\daemon" >nul 2>&1
 rmdir /s /q "%WORK%"
-echo install.bat: tasks \preserver\tray and \preserver\daemon (at logon) are registered; backups run on the times under [schedule] in config.toml
+rem Registers \preserver\tray and \preserver\daemon, deletes the retired \preserver\{local,public}, starts both.
+"%EXE%" install || exit /b 1
 exit /b 0
 
 :rollback
@@ -103,11 +92,19 @@ echo install.bat: rolled back what the last install replaced: preserver and/or p
 exit /b 0
 
 :uninstall
-for %%t in (tray daemon local public) do (
+rem The binary removes the tasks. When it is gone, or fails (a build older than "install
+rem --uninstall", e.g. after /rollback), they are removed here; either way each is checked after.
+set "UNINSTALLED="
+if exist "%EXE%" "%EXE%" install --uninstall >nul 2>&1 && set "UNINSTALLED=1"
+if not defined UNINSTALLED for %%t in (tray daemon local public) do (
   schtasks /End /TN "\preserver\%%t" >nul 2>&1
   schtasks /Delete /TN "\preserver\%%t" /F >nul 2>&1
 )
+set "LEFT="
+for %%t in (tray daemon local public) do schtasks /Query /TN "\preserver\%%t" >nul 2>&1 && (echo install.bat: task \preserver\%%t is still registered: delete it in Task Scheduler 1>&2 & set "LEFT=1")
 del /f /q "%EXE%" "%PREV%" "%GUI%" "%GPREV%" "%LNK%" 2>nul
+for %%f in ("%EXE%" "%PREV%" "%GUI%" "%GPREV%") do if exist %%f (echo install.bat: could not delete %%f: is it still running? 1>&2 & set "LEFT=1")
+if defined LEFT exit /b 1
 echo install.bat: removed the binaries, their previous versions, the Start Menu shortcut and the tasks; config, keys, state and backups are untouched
 exit /b 0
 
@@ -157,35 +154,5 @@ exit /b 0
 set "%~2="
 for /f "skip=1 tokens=* delims=" %%h in ('certutil -hashfile %1 SHA256') do if not defined %~2 set "%~2=%%h"
 call set "%~2=%%%~2: =%%"
-exit /b 0
-
-:xmlhead
->%1 echo ^<?xml version="1.0" encoding="UTF-8"?^>
->>%1 echo ^<Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"^>
->>%1 echo   ^<Triggers^>
-exit /b 0
-
-:xmltail
->>%1 echo   ^</Triggers^>
->>%1 echo   ^<Principals^>^<Principal id="Author"^>^<UserId^>%USERDOMAIN%\%USERNAME%^</UserId^>^<LogonType^>InteractiveToken^</LogonType^>^<RunLevel^>LeastPrivilege^</RunLevel^>^</Principal^>^</Principals^>
->>%1 echo   ^<Settings^>
->>%1 echo     ^<MultipleInstancesPolicy^>IgnoreNew^</MultipleInstancesPolicy^>
->>%1 echo     ^<DisallowStartIfOnBatteries^>false^</DisallowStartIfOnBatteries^>
->>%1 echo     ^<StopIfGoingOnBatteries^>false^</StopIfGoingOnBatteries^>
->>%1 echo     ^<StartWhenAvailable^>true^</StartWhenAvailable^>
->>%1 echo     ^<Enabled^>%~2^</Enabled^>
->>%1 echo     ^<ExecutionTimeLimit^>PT0S^</ExecutionTimeLimit^>
->>%1 echo     ^<Priority^>%~3^</Priority^>
->>%1 echo   ^</Settings^>
->>%1 echo   ^<Actions Context="Author"^>
->>%1 echo     ^<Exec^>^<Command^>%EXE%^</Command^>^<Arguments^>%~4^</Arguments^>^</Exec^>
->>%1 echo   ^</Actions^>
->>%1 echo ^</Task^>
-exit /b 0
-
-:tasklogon
-call :xmlhead %1
->>%1 echo     ^<LogonTrigger^>^<Enabled^>true^</Enabled^>^<UserId^>%USERDOMAIN%\%USERNAME%^</UserId^>^</LogonTrigger^>
-call :xmltail %1 true 7 %2
 exit /b 0
 

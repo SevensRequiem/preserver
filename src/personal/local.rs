@@ -464,6 +464,10 @@ fn next_differential(dir: &Path) -> Result<u32> {
     Ok(next)
 }
 
+fn month_dir(paths: &Paths, folder: &LocalFolder, month: &str) -> PathBuf {
+    paths.local_dest().join(&folder.name).join(month)
+}
+
 /// A level 0 is taken each month; every later run that month is a differential against it.
 fn backup_folder(
     paths: &Paths,
@@ -472,7 +476,7 @@ fn backup_folder(
     now: &jiff::Zoned,
 ) -> Result<()> {
     let month = now.strftime("%Y-%m").to_string();
-    let dir = paths.local_dest().join(&folder.name).join(&month);
+    let dir = month_dir(paths, folder, &month);
     let state = paths.local_state.join(&folder.name);
     platform::private_dir_all(&dir)?;
     platform::private_dir_all(&state)?;
@@ -540,6 +544,8 @@ fn backup_all(
 ) -> Result<()> {
     let mut failed = Vec::new();
     let mut stopped = false;
+    let mut made = Vec::new();
+    let month = now.strftime("%Y-%m").to_string();
     for (n, folder) in folders.iter().enumerate() {
         if (hooks.stop)() {
             stopped = true;
@@ -550,10 +556,18 @@ fn backup_all(
             tracing::error!(folder = folder.name, "local backup: {e:#}");
             failed.push(folder.name.as_str());
         }
+        let dir = month_dir(paths, folder, &month);
+        if dir.is_dir() {
+            made.push(dir);
+        }
     }
-    let dest = paths.local_dest();
-    platform::private_dir_all(&dest)?;
-    platform::sync_fs(&dest).context("sync")?;
+    // Each archive and its rename were flushed by `publish`; what is left is the month
+    // directories and every directory above them that may have gained one, never the archives
+    // of earlier months.
+    if !made.is_empty() {
+        let changed = platform::with_parents(&paths.mnt, made.iter().map(PathBuf::as_path));
+        platform::sync_paths(&paths.mnt, &changed).context("sync")?;
+    }
     if stopped {
         return Err(Stopped.into());
     }
