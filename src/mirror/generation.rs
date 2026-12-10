@@ -2003,7 +2003,12 @@ mod tests {
         fs::create_dir_all(outside).unwrap();
         fs::create_dir_all(book(tree)).unwrap();
         put_file(tree, "dists", b"a stray file where a directory goes");
-        platform::symlink(outside, &tree.join("links")).unwrap();
+        // A directory link, which Windows makes with its own call (and an admin's or
+        // developer-mode right, which CI runners have); `platform::symlink` is unix only.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside, tree.join("links")).unwrap();
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(outside, tree.join("links")).unwrap();
         let meta = stage_dir(tree, NEW).join("meta");
         put_file(&meta, "dists/trixie/InRelease", b"rel");
         put_file(&meta, "links/idx", b"idx");
@@ -2154,10 +2159,11 @@ mod tests {
                 vec![e("aux", 1), e("nul.txt", 1), e("A", 1), e("a", 1)],
                 Some("2 file(s) with a name Windows refuses, 1 file(s)"),
             ),
+            // On a Windows host its name rules hold on every filesystem.
             (
                 "other",
                 vec![e("aux", 4 << 30), e("A", 1), e("a", 1), e("x.", 1)],
-                None,
+                cfg!(windows).then_some("2 file(s) with a name Windows refuses, 1 file(s)"),
             ),
         ];
         for (fs, entries, want) in cases {

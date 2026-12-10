@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -135,8 +135,20 @@ impl Drop for Active<'_> {
     }
 }
 
+/// Ends a complete reply: FIN after the last byte, then read until the client closes. A socket
+/// closed while the client is still reading can be answered with a reset, and on Windows a
+/// reset throws away whatever the client had not read yet, so the body arrives cut short.
+/// The bound only covers a client that never closes.
+fn close(sock: &TcpStream) {
+    let _ = sock.shutdown(Shutdown::Write);
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = std::io::copy(&mut &*sock, &mut std::io::sink());
+}
+
 fn serve(mut sock: TcpStream, behaviour: &Mutex<Behaviour>, counts: &Stats) {
-    let mut reader = BufReader::new(sock.try_clone().unwrap());
+    // A reader over the one socket, not a `try_clone`: on Windows a clone is a second
+    // descriptor (WSADuplicateSocket), and the connection's end then waits on both.
+    let mut reader = BufReader::new(&sock);
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() {
         return;
@@ -180,7 +192,9 @@ fn serve(mut sock: TcpStream, behaviour: &Mutex<Behaviour>, counts: &Stats) {
         let head = format!(
             "HTTP/1.1 {status} Reply\r\n{lines}Content-Length: 0\r\nConnection: close\r\n\r\n"
         );
-        let _ = sock.write_all(head.as_bytes());
+        if sock.write_all(head.as_bytes()).is_ok() {
+            close(&sock);
+        }
         return;
     }
     if let Some(to) = to {
@@ -188,7 +202,9 @@ fn serve(mut sock: TcpStream, behaviour: &Mutex<Behaviour>, counts: &Stats) {
         let head = format!(
             "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
-        let _ = sock.write_all(head.as_bytes());
+        if sock.write_all(head.as_bytes()).is_ok() {
+            close(&sock);
+        }
         return;
     }
     let now = counts.active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -305,9 +321,25 @@ fn respond(
         "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\nAccept-Ranges: bytes\r\n{head}{etag}\r\n",
         data.len()
     );
-    if sock.write_all(reply.as_bytes()).is_err() || is_head {
+    if sock.write_all(reply.as_bytes()).is_err() {
         return;
     }
+    if is_head {
+        close(&sock);
+    } else {
+        send(&mut sock, &data, die_at, pace, active, counts);
+    }
+}
+
+/// Writes the body in 16 KiB chunks; at `die_at` it stops there and cuts the connection.
+fn send(
+    sock: &mut TcpStream,
+    data: &[u8],
+    die_at: Option<u64>,
+    pace: Duration,
+    active: Active<'_>,
+    counts: &Stats,
+) {
     let mut sent = 0u64;
     let mut active = Some(active);
     let last = data.len().div_ceil(16 << 10).saturating_sub(1);
@@ -337,6 +369,8 @@ fn respond(
         }
     }
     if die_at.is_some() {
-        let _ = sock.shutdown(std::net::Shutdown::Both);
+        let _ = sock.shutdown(Shutdown::Both);
+    } else {
+        close(sock);
     }
 }

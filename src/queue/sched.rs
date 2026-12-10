@@ -947,6 +947,7 @@ mod tests {
             let srv = Server::start("127.0.0.1", Behaviour::new(data.clone()));
             let store = Store::new(tmp.path().join("queue"));
             let mnt = tmp.path().join("mnt");
+            let pulled = tmp.path().join("pulled");
             Self {
                 tmp,
                 srv,
@@ -954,7 +955,7 @@ mod tests {
                 store,
                 dl: dl(rate),
                 drive: Box::new(move |_| {
-                    if mnt.exists() {
+                    if mnt.exists() && !pulled.exists() {
                         DriveAt::Mounted(mnt.clone())
                     } else {
                         DriveAt::Absent
@@ -993,15 +994,30 @@ mod tests {
         }
 
         fn run_with(&self, pass: Pass) {
-            let mnt = self.mnt();
-            let drive = |_: &DriveId| {
-                if mnt.exists() {
-                    DriveAt::Mounted(mnt.clone())
-                } else {
-                    DriveAt::Absent
-                }
-            };
-            self.run_on(pass, &drive);
+            self.run_on(pass, &*self.drive);
+        }
+
+        /// Pulls the drive out from under a running download: the drive reads as absent and
+        /// the next sidecar write fails, as an unplugged drive's writes do. Not a rename of
+        /// the mount: Windows refuses to rename a directory with open files in it.
+        fn unplug(&self) {
+            std::fs::write(self.tmp.path().join("pulled"), "").unwrap();
+            let block = self.block();
+            std::fs::create_dir(&block).unwrap();
+            std::fs::write(block.join("x"), "").unwrap();
+        }
+
+        fn replug(&self) {
+            std::fs::remove_dir_all(self.block()).unwrap();
+            std::fs::remove_file(self.tmp.path().join("pulled")).unwrap();
+        }
+
+        /// A non-empty directory at the sidecar's tmp name, which no removal of a file gets
+        /// past.
+        fn block(&self) -> PathBuf {
+            let mut p = self.fetch(&self.mnt()).sidecar().into_os_string();
+            p.push(".tmp");
+            p.into()
         }
 
         fn run_on(&self, pass: Pass, drive: &(dyn Fn(&DriveId) -> DriveAt + Sync)) {
@@ -1159,18 +1175,20 @@ mod tests {
     fn unplugged_drive_blocks_without_counting_an_attempt() {
         let r = Rig::new(6 * CP, 2 << 20);
         let job = r.job();
-        let gone = r.tmp.path().join("gone");
-        r.run_until(3 * CP / 2, || std::fs::rename(r.mnt(), &gone).unwrap());
+        r.run_until(3 * CP / 2, || r.unplug());
         let j = r.store.job(&job.id).unwrap();
         assert_eq!(j.state, JobState::Blocked(BlockReason::DriveAbsent));
         assert_eq!(j.attempts, 0);
 
         // Replugged: the next run picks the job up and resumes from the drive's sidecar.
-        std::fs::rename(&gone, r.mnt()).unwrap();
+        r.replug();
+        r.srv.clear_log();
         r.run();
         let j = r.store.job(&job.id).unwrap();
         assert_eq!(j.state, JobState::Done, "{:?}", j.error);
         assert_eq!(std::fs::read(r.dest()).unwrap(), r.data);
+        let hits = r.srv.hits();
+        assert!(hits.iter().all(|h| h.range.is_some()), "{hits:?}");
     }
 
     #[test]

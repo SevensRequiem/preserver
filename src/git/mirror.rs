@@ -750,7 +750,9 @@ mod tests {
         while let Some(d) = todo.pop() {
             for e in std::fs::read_dir(&d).unwrap() {
                 let e = e.unwrap();
-                let m = e.metadata().unwrap();
+                // Not `DirEntry::metadata`: on Windows that is the parent's index entry, which
+                // NTFS updates lazily, so a directory's time can catch up between snapshots.
+                let m = std::fs::symlink_metadata(e.path()).unwrap();
                 out.push((e.path(), m.modified().unwrap(), Vec::new()));
                 if m.is_dir() {
                     todo.push(e.path());

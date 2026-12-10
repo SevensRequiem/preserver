@@ -331,11 +331,17 @@ mod tests {
                 std::fs::create_dir_all(&dir).unwrap();
                 std::fs::write(dir.join("f.txt"), name).unwrap();
             }
+            // Quoted by toml: a Windows path's backslashes are escapes in a TOML basic string.
+            let path = |name: &str| {
+                let p = tmp.path().join("data").join(name);
+                toml::Value::String(p.display().to_string()).to_string()
+            };
             let cfg = format!(
                 "owners = [\"o\"]\nprimary_uuid = \"{DRIVE}\"\n\
-                 [[local]]\nname = \"a\"\npath = \"{0}/data/a\"\n\
-                 [[local]]\nname = \"b\"\npath = \"{0}/data/b\"\n",
-                tmp.path().display()
+                 [[local]]\nname = \"a\"\npath = {}\n\
+                 [[local]]\nname = \"b\"\npath = {}\n",
+                path("a"),
+                path("b")
             );
             platform::write_private(&paths.cfg.join("config.toml"), cfg.as_bytes()).unwrap();
             let recipient = age::x25519::Identity::generate().to_public().to_string();

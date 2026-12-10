@@ -296,6 +296,7 @@ pub(crate) fn save(
 mod tests {
     use super::*;
 
+    // UNC-shaped folder paths are absolute on Windows too, where `/home/u/docs` is not.
     const SAMPLE: &str = "\
 # preserver settings
 owners = [
@@ -308,17 +309,17 @@ reserve_percent = 20 # keep room
 # folders to archive
 [[local]]
 name = \"docs\"
-path = \"/home/u/docs\" # the important one
+path = \"//nas/u/docs\" # the important one
 
 # second folder
 [[local]]
 name = \"pics\"
-path = \"/home/u/pics\"
+path = \"//nas/u/pics\"
 
 # third
 [[local]]
 name = \"code\"
-path = \"/home/u/code\"
+path = \"//nas/u/code\"
 ";
 
     fn s(v: &str) -> Value {
@@ -363,27 +364,27 @@ path = \"/home/u/code\"
             ),
             (
                 "folder path keeps its comment",
-                Edit::Set(Place::Local(0, "path"), s("/srv/docs")),
-                SAMPLE.replace("\"/home/u/docs\" # the", "\"/srv/docs\" # the"),
+                Edit::Set(Place::Local(0, "path"), s("//nas/srv/docs")),
+                SAMPLE.replace("\"//nas/u/docs\" # the", "\"//nas/srv/docs\" # the"),
             ),
             (
                 "origin is added to its own block",
                 Edit::Set(Place::Local(1, "origin"), s("google")),
                 SAMPLE.replace(
-                    "path = \"/home/u/pics\"\n",
-                    "path = \"/home/u/pics\"\norigin = \"google\"\n",
+                    "path = \"//nas/u/pics\"\n",
+                    "path = \"//nas/u/pics\"\norigin = \"google\"\n",
                 ),
             ),
             (
                 "add a folder",
-                Edit::AddLocal(folder("music", "/m")),
-                format!("{SAMPLE}\n[[local]]\nname = \"music\"\npath = \"/m\"\n"),
+                Edit::AddLocal(folder("music", "//nas/m")),
+                format!("{SAMPLE}\n[[local]]\nname = \"music\"\npath = \"//nas/m\"\n"),
             ),
             (
                 "remove the first folder, the next one's comment stays",
                 Edit::RemoveLocal(0),
                 SAMPLE.replace(
-                    "[[local]]\nname = \"docs\"\npath = \"/home/u/docs\" # the important one\n\n",
+                    "[[local]]\nname = \"docs\"\npath = \"//nas/u/docs\" # the important one\n\n",
                     "",
                 ),
             ),
@@ -391,14 +392,14 @@ path = \"/home/u/code\"
                 "remove the middle folder",
                 Edit::RemoveLocal(1),
                 SAMPLE.replace(
-                    "[[local]]\nname = \"pics\"\npath = \"/home/u/pics\"\n\n",
+                    "[[local]]\nname = \"pics\"\npath = \"//nas/u/pics\"\n\n",
                     "",
                 ),
             ),
             (
                 "remove the last folder",
                 Edit::RemoveLocal(2),
-                SAMPLE.replace("[[local]]\nname = \"code\"\npath = \"/home/u/code\"\n", ""),
+                SAMPLE.replace("[[local]]\nname = \"code\"\npath = \"//nas/u/code\"\n", ""),
             ),
             (
                 "unset a key that is not there changes nothing",
@@ -452,7 +453,7 @@ path = \"/home/u/code\"
             (
                 "duplicate folder name",
                 SAMPLE.into(),
-                Edit::AddLocal(folder("docs", "/x")),
+                Edit::AddLocal(folder("docs", "//nas/x")),
             ),
             (
                 "bad schedule",
@@ -496,7 +497,6 @@ path = \"/home/u/code\"
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn bandwidth_windows_set_and_unset() {
         let multi = "bandwidth_windows = [\n  {from = \"08:00\", to = \"09:00\", mbit = 1}, # day\n  {from = \"22:00\", to = \"07:00\", mbit = 0},\n] # tail\n";

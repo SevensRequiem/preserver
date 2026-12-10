@@ -822,6 +822,22 @@ mod tests {
         assert!(accept(&ml, junk, None, None).is_err());
     }
 
+    #[test]
+    fn primary_trailing_dots() {
+        let xml = |href: &str| {
+            format!(
+                "<metadata><package type=\"rpm\"><checksum type=\"sha256\" pkgid=\"YES\">{}</checksum><size package=\"1\"/><location href=\"{href}\"/></package></metadata>",
+                "0".repeat(64)
+            )
+        };
+        // The proptest's name `a/b.` becomes `b..rpm`: the dot is not at the end of a component.
+        assert!(primary(xml("Packages/a/b..rpm").as_bytes()).is_ok());
+        assert_eq!(
+            primary(xml("Packages/a./b.rpm").as_bytes()).is_ok(),
+            !cfg!(windows)
+        );
+    }
+
     proptest::proptest! {
            #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
 
@@ -845,6 +861,17 @@ mod tests {
                    ).unwrap();
                }
                xml += "</metadata>";
+               // Win32 strips a trailing dot, so `valid_path` refuses such a component there. The
+               // check runs on the href as built: `.rpm` follows the last segment, so only a
+               // directory component can end in a dot.
+               if cfg!(windows)
+                   && rows.iter().any(|(n, ..)| {
+                       format!("Packages/{n}.rpm").split('/').any(|c| c.ends_with('.'))
+                   })
+               {
+                   proptest::prop_assert!(primary(xml.as_bytes()).is_err());
+                   return Ok(());
+               }
                let want: Vec<Entry> = rows
                    .into_iter()
                    .map(|(n, size, sum)| Entry {

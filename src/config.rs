@@ -365,13 +365,15 @@ mod tests {
     use crate::testutil::TempDir;
 
     const UUID: &str = "primary_uuid = \"0123abcd-2d54\"\n";
+    // Folder paths are UNC-shaped (`//nas/x`), absolute on unix and Windows alike: on Windows a
+    // plain `/x` has no drive and so is relative.
 
     #[test]
     fn accepts_a_full_config() {
         let c = Config::parse(
             "owners = [\"a-b\", \"X9\"]\nprimary_uuid = \"0123ABCD-0000-4000-8000-0123456789ab\"\n\
              transport = \"https\"\nbandwidth_mbit = 0\nreserve_percent = 90\n\
-             [[local]]\nname = \"docs.v2_x-1\"\npath = \"/x\"\norigin = \"google\"\n",
+             [[local]]\nname = \"docs.v2_x-1\"\npath = \"//nas/x\"\norigin = \"google\"\n",
         )
         .unwrap();
         assert_eq!(c.owners, ["a-b", "X9"]);
@@ -525,15 +527,15 @@ mod tests {
             ),
             (
                 "folder traversal",
-                format!("owners = []\n{UUID}[[local]]\nname = \"../x\"\npath = \"/x\"\n"),
+                format!("owners = []\n{UUID}[[local]]\nname = \"../x\"\npath = \"//nas/x\"\n"),
             ),
             (
                 "folder dot-dot",
-                format!("owners = []\n{UUID}[[local]]\nname = \"..\"\npath = \"/x\"\n"),
+                format!("owners = []\n{UUID}[[local]]\nname = \"..\"\npath = \"//nas/x\"\n"),
             ),
             (
                 "folder empty name",
-                format!("owners = []\n{UUID}[[local]]\nname = \"\"\npath = \"/x\"\n"),
+                format!("owners = []\n{UUID}[[local]]\nname = \"\"\npath = \"//nas/x\"\n"),
             ),
             (
                 "folder relative path",
@@ -542,13 +544,13 @@ mod tests {
             (
                 "folder origin with a space",
                 format!(
-                    "owners = []\n{UUID}[[local]]\nname = \"x\"\npath = \"/a\"\norigin = \"a b\"\n"
+                    "owners = []\n{UUID}[[local]]\nname = \"x\"\npath = \"//nas/a\"\norigin = \"a b\"\n"
                 ),
             ),
             (
                 "folder duplicate",
                 format!(
-                    "owners = []\n{UUID}[[local]]\nname = \"x\"\npath = \"/a\"\n[[local]]\nname = \"x\"\npath = \"/b\"\n"
+                    "owners = []\n{UUID}[[local]]\nname = \"x\"\npath = \"//nas/a\"\n[[local]]\nname = \"x\"\npath = \"//nas/b\"\n"
                 ),
             ),
         ];
@@ -560,7 +562,7 @@ mod tests {
     #[test]
     fn transport_edit_keeps_everything_else() {
         let full = format!(
-            "# header comment\nowners = [\"a\"] # mine\n{UUID}\n# how to reach GitHub\n  transport = 'ssh'   # was ssh\nbandwidth_mbit = 5\n\n# folders\n[[local]]\nname = \"x\"\npath = \"/x\"\n"
+            "# header comment\nowners = [\"a\"] # mine\n{UUID}\n# how to reach GitHub\n  transport = 'ssh'   # was ssh\nbandwidth_mbit = 5\n\n# folders\n[[local]]\nname = \"x\"\npath = \"//nas/x\"\n"
         );
         let cases = [
             (
@@ -574,10 +576,10 @@ mod tests {
             (
                 "inserts after the last top-level key",
                 format!(
-                    "owners = [\"a\"]\n{UUID}\n# folders\n[[local]]\nname = \"x\"\npath = \"/x\"\n"
+                    "owners = [\"a\"]\n{UUID}\n# folders\n[[local]]\nname = \"x\"\npath = \"//nas/x\"\n"
                 ),
                 format!(
-                    "owners = [\"a\"]\n{UUID}transport = \"https\"\n\n# folders\n[[local]]\nname = \"x\"\npath = \"/x\"\n"
+                    "owners = [\"a\"]\n{UUID}transport = \"https\"\n\n# folders\n[[local]]\nname = \"x\"\npath = \"//nas/x\"\n"
                 ),
             ),
             (

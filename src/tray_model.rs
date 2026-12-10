@@ -1080,9 +1080,18 @@ mod tests {
             Command::CopyRule("abc".into()).args(),
             ["copy", "--rule", "abc", "--foreground"]
         );
+        // Windows executables carry `.exe`, the GUI's included.
+        let (exe, gui) = if cfg!(windows) {
+            (r"C:\u\bin\preserver.exe", r"C:\u\bin\preserver-gui.exe")
+        } else {
+            (
+                "/home/u/.local/bin/preserver",
+                "/home/u/.local/bin/preserver-gui",
+            )
+        };
         assert_eq!(
-            gui_path(std::path::Path::new("/home/u/.local/bin/preserver")),
-            std::path::Path::new("/home/u/.local/bin/preserver-gui")
+            gui_path(std::path::Path::new(exe)),
+            std::path::Path::new(gui)
         );
     }
 
