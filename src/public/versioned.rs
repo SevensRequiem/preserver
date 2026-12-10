@@ -5,7 +5,7 @@
 //! the others) is linked from there and read back before it counts, and a partial download in
 //! an older stage moves into the new one when it was fetched against the same hash.
 
-use crate::catalog::{Kind, Set, Source};
+use crate::catalog::{Kind, Resolve, Set, Source};
 use crate::copy::exec::plain_file;
 use crate::mirror::generation::valid_path;
 use crate::net::download::{Expect, Fetch, part_expect};
@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -554,6 +554,64 @@ fn fill_sums(stage: &Path, known: &HashMap<String, String>, sf: &mut SetFile) ->
 }
 
 impl Staged {
+    /// What each crawled source's tree did since the newest version: files it gained or lost,
+    /// pages whose bytes changed. Pages are taken as served and new files on first use, so
+    /// this is the only sign of an upstream that edits a page to link a new file in place of
+    /// an old one. A source the newest version lacks is new, not changed.
+    fn crawl_changes(
+        &self,
+        version: &str,
+        now: &[PlanEntry],
+        sums: &HashMap<String, String>,
+    ) -> Option<String> {
+        let prior = self.dir.join(version_dirs(&self.dir).first()?);
+        let (was, was_sums) = (
+            read_set_file(&prior.join("SET.toml")).entries,
+            read_sums(&prior.join("SHA256SUMS")),
+        );
+        let mut out = Vec::new();
+        for src in self
+            .sources
+            .iter()
+            .filter(|s| s.resolve == Some(Resolve::Crawl))
+        {
+            let names = |es: &[PlanEntry]| -> BTreeSet<String> {
+                es.iter()
+                    .filter(|e| e.source == src.name)
+                    .map(|e| e.name.clone())
+                    .collect()
+            };
+            let (old, new) = (names(&was), names(now));
+            if old.is_empty() {
+                continue;
+            }
+            let rel = |n: &String| format!("{}/{n}", src.name);
+            let edited = old
+                .intersection(&new)
+                .filter(|n| was_sums.get(&rel(n)) != sums.get(&rel(n)));
+            let parts: Vec<String> = [
+                ("added", new.difference(&old).cloned().collect::<Vec<_>>()),
+                ("removed", old.difference(&new).cloned().collect()),
+                ("edited", edited.cloned().collect()),
+            ]
+            .into_iter()
+            .filter(|(_, names)| !names.is_empty())
+            .map(|(what, names)| format!("{what} {}", names.join(", ")))
+            .collect();
+            if !parts.is_empty() {
+                out.push(format!("{}: {}", src.name, parts.join("; ")));
+            }
+        }
+        (!out.is_empty()).then(|| {
+            format!(
+                "{} {version}: {}. Pages are taken as served and new files on first use; the \
+                 older versions keep the previous tree until they are pruned.",
+                self.set.name,
+                out.join("; ")
+            )
+        })
+    }
+
     /// Only the plan's files and their side files go public: a crash can leave download
     /// bookkeeping, or an earlier attempt's SET.toml and SHA256SUMS, in the stage.
     fn drop_strays(&self) -> Result<()> {
@@ -670,6 +728,7 @@ impl Staged {
                     .unwrap_or_default(),
             });
         }
+        let changed = self.crawl_changes(&version, &entries, &known);
         sf.entries = entries;
         self.drop_strays()?;
         fill_sums(&self.stage, &known, &mut sf)?;
@@ -679,6 +738,14 @@ impl Staged {
         let dest = self.dir.join(&version);
         std::fs::rename(&self.stage, &dest).with_context(|| dest.display().to_string())?;
         platform::sync_dir(&self.dir)?;
+        if let Some(msg) = changed {
+            tracing::warn!("{msg}");
+            (verifier.note)(
+                false,
+                "Crawled pages changed upstream",
+                &super::trunc(&msg, 600),
+            );
+        }
         for old in version_dirs(&self.dir).into_iter().skip(self.set.keep) {
             if let Err(e) = std::fs::remove_dir_all(self.dir.join(&old)) {
                 tracing::warn!("prune {} {old}: {e}", self.set.name);

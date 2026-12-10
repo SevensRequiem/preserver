@@ -102,6 +102,7 @@ impl Env {
                 gh_api: &gh_api,
                 hf_base: "",
                 plain_http: true,
+                stop: &never,
             },
             verifier: Verifier {
                 keys: &[("test", &ring)],
@@ -127,7 +128,7 @@ impl Env {
             Worker {
                 store: &self.store,
                 dl: &self.dl,
-                plan: &|job, root, ok| p.plan(job, root, ok),
+                plan: &|job, root, ok, stop| p.plan(job, root, ok, stop),
                 settle: &|job, root, ok| p.settle(job, root, ok),
                 drive: &|_| DriveAt::Mounted(self.paths.mnt.clone()),
                 limit: &|| {},
@@ -145,7 +146,7 @@ impl Env {
             Worker {
                 store: &self.store,
                 dl: &self.dl,
-                plan: &|job, root, ok| p.plan(job, root, ok),
+                plan: &|job, root, ok, stop| p.plan(job, root, ok, stop),
                 settle: &|job, root, ok| p.settle(job, root, ok),
                 drive: &|_| DriveAt::Mounted(self.paths.mnt.clone()),
                 limit: &|| {},
@@ -515,6 +516,79 @@ fn unsigned_file_that_changes_under_the_same_version_is_refused() {
         "{}",
         notes[0]
     );
+}
+
+#[test]
+fn a_crawled_tree_that_changes_is_published_with_a_note_naming_the_change() {
+    let env = Env::new();
+    let book = Source {
+        name: "book".into(),
+        kind: Some(Kind::Http),
+        resolve: Some(Resolve::Crawl),
+        url: env.srv.url("c/index.html"),
+        depth: 1,
+        max_pages: 50,
+        max_bytes: 1 << 20,
+        license: "free".into(),
+        ..Source::default()
+    };
+    let cat = catalog(2, vec![book]);
+    env.routes(&[
+        (
+            "c/index.html",
+            b"<a href=ch1.pdf>1</a> <a href=ch2.pdf>2</a>",
+        ),
+        ("c/ch1.pdf", b"one"),
+        ("c/ch2.pdf", b"two"),
+    ]);
+    // A stop asked for while resolving is the worker's to act on, not a resolve failure.
+    env.with(&cat, (900 * GB, 1000 * GB), |p| {
+        let err = p
+            .resolve_set("job", &cat.sets[0], &env.set_dir(), &|| true)
+            .unwrap_err();
+        assert!(err.is::<Stopped>(), "{err:#}");
+    });
+    assert!(env.srv.hits().is_empty());
+
+    assert_eq!(env.sync(&cat).state, JobState::Done);
+    assert_eq!(
+        env.notes.lock().unwrap().len(),
+        0,
+        "the first tree is first use"
+    );
+
+    // Upstream swaps chapter 2 for a file of its choosing: the page is taken as served and
+    // the new file on first use, so only the note says so.
+    env.routes(&[
+        (
+            "c/index.html",
+            b"<a href=ch1.pdf>1</a> <a href=ch2-v2.pdf>2</a>",
+        ),
+        ("c/ch1.pdf", b"one"),
+        ("c/ch2-v2.pdf", b"other"),
+    ]);
+    let job = env.sync(&cat);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    let versions = version_dirs(&env.set_dir());
+    assert_eq!(versions.len(), 2, "{versions:?}");
+    let notes = env.notes.lock().unwrap().clone();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let want = format!(
+        "Crawled pages changed upstream: demo {}: book: added ch2-v2.pdf; removed ch2.pdf; \
+         edited index.html.",
+        versions[0]
+    );
+    assert!(notes[0].starts_with(&want), "{}", notes[0]);
+    assert!(
+        env.set_dir()
+            .join(&versions[1])
+            .join("book/ch2.pdf")
+            .exists()
+    );
+
+    // An unchanged tree publishes nothing and says nothing.
+    assert_eq!(env.sync(&cat).state, JobState::Done);
+    assert_eq!(env.notes.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -1369,13 +1443,13 @@ fn resolve_cached_across_replans() {
     let cat = catalog(2, vec![src]);
     env.with(&cat, (900 * GB, 1000 * GB), |p| {
         let dir = env.set_dir();
-        let first = p.resolve_set("job", &cat.sets[0], &dir).unwrap();
+        let first = p.resolve_set("job", &cat.sets[0], &dir, &never).unwrap();
         let listings = env.srv.hits().len();
         assert_eq!(listings, 2);
-        let again = p.resolve_set("job", &cat.sets[0], &dir).unwrap();
+        let again = p.resolve_set("job", &cat.sets[0], &dir, &never).unwrap();
         assert_eq!(env.srv.hits().len(), listings, "a re-plan lists nothing");
         assert_eq!(first[0].1, again[0].1);
-        p.resolve_set("other", &cat.sets[0], &dir).unwrap();
+        p.resolve_set("other", &cat.sets[0], &dir, &never).unwrap();
         assert_eq!(env.srv.hits().len(), 2 * listings, "the cache is per job");
     });
 }
@@ -1399,7 +1473,7 @@ fn resolve_cache_survives_a_stop_and_ends_with_the_job() {
     let mut job = env.store.job(&ids[0].1).unwrap();
     let dir = env.set_dir();
     env.with(&cat, (900 * GB, 1000 * GB), |p| {
-        p.resolve_set(&job.id, &cat.sets[0], &dir).unwrap();
+        p.resolve_set(&job.id, &cat.sets[0], &dir, &never).unwrap();
         let listings = env.srv.hits().len();
         for state in [
             JobState::Paused,
@@ -1408,7 +1482,7 @@ fn resolve_cache_survives_a_stop_and_ends_with_the_job() {
         ] {
             job.state = state;
             p.settle(&mut job, &env.paths.mnt, &[]);
-            p.resolve_set(&job.id, &cat.sets[0], &dir).unwrap();
+            p.resolve_set(&job.id, &cat.sets[0], &dir, &never).unwrap();
             assert_eq!(
                 env.srv.hits().len(),
                 listings,
@@ -1417,7 +1491,7 @@ fn resolve_cache_survives_a_stop_and_ends_with_the_job() {
         }
         job.state = JobState::Canceled;
         p.settle(&mut job, &env.paths.mnt, &[]);
-        p.resolve_set(&job.id, &cat.sets[0], &dir).unwrap();
+        p.resolve_set(&job.id, &cat.sets[0], &dir, &never).unwrap();
         assert_eq!(
             env.srv.hits().len(),
             2 * listings,

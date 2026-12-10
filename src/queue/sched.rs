@@ -407,7 +407,24 @@ pub(crate) enum Work<'a> {
 }
 
 pub(crate) type Run<'a> = Box<dyn FnOnce(&AtomicBool, &Arc<AtomicU64>) -> Result<()> + Send + 'a>;
-pub(crate) type Planner<'a> = dyn Fn(&Job, &Path, &[usize]) -> Result<Work<'a>> + Sync + 'a;
+/// Whether the running job should stop: paused, canceled, or outranked by a queued job.
+pub(crate) type Stop<'s> = dyn Fn() -> bool + Sync + 's;
+/// A planner that does slow work (resolving a crawl sends a request per file) asks `Stop`
+/// before each step and returns `Stopped` when it says so.
+pub(crate) type Planner<'a> =
+    dyn Fn(&Job, &Path, &[usize], &Stop<'_>) -> Result<Work<'a>> + Sync + 'a;
+
+/// A planner gave up because `Stop` asked it to; the worker turns that into the halt's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stopped;
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stopped while planning")
+    }
+}
+
+impl std::error::Error for Stopped {}
 
 impl From<Vec<Fetch>> for Work<'_> {
     fn from(fetches: Vec<Fetch>) -> Self {
@@ -471,6 +488,20 @@ impl<'a> Worker<'a> {
         matches!((self.drive)(&job.drive), DriveAt::Mounted(r) if r.exists())
     }
 
+    fn should_stop(&self, job: &Job) -> bool {
+        halt_requested(self.store, &job.id).is_some() || outranked(self.store, job)
+    }
+
+    /// The state of a job whose planner returned `Stopped`: what the controls ask, else back
+    /// in the queue behind the job that outranked it.
+    fn halted(&self, job: &Job) -> JobState {
+        match halt_requested(self.store, &job.id) {
+            Some(Halt::Cancel) => JobState::Canceled,
+            Some(Halt::Pause) => JobState::Paused,
+            Some(Halt::Yield) | None => JobState::Queued,
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one job's life: plan, batches, outcome, settle"
@@ -489,8 +520,13 @@ impl<'a> Worker<'a> {
                 return self.store.save(&mut job);
             }
         };
-        let mut work = match (self.plan)(&job, &root, &[]) {
+        let mut work = match (self.plan)(&job, &root, &[], &|| self.should_stop(&job)) {
             Ok(w) => w,
+            Err(e) if e.is::<Stopped>() => {
+                job.state = self.halted(&job);
+                (self.settle)(&mut job, &root, &[]);
+                return self.store.save(&mut job);
+            }
             Err(_) if !self.drive_ok(&job) => {
                 job.state = JobState::Blocked(BlockReason::DriveAbsent);
                 return self.store.save(&mut job);
@@ -569,8 +605,15 @@ impl<'a> Worker<'a> {
                 Some(_) => break JobState::Paused,
                 None => {}
             }
-            match (self.plan)(&job, &root, &ok) {
+            match (self.plan)(&job, &root, &ok, &|| self.should_stop(&job)) {
                 Ok(w) => work = w,
+                Err(e) if e.is::<Stopped>() => {
+                    let state = self.halted(&job);
+                    if state == JobState::Queued {
+                        job.attempts -= 1;
+                    }
+                    break state;
+                }
                 Err(_) if !self.drive_ok(&job) => {
                     job.attempts -= 1;
                     break JobState::Blocked(BlockReason::DriveAbsent);
@@ -608,7 +651,7 @@ impl<'a> Worker<'a> {
         hold: Option<&Bad>,
         record: Option<&Bad>,
     ) -> (State, Option<Halt>, u64) {
-        let stop = || halt_requested(self.store, &job.id).is_some() || outranked(self.store, job);
+        let stop = || self.should_stop(job);
         let skip = hold.map_or_else(Vec::new, |b| bad::held(b, fetches, self.dl, &stop));
         let pool = Pool::new(fetches, &skip);
         let done = AtomicU64::new(0);
@@ -962,7 +1005,8 @@ mod tests {
         }
 
         fn run_on(&self, pass: Pass, drive: &(dyn Fn(&DriveId) -> DriveAt + Sync)) {
-            let plan = |_: &Job, root: &Path, _: &[usize]| Ok(vec![self.fetch(root)].into());
+            let plan =
+                |_: &Job, root: &Path, _: &[usize], _: &Stop<'_>| Ok(vec![self.fetch(root)].into());
             Worker {
                 store: &self.store,
                 dl: &self.dl,
@@ -1061,7 +1105,7 @@ mod tests {
             .unwrap();
         let order = Mutex::new(Vec::new());
         let mnt = r.mnt();
-        let plan = |j: &Job, root: &Path, _: &[usize]| {
+        let plan = |j: &Job, root: &Path, _: &[usize], _: &Stop<'_>| {
             let JobKind::Set { set } = &j.kind else {
                 unreachable!()
             };
@@ -1293,7 +1337,7 @@ mod tests {
         let set_dir = r.mnt().join("set");
         std::fs::create_dir_all(&set_dir).unwrap();
         let wrong = Mutex::new(true);
-        let plan = |_: &Job, root: &Path, _: &[usize]| {
+        let plan = |_: &Job, root: &Path, _: &[usize], _: &Stop<'_>| {
             let mut f = r.fetch(root);
             if *wrong.lock().unwrap() {
                 f.expect = Expect::Sha256([0; 32]);
@@ -1336,7 +1380,7 @@ mod tests {
         assert!(err.contains("--recheck"), "{err}");
         assert_eq!(gets(), (0, 1));
 
-        run_plan(&r, &|_, _, _| Err(anyhow!("resolver down")));
+        run_plan(&r, &|_, _, _, _| Err(anyhow!("resolver down")));
         let j = r.store.job(&job.id).unwrap();
         assert_eq!(
             (j.state, j.known_bad),
@@ -1385,7 +1429,7 @@ mod tests {
         std::fs::create_dir_all(&set_dir).unwrap();
         let cand = r.mnt().join("cand.iso");
         let reuse = Mutex::new(None::<PathBuf>);
-        let plan = |_: &Job, root: &Path, _: &[usize]| {
+        let plan = |_: &Job, root: &Path, _: &[usize], _: &Stop<'_>| {
             let mut f = r.fetch(root);
             f.reuse.clone_from(&reuse.lock().unwrap());
             Ok(Work::Fetch(Planned {
@@ -1427,7 +1471,7 @@ mod tests {
         let job = r.job();
         let set_dir = r.mnt().join("set");
         std::fs::create_dir_all(&set_dir).unwrap();
-        let plan = |_: &Job, root: &Path, _: &[usize]| {
+        let plan = |_: &Job, root: &Path, _: &[usize], _: &Stop<'_>| {
             Ok(Work::Fetch(Planned {
                 fetches: vec![r.fetch(root)],
                 bad: Some(Bad {
@@ -1482,7 +1526,7 @@ mod tests {
         r.store
             .edit_control(Some(&job.id), |c| c.recheck = 1)
             .unwrap();
-        let plan = |_: &Job, root: &Path, ok: &[usize]| {
+        let plan = |_: &Job, root: &Path, ok: &[usize], _: &Stop<'_>| {
             if ok.is_empty() {
                 Ok(Work::Fetch(Planned {
                     fetches: vec![r.fetch(root)],
@@ -1524,7 +1568,7 @@ mod tests {
         let r = Rig::new(1000, 0);
         let job = r.job();
         let calls = Mutex::new(Vec::new());
-        let plan = |_: &Job, root: &Path, ok: &[usize]| {
+        let plan = |_: &Job, root: &Path, ok: &[usize], _: &Stop<'_>| {
             let mut c = calls.lock().unwrap();
             c.push(ok.to_vec());
             let n = c.len();
@@ -1562,7 +1606,7 @@ mod tests {
     fn an_empty_batch_that_wants_more_fails_the_job() {
         let r = Rig::new(1000, 0);
         let job = r.job();
-        run_plan(&r, &|_, _, _| {
+        run_plan(&r, &|_, _, _, _| {
             Ok(Work::Fetch(Planned {
                 more: true,
                 ..Planned::default()
@@ -1579,7 +1623,7 @@ mod tests {
         let job = r.job();
         r.srv.set(|b| b.status = Some(404));
         let calls = Mutex::new(0);
-        run_plan(&r, &|_, root, _| {
+        run_plan(&r, &|_, root, _, _| {
             *calls.lock().unwrap() += 1;
             Ok(Work::Fetch(Planned {
                 fetches: vec![r.fetch(root)],
@@ -1596,7 +1640,7 @@ mod tests {
     fn a_closure_job_ends_done_or_failed() {
         let r = Rig::new(1000, 0);
         let job = r.job();
-        run_plan(&r, &|_, _, _| {
+        run_plan(&r, &|_, _, _, _| {
             Ok(Work::Run(Box::new(|_, done| {
                 done.store(77, Ordering::Relaxed);
                 Ok(())
@@ -1606,7 +1650,7 @@ mod tests {
         assert_eq!((j.state, j.progress.bytes_done), (JobState::Done, 77));
 
         let job = r.job();
-        run_plan(&r, &|_, _, _| {
+        run_plan(&r, &|_, _, _, _| {
             Ok(Work::Run(Box::new(|_, _| Err(anyhow!("git said no")))))
         });
         let j = r.store.job(&job.id).unwrap();
@@ -1619,7 +1663,7 @@ mod tests {
         for cancel in [true, false] {
             let r = Rig::new(1000, 0);
             let job = r.job();
-            let plan = |_: &Job, _: &Path, _: &[usize]| {
+            let plan = |_: &Job, _: &Path, _: &[usize], _: &Stop<'_>| {
                 Ok(Work::Run(Box::new(
                     |stop: &AtomicBool, _: &Arc<AtomicU64>| {
                         while !stop.load(Ordering::Relaxed) {
@@ -1657,7 +1701,7 @@ mod tests {
             let r = Rig::new(3 * CP, CP);
             let job = r.job();
             let calls = AtomicUsize::new(0);
-            let plan = |_: &Job, root: &Path, _: &[usize]| {
+            let plan = |_: &Job, root: &Path, _: &[usize], _: &Stop<'_>| {
                 if closure {
                     Ok(Work::Run(Box::new(|_, _| {
                         std::thread::sleep(Duration::from_millis(3200));
@@ -1694,7 +1738,7 @@ mod tests {
         let r = Rig::new(1000, 0);
         let job = r.job();
         let gone = r.tmp.path().join("gone");
-        run_plan(&r, &|_, _, _| {
+        run_plan(&r, &|_, _, _, _| {
             Ok(Work::Run(Box::new(|_, _| {
                 std::fs::rename(r.mnt(), &gone).unwrap();
                 Err(anyhow!("write failed"))
@@ -1713,7 +1757,7 @@ mod tests {
             let r = Rig::new(1000, 0);
             let job = r.job();
             let calls = Mutex::new(0);
-            let plan = |_: &Job, root: &Path, _: &[usize]| {
+            let plan = |_: &Job, root: &Path, _: &[usize], _: &Stop<'_>| {
                 *calls.lock().unwrap() += 1;
                 r.store
                     .edit_control(Some(&job.id), |c| {
@@ -1745,7 +1789,7 @@ mod tests {
         let job = r.job();
         let gone = r.tmp.path().join("gone");
         let calls = Mutex::new(0);
-        run_plan(&r, &|_, root, _| {
+        run_plan(&r, &|_, root, _, _| {
             let mut n = calls.lock().unwrap();
             *n += 1;
             if *n == 2 {
@@ -1774,7 +1818,7 @@ mod tests {
         urgent.priority = 0;
         urgent.state = JobState::Paused;
         r.store.save(&mut urgent).unwrap();
-        let plan = |j: &Job, _: &Path, _: &[usize]| {
+        let plan = |j: &Job, _: &Path, _: &[usize], _: &Stop<'_>| {
             let first = j.id == job.id;
             let (store, urgent_id) = (&r.store, urgent.id.clone());
             Ok(Work::Run(Box::new(
@@ -1796,11 +1840,80 @@ mod tests {
     }
 
     #[test]
+    fn a_planner_stopped_mid_plan_ends_as_the_controls_say() {
+        // Outranked while planning: back in the queue without an attempt, behind the job that
+        // outranked it, which runs first. Once on the first plan, once on a re-plan.
+        for replan in [false, true] {
+            let r = Rig::new(1000, 0);
+            let job = r.job();
+            let calls = Mutex::new(Vec::new());
+            let plan = |j: &Job, root: &Path, _: &[usize], stop: &Stop<'_>| {
+                let n = {
+                    let mut c = calls.lock().unwrap();
+                    c.push(j.id.clone());
+                    c.len()
+                };
+                if replan && n == 1 {
+                    return Ok(Work::Fetch(Planned {
+                        fetches: vec![r.fetch(root)],
+                        more: true,
+                        ..Planned::default()
+                    }));
+                }
+                if n == 1 + usize::from(replan) {
+                    assert!(!stop());
+                    let mut urgent = r.job();
+                    urgent.priority = 0;
+                    r.store.save(&mut urgent).unwrap();
+                    assert!(stop());
+                    return Err(Stopped.into());
+                }
+                Ok(Vec::new().into())
+            };
+            run_plan(&r, &plan);
+            let calls = calls.into_inner().unwrap();
+            assert_eq!(calls.len(), 3 + usize::from(replan), "{calls:?}");
+            assert_ne!(calls[calls.len() - 2], job.id, "the urgent job went first");
+            let j = r.store.job(&job.id).unwrap();
+            assert_eq!(
+                (j.state, j.attempts),
+                (JobState::Done, 1),
+                "replan {replan}"
+            );
+        }
+
+        // Paused or canceled while planning.
+        for (halt, want) in [
+            (Halt::Pause, JobState::Paused),
+            (Halt::Cancel, JobState::Canceled),
+        ] {
+            let r = Rig::new(1000, 0);
+            let job = r.job();
+            let plan = |j: &Job, _: &Path, _: &[usize], stop: &Stop<'_>| {
+                r.store
+                    .edit_control(Some(&j.id), |c| match halt {
+                        Halt::Pause => c.pause = true,
+                        Halt::Cancel | Halt::Yield => c.cancel = true,
+                    })
+                    .unwrap();
+                if stop() {
+                    Err(Stopped.into())
+                } else {
+                    Ok(Vec::new().into())
+                }
+            };
+            run_plan(&r, &plan);
+            let j = r.store.job(&job.id).unwrap();
+            assert_eq!((j.state, j.attempts, j.error), (want, 0, None));
+        }
+    }
+
+    #[test]
     fn a_paused_closure_job_runs_to_done_once_resumed() {
         let r = Rig::new(1000, 0);
         let job = r.job();
         let runs = Mutex::new(0);
-        let plan = |_: &Job, _: &Path, _: &[usize]| {
+        let plan = |_: &Job, _: &Path, _: &[usize], _: &Stop<'_>| {
             let first = {
                 let mut n = runs.lock().unwrap();
                 *n += 1;

@@ -18,10 +18,10 @@ use crate::net::throttle::Throttle;
 use crate::paths::Paths;
 use crate::queue::bad::{self, Bad};
 use crate::queue::{
-    Halt, Job, JobKind, JobState, Lane, Pass, Planned, Store, Work, Worker, halt_requested,
-    runnable,
+    Halt, Job, JobKind, JobState, Lane, Pass, Planned, Stop, Stopped, Store, Work, Worker,
+    halt_requested, runnable,
 };
-use crate::resolve::{GH_API, HF_BASE, Item, NoRelease, Resolver, url_base};
+use crate::resolve::{GH_API, HF_BASE, Item, NoRelease, Resolver, never, url_base};
 use crate::verify::Verifier;
 use crate::{actions, kit, platform, status};
 use anyhow::{Context, Result, bail};
@@ -241,13 +241,19 @@ impl Public<'_> {
     /// Resolves the set's versioned sources into `by`, once per job. An `unreleased_ok` source
     /// whose repo answers `NoRelease` is left out (cached as no items, see `notes`) while the
     /// newest version in `dir` has nothing from it; once it has, the 404 is a failure, so a
-    /// deleted or private repo never thins out the kit.
+    /// deleted or private repo never thins out the kit. `Stopped` from `stop` ends it at once,
+    /// keeping what resolved so far for the next run.
     fn resolve_set<'s>(
         &self,
         job: &str,
         set: &'s Set,
         dir: &Path,
+        stop: &Stop<'_>,
     ) -> Result<Vec<(&'s Source, Vec<Item>)>> {
+        let resolver = Resolver {
+            stop,
+            ..self.resolver
+        };
         let mut by = Vec::new();
         let mut errs = Vec::new();
         for src in set
@@ -266,7 +272,8 @@ impl Public<'_> {
                 }
                 continue;
             }
-            match self.resolver.resolve(src) {
+            match resolver.resolve(src) {
+                Err(e) if e.is::<Stopped>() => return Err(e),
                 Ok(items) => {
                     self.resolved()
                         .entry(job.to_string())
@@ -332,7 +339,13 @@ impl Public<'_> {
 
     /// The worker's planner: what a set job has to download. A set that needs nothing (no
     /// usable source, over budget, unchanged) is recorded here and plans no files.
-    pub(crate) fn plan(&self, job: &Job, root: &Path, ok: &[usize]) -> Result<Work<'_>> {
+    pub(crate) fn plan(
+        &self,
+        job: &Job,
+        root: &Path,
+        ok: &[usize],
+        stop: &Stop<'_>,
+    ) -> Result<Work<'_>> {
         let (name, base) = match &job.kind {
             JobKind::Mirror { set, source } => {
                 return self.plan_mirror(job, set, source, root, ok);
@@ -363,7 +376,7 @@ impl Public<'_> {
                 return Ok(Vec::new().into());
             }
         };
-        let by = self.resolve_set(&job.id, set, &dir)?;
+        let by = self.resolve_set(&job.id, set, &dir, stop)?;
         let notes = self.notes(&job.id);
         if by.is_empty() {
             let why = if notes.is_empty() {
@@ -1132,6 +1145,7 @@ fn public<'a>(cat: &'a Catalog, paths: &'a Paths, cfg: &Config, dl: &'a Download
             gh_api: GH_API,
             hf_base: HF_BASE,
             plain_http: false,
+            stop: &never,
         },
         verifier: Verifier {
             keys: keys::EMBEDDED,
@@ -1162,7 +1176,7 @@ fn work(p: &Public, store: &Store, dl: &Downloader, pass: Pass) -> Result<()> {
     Worker {
         store,
         dl,
-        plan: &|job, root, ok| p.plan(job, root, ok),
+        plan: &|job, root, ok, stop| p.plan(job, root, ok, stop),
         settle: &|job, root, ok| p.settle(job, root, ok),
         drive: &platform::locate,
         limit: &|| limit.refresh(),

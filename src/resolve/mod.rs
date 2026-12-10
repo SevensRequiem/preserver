@@ -8,6 +8,7 @@ mod scrape;
 
 use crate::catalog::{Kind, Resolve, SigOver, Source};
 use crate::net::download::{Downloader, HttpStatus};
+use crate::queue::{Stop, Stopped};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -41,6 +42,14 @@ pub(crate) struct Resolver<'a> {
     pub hf_base: &'a str,
     /// Tests only: the loopback server speaks plain http.
     pub plain_http: bool,
+    /// Asked before every request: a resolve can send hundreds (a crawl HEADs each file), and
+    /// the job's pause, cancel or a job that outranks it must not wait for all of them.
+    pub stop: &'a Stop<'a>,
+}
+
+/// The `stop` of a resolve that nothing interrupts: the dry run and tests.
+pub(crate) fn never() -> bool {
+    false
 }
 
 pub(crate) const GH_API: &str = "https://api.github.com/repos/";
@@ -151,12 +160,22 @@ impl Resolver<'_> {
 
     fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>> {
         self.check_url(url)?;
+        if (self.stop)() {
+            return Err(Stopped.into());
+        }
         self.dl.get(url, limit)
+    }
+
+    fn head(&self, url: &str) -> Result<ureq::http::HeaderMap> {
+        if (self.stop)() {
+            return Err(Stopped.into());
+        }
+        self.dl.head(url)
     }
 
     /// The content length of `url`, for the dry run; `None` when the server won't say.
     pub(crate) fn head_size(&self, url: &str) -> Option<u64> {
-        let h = self.dl.head(url).ok()?;
+        let h = self.head(url).ok()?;
         size(h.get("content-length")?.to_str().ok()?.parse().ok()?)
     }
 
@@ -250,7 +269,7 @@ impl Resolver<'_> {
     /// Size, and a version from the `ETag` or `Last-Modified`, of a file with no other
     /// version: an unchanged label carries the file into the next set version.
     fn head_version(&self, it: &mut Item) -> Result<()> {
-        let h = self.dl.head(&it.url)?;
+        let h = self.head(&it.url)?;
         let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default();
         it.size = get("content-length").parse().ok().and_then(size);
         let etag = get("etag");
@@ -472,6 +491,7 @@ pub(crate) mod tests {
             gh_api: base,
             hf_base: base,
             plain_http: true,
+            stop: &never,
         }
     }
 

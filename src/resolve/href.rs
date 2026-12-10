@@ -5,6 +5,8 @@ use anyhow::{Result, bail};
 
 /// Visible text kept per link, in bytes.
 const CONTEXT: usize = 512;
+/// The longest character reference name `decode` reads, `#x10FFFF` and the like.
+const ENTITY: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Link {
@@ -115,7 +117,13 @@ fn add_text(out: &mut [Link], open: Option<usize>, s: &str) {
     if room == 0 {
         return;
     }
-    let decoded = decode(s);
+    // A reference of at most `ENTITY + 2` bytes stands for at least one byte, so this prefix
+    // fills `room` whatever it holds, and a long text run is not decoded whole.
+    let mut end = s.len().min((room + 1).saturating_mul(ENTITY + 2));
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let decoded = decode(&s[..end]);
     let mut cut = decoded.len().min(room);
     while !decoded.is_char_boundary(cut) {
         cut -= 1;
@@ -141,22 +149,35 @@ fn tag(body: &str, lt: usize) -> Option<(String, bool, &str, usize)> {
         return None;
     }
     let name = body[start..name_end].to_ascii_lowercase();
-    // Only a quote right after `=` (whitespace allowed between) opens a value; anywhere else,
-    // as in `<a title=it's href=x>`, it is an ordinary character, as `attribute` reads it.
-    let mut quote: Option<u8> = None;
-    let mut after_eq = false;
+    // Read as `attribute` reads it: only a quote right after `=` (whitespace allowed between)
+    // opens a value. Elsewhere, as in `<a title=it's href=x>`, or inside an unquoted value, as
+    // in `title=a="b` or `title=="b`, a quote is an ordinary character, and so is an `=`.
+    let mut at = At::Name;
     for (pos, &byte) in b.iter().enumerate().skip(name_end) {
-        match (quote, byte) {
-            (None, b'>') => return Some((name, close, &body[name_end..pos], pos + 1)),
-            (None, open @ (b'"' | b'\'')) if after_eq => quote = Some(open),
-            (Some(open), _) if byte == open => quote = None,
-            _ => {}
-        }
-        if quote.is_none() && !byte.is_ascii_whitespace() {
-            after_eq = byte == b'=';
-        }
+        at = match at {
+            At::Quoted(q) if byte == q => At::Name,
+            At::Name | At::Eq | At::Unquoted if byte == b'>' => {
+                return Some((name, close, &body[name_end..pos], pos + 1));
+            }
+            At::Name if byte == b'=' => At::Eq,
+            At::Eq if byte == b'"' || byte == b'\'' => At::Quoted(byte),
+            At::Eq if !byte.is_ascii_whitespace() => At::Unquoted,
+            At::Unquoted if byte.is_ascii_whitespace() => At::Name,
+            At::Name | At::Eq | At::Unquoted | At::Quoted(_) => at,
+        };
     }
     Some((name, close, &body[name_end..], b.len()))
+}
+
+/// Where `tag` is among the attributes.
+#[derive(Clone, Copy)]
+enum At {
+    /// Between values: names, whitespace, a valueless attribute.
+    Name,
+    /// After `=`, before the value's first character.
+    Eq,
+    Unquoted,
+    Quoted(u8),
 }
 
 /// The value of attribute `want` (lower case), quoted with either quote or unquoted.
@@ -220,9 +241,12 @@ fn decode(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let entity = rest[1..]
-            .find(';')
-            .filter(|n| *n <= 10)
+        // Only the next 11 bytes: searching the whole rest for every `&` is quadratic, and a
+        // hostile page of `&` alone would hold the resolver for hours.
+        let entity = rest.as_bytes()[1..]
+            .iter()
+            .take(ENTITY + 1)
+            .position(|b| *b == b';')
             .map(|n| &rest[1..=n]);
         let ch = entity.and_then(|e| match e {
             "amp" => Some('&'),
@@ -297,6 +321,33 @@ mod tests {
         let page = r#"<a title=it's href="a.pdf">a</a> <img alt=x' src=b.png>
             <a data-o'k href=c.pdf>c</a> <a href = 'd.pdf'>d</a> <a href="e.pdf">e</a>"#;
         assert_eq!(hrefs(page), ["a.pdf", "b.png", "c.pdf", "d.pdf", "e.pdf"]);
+        // Inside an unquoted value a quote is text, however many `=` came before it; reading
+        // it as an opening quote would hide the rest of the page.
+        let page = r#"<a title=x=" href=a.pdf>a</a> <a title==" href=b.pdf>b</a>
+            <a title=y='z href=c.pdf>c</a> <a href=d.pdf>d</a>"#;
+        assert_eq!(hrefs(page), ["a.pdf", "b.pdf", "c.pdf", "d.pdf"]);
+    }
+
+    #[test]
+    fn hostile_runs_of_ampersands_stay_linear() {
+        // Quadratic work over a page of this size took hours; linear work takes well under a
+        // second even unoptimized, so the bound below only trips on the quadratic kind.
+        let amps = "&".repeat(8 << 20);
+        let started = std::time::Instant::now();
+        let l = links(&format!("<a href=x>{amps}"), 1).unwrap();
+        assert_eq!(l[0].text.len(), CONTEXT);
+        let l = links(&format!("<a href=\"{amps}\">x</a>"), 1).unwrap();
+        assert_eq!(l[0].href.len(), amps.len());
+        assert_eq!(decode(&amps).len(), amps.len());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "{:?}",
+            started.elapsed()
+        );
+        // The prefix `add_text` decodes still fills the room with references that shrink.
+        let refs = "&#x00000041;".repeat(CONTEXT * 2);
+        let l = links(&format!("<a href=x>{refs}"), 1).unwrap();
+        assert_eq!(l[0].text, "A".repeat(CONTEXT));
     }
 
     #[test]

@@ -172,7 +172,8 @@ impl Resolver<'_> {
     /// of the directory are not followed. Passing `max_pages` files or `max_bytes` of HTML
     /// fails the resolve: a cut-off tree must not become a version. A linked file that answers
     /// 404 or 410 is a dead link, left out with a warning: the catalog has no way to exclude
-    /// it, so failing would stop the source until upstream fixes the page.
+    /// it, so failing would stop the source until upstream fixes the page. `publish` names it
+    /// among the files the tree lost. A HEAD that gets no HTTP answer fails the resolve.
     pub(super) fn crawl(&self, s: &Source) -> Result<Vec<Item>> {
         let prefix = dir_url(&s.url).to_string();
         let mut seen: HashSet<String> = HashSet::from([s.url.clone()]);
@@ -201,9 +202,15 @@ impl Resolver<'_> {
                     version: "static".into(),
                     ..Item::default()
                 };
-                // Any other failed HEAD leaves the label; the download reports the error.
-                if self.head_version(&mut it).as_ref().is_err_and(dead) {
-                    continue;
+                match self.head_version(&mut it) {
+                    Ok(()) => {}
+                    Err(e) if dead(&e) => continue,
+                    // Any other refusal (a server that answers HEAD with 405) leaves the
+                    // label; the download reports the error.
+                    Err(e) if e.downcast_ref::<HttpStatus>().is_some() => {}
+                    // No answer at all, or a stop: up to `max_pages` more HEADs, each with its
+                    // full timeout and retries, would hold the download lane for hours.
+                    Err(e) => return Err(e),
                 }
                 items.push(it);
                 continue;
@@ -276,6 +283,7 @@ mod tests {
     use super::super::tests::{downloader, resolver, serve};
     use super::*;
     use crate::catalog::{Kind, Resolve};
+    use std::fmt::Write as _;
 
     #[test]
     fn ranks_by_the_numbers_in_a_version() {
@@ -551,6 +559,63 @@ mod tests {
         s.url = srv.url("gabi/latest/gone.html");
         let err = format!("{:#}", r.resolve(&s).unwrap_err());
         assert!(err.contains("404"), "{err}");
+    }
+
+    /// A start page linking `n` files, all of them served.
+    fn flat_tree(n: usize) -> crate::net::testserver::Server {
+        let index = (0..n).fold(String::new(), |mut s, i| {
+            let _ = write!(s, "<a href=f{i}.pdf>{i}</a>");
+            s
+        });
+        let mut b = crate::net::testserver::Behaviour::new(Vec::new());
+        let mut routes = HashMap::from([("t/index.html".to_string(), index.into_bytes())]);
+        routes.extend((0..n).map(|i| (format!("t/f{i}.pdf"), b"pdf".to_vec())));
+        b.routes = Some(routes);
+        crate::net::testserver::Server::start("127.0.0.1", b)
+    }
+
+    #[test]
+    fn a_crawl_stops_between_requests_when_asked() {
+        let srv = flat_tree(20);
+        let dl = downloader();
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 4;
+        let r = Resolver {
+            stop: &stop,
+            ..resolver(&dl, "")
+        };
+        let err = r.resolve(&crawl(srv.url("t/index.html"))).unwrap_err();
+        assert!(err.is::<crate::queue::Stopped>(), "{err:#}");
+        // The page and three HEADs; nothing after the stop.
+        assert_eq!(srv.hits().len(), 4);
+    }
+
+    #[test]
+    fn a_crawl_head_without_an_answer_fails_the_resolve() {
+        let srv = flat_tree(5);
+        // A redirect loop gets no usable answer, like a host that never replies, but at once.
+        srv.set(|b| {
+            b.redirects.insert("t/f1.pdf".into(), "f1.pdf".into());
+        });
+        let dl = downloader();
+        let r = resolver(&dl, "");
+        let err = format!(
+            "{:#}",
+            r.resolve(&crawl(srv.url("t/index.html"))).unwrap_err()
+        );
+        assert!(err.contains("redirects"), "{err}");
+        let paths: Vec<_> = srv.hits().into_iter().map(|h| h.path).collect();
+        assert!(!paths.iter().any(|p| p == "t/f2.pdf"), "{paths:?}");
+
+        // A refusal with a status (HEAD not allowed) leaves the label for the download.
+        let srv = flat_tree(2);
+        srv.set(|b| {
+            b.replies.insert("t/f0.pdf".into(), (405, String::new()));
+        });
+        let items = r.resolve(&crawl(srv.url("t/index.html"))).unwrap();
+        let names: Vec<_> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["index.html", "f0.pdf", "f1.pdf"]);
+        assert_eq!(items[1].version, "static");
     }
 
     #[test]
