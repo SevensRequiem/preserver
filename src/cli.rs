@@ -1,6 +1,6 @@
 use crate::config::{Config, Transport, load_drives};
 use crate::paths::Paths;
-use crate::{actions, copy, daemon, personal, platform, public, queue, serve};
+use crate::{actions, copy, daemon, personal, platform, public, queue, serve, write_iso};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -88,6 +88,22 @@ pub enum Command {
         /// Hours until an opened firewalld port closes by itself
         #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=168))]
         hours: u32,
+    },
+    /// Write a verified ISO from a public set onto a whole USB stick or card (Linux)
+    ///
+    /// The ISO must be a file a published version of a set lists in its SHA256SUMS; it is
+    /// hashed against it before anything is written. The disk is opened through udisks (polkit
+    /// asks once; a write that takes longer than polkit keeps the answer asks again for the
+    /// read-back), written, flushed, read back and compared. Refused: the primary drive, copy
+    /// rule targets, registered drives, the disk holding /, /boot or this program, a disk with
+    /// anything mounted, a read-only disk and one smaller than the ISO. Without a drive id it
+    /// lists the disks and what refuses each. Ctrl-C stops it; the disk then holds a partial
+    /// image.
+    #[command(verbatim_doc_comment)]
+    WriteIso {
+        iso: PathBuf,
+        /// The disk: its drive id as listed, its device (/dev/sdX), or a filesystem id on it
+        drive: Option<String>,
     },
     /// Inspect and control the job queue
     Queue {
@@ -325,6 +341,10 @@ pub fn run(cli: Cli) -> Result<()> {
             )
         }
         Command::Serve { bind, tree, hours } => serve::run(&bind, &tree, hours),
+        Command::WriteIso { iso, drive } => {
+            let (paths, cfg) = load()?;
+            write_iso::cli(&paths, &cfg, &iso, drive.as_deref())
+        }
         Command::Verify { .. } => bail!("not implemented yet (phase 4)"),
         Command::Install => bail!("not implemented yet (phase 5)"),
     }

@@ -31,8 +31,8 @@ jobs:
       - run: cargo test --locked
       - run: cargo test --locked --features gui
       - run: bash tests/install-sh.sh
-      - run: shellcheck install.sh tests/install-sh.sh tests/kit-scripts.sh
-      - run: shellcheck -s sh -P SCRIPTDIR -x dist/kit/common.sh dist/kit/restore.sh dist/kit/restore-github.sh dist/kit/install-preserver.sh dist/kit/offline-dnf.sh
+      - run: shellcheck install.sh tests/install-sh.sh tests/kit-scripts.sh tests/qemu-netinst.sh
+      - run: shellcheck -s sh -P SCRIPTDIR -x dist/kit/common.sh dist/kit/restore.sh dist/kit/restore-github.sh dist/kit/install-preserver.sh dist/kit/offline-dnf.sh dist/kit/make-ks.sh dist/kit/ventoy-stick.sh dist/kit/build-live.sh dist/kit/rebuild-srpm.sh dist/kit/recipes/lib.sh dist/kit/recipes/go.sh dist/kit/recipes/zig.sh dist/kit/recipes/node.sh dist/kit/recipes/rust.sh dist/kit/recipes/gcc.sh dist/kit/recipes/musl.sh
       - run: sudo apt-get install -y --no-install-recommends age zstd
       - run: bash tests/kit-scripts.sh
 

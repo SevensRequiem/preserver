@@ -259,6 +259,29 @@ fn copies_everything_and_a_rerun_writes_nothing() {
     );
 }
 
+/// `builds/` holds ISOs the kit's build-live.sh made for this drive: big, rebuilt from the
+/// drive's own repos, so copies leave them out, and a target's own builds stay untouched.
+#[test]
+fn builds_are_neither_copied_nor_pruned() {
+    let f = Fake::new();
+    write(
+        &f.primary().join("preserver/builds/live-2026-12-01.iso"),
+        b"live iso",
+    );
+    let job = f.copy(&["keys", "kit"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert!(!f.dst().join("builds").exists());
+    write(&f.dst().join("builds/live-2026-11-01.iso"), b"older iso");
+    let job = f.copy(&["keys", "kit"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert!(!f.dst().join("builds/live-2026-12-01.iso").exists());
+    assert_eq!(
+        read(&f.dst().join("builds/live-2026-11-01.iso")),
+        "older iso"
+    );
+    assert!(!f.said.lock().unwrap().contains("live-2026-12-01"));
+}
+
 #[test]
 fn kit_goes_as_a_tar_on_exfat() {
     let f = Fake::new();

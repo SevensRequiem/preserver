@@ -1002,9 +1002,15 @@ fn record(store: &Store, file: &Path, start: Timestamp) -> Result<Vec<String>> {
             .clone()
             .unwrap_or_else(|| format!("once-{}", rules::rule_id(target)));
         st.sets.retain(|v| v["name"] != name.as_str());
+        // write-iso refuses a drive a copy wrote (`write_iso::Guard`); `target` may be a label.
+        let drive = match target {
+            Target::Drive { id, .. } => id.to_string(),
+            Target::Dir { .. } => String::new(),
+        };
         st.sets.push(serde_json::json!({
             "name": name,
             "target": target.name(),
+            "drive": drive,
             "state": state,
             "time": Timestamp::now().to_string(),
             "error": j.error.clone().unwrap_or_default(),
