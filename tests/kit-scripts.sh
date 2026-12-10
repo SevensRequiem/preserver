@@ -23,7 +23,7 @@ esac
 # base: the tools the scripts may use, without age and git; gitbin adds git.
 mkdir -p "$t/base" "$t/gitbin" "$t/agebin"
 for c in sh bash cat cp mv rm mkdir mktemp chmod ls dirname uname awk grep tr sed sort find xargs \
-	head tail env sha256sum tar gzip zstd od du df sync date chown touch wc; do
+	head tail env sha256sum tar gzip zstd od du df sync date chown touch wc flock; do
 	p=$(command -v "$c") || fail "$c is needed for this test"
 	ln -s "$p" "$t/base/$c"
 done
@@ -1143,6 +1143,22 @@ ok "dnf resolves @core from the drive's comps and the kickstart's names from the
 bl && fail "built over an existing ISO"
 grep -q "already exists" "$t/out" && no_root "existing ISO" && ok "an existing ISO of the day is refused" || fail "no refusal"
 rm "$live"
+# A dangling link of the day's name counts too: the rename would replace it.
+ln -s "$t/nowhere" "$live"
+bl && fail "built over a dangling link"
+grep -q "already exists" "$t/out" && no_root "dangling link" || fail "no refusal of a dangling link: $(cat "$t/out")"
+rm "$live"
+clean_run "dangling link"
+# Two runs on one day both found the name free, and the later one's rename replaced the earlier
+# one's ISO: a run holds builds/ locked from the name check to its end, and another is refused.
+exec 8<"$mnt/preserver/builds"
+flock -n 8 || fail "could not take the build lock"
+bl && fail "built while another build-live held the drive"
+exec 8<&-
+grep -qF "another build-live is building into $mnt/preserver/builds; wait for it to end" "$t/out" &&
+	no_root "a held build lock" && [ ! -e "$live" ] || fail "no refusal while locked: $(cat "$t/out")"
+clean_run "a held build lock"
+ok "a dangling link of the day's name is refused, and so is a second build-live while one runs"
 
 # The image's kit is the run dir's copy, taken and checked before the prompt, never the drive: a
 # kit file changed on the drive together with its SHA256SUMS line while the prompt waits does not
@@ -1328,6 +1344,19 @@ rm "$t/sync-fail" "$t/rm-fail"
 iso_kept "a drive that refuses removals after a failed write" "writing the ISO to $live failed."
 rm -r "$mnt"/preserver/builds/.live-*
 ok "an ISO the drive has no room for, cannot be read for room, or fails to write is kept in the user's cache and named, and never left under its name"
+# The lock keeps other runs off the day's name, not a person: a file that took it during the build
+# is left as it is (the rename would have replaced it), and the new ISO is kept.
+printf '#!/bin/sh\necho theirs >%s\n' "'$live'" >"$ROOTLOG.hook"
+chmod +x "$ROOTLOG.hook"
+bl && fail "built over a file that appeared during the build"
+rm "$ROOTLOG.hook"
+[ "$(cat "$live")" = theirs ] && [ -z "$(find "$mnt/preserver/builds" -name '.live-*')" ] ||
+	fail "a file that appeared during the build: $(cat "$t/out")"
+k=$(sed -n "s|^$live appeared during the build and is left as it is\. The ISO is kept in \($XDG_CACHE_HOME/preserver/live-[A-Za-z0-9]*/${live##*/}\); move it to $mnt/preserver/builds under another name$|\1|p" "$t/out")
+[ -n "$k" ] && [ "$(cat "$k")" = iso ] || fail "appeared: ISO not kept: $(cat "$t/out")"
+rm -r "${k%/*}" "$live"
+clean_run "a file that appeared during the build"
+ok "a file that takes the ISO's name during the build is left alone, and the ISO is kept"
 for u in 'file:///etc/passwd' "$fed/releases/45/Everything/$arch/os/Packages/b/../../../../../../etc/x.rpm" \
 	"$fed/releases/45/Everything/$arch/os/repodata/x.rpm" "$fed/releases/45/Everything/$arch/os/Packages/b/a%2Fb.rpm"; do
 	FAKE_DNF_EXTRA=$u refused_early "dnf naming $u" "which is not a package in the drive's Fedora repos; refused"

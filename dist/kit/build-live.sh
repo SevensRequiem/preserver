@@ -85,7 +85,7 @@ if ! fedora_repo "$ver" "$arch"; then
 	die "this machine is Fedora $ver $arch; the drive has no Fedora repo (the public set repo-fedora) yet"
 fi
 
-for c in dnf rpm rpmkeys; do
+for c in dnf rpm rpmkeys flock; do
 	command -v "$c" >/dev/null 2>&1 || die "$c is missing: is this Fedora?"
 done
 missing=
@@ -100,7 +100,16 @@ or, without a network, from this drive (sh kit/scripts/offline-dnf.sh first):
 builds=$archive/builds
 [ ! -L "$builds" ] || die "$builds is a link; refused"
 iso=$builds/live-$(date -u +%Y-%m-%d).iso
-[ ! -e "$iso" ] || die "$iso already exists; move it aside to build another today"
+# One build per drive at a time, for the whole run: two runs on one day would both find the name
+# free here, and the later one's rename would replace the earlier one's ISO. The lock is on the
+# folder itself (no lock file on the drive), and goes with the process, also when it is killed.
+mkdir -p -- "$builds"
+exec 9<"$builds"
+flock -n -E 75 9 || case $? in
+75) die "another build-live is building into $builds; wait for it to end" ;;
+*) die "cannot lock $builds" ;;
+esac
+[ ! -e "$iso" ] && [ ! -h "$iso" ] || die "$iso already exists; move it aside to build another today"
 
 # What goes into the image, checked against the kit's SHA256SUMS: the Fedora keys and the
 # release preserver for this machine, else the host build.
@@ -319,7 +328,6 @@ $(tail -n 5 -- "$run/createrepo.log")"
 free_kib "$run" || die "df gave no free space for $run"
 [ "$free" -ge "$need" ] ||
 	die "the ISO is built in $run beside the checked packages and takes about their $((need / 1024 + 1)) MiB, and that filesystem has $((free / 1024)) MiB left; refused"
-mkdir -p -- "$builds"
 free_kib "$builds" || die "df gave no free space for $builds"
 [ "$free" -ge "$need" ] ||
 	die "the ISO goes to $builds and takes about its packages' $((need / 1024 + 1)) MiB, and the drive has $((free / 1024)) MiB free; refused"
@@ -428,7 +436,8 @@ EOF
 # The kickstart stays in the run dir: livemedia-creator reads it only once the prompt closes and
 # runs its %post --nochroot as root on this machine, so a copy on the drive could be anything by
 # then. Root writes only into $lw, also in the run dir; the copy keep_logs makes is only a record.
-if ! as_root "run livemedia-creator for $iso" "$run/live.ks" "$lw" "$ver" "$(id -u):$(id -g)"; then
+# The lock's descriptor stays here: a process the build leaves running must not hold it.
+if ! as_root "run livemedia-creator for $iso" "$run/live.ks" "$lw" "$ver" "$(id -u):$(id -g)" 9<&-; then
 	keep_logs
 	die "livemedia-creator failed; its logs and the kickstart are in $work. anaconda installs only
 from the checked repo this script made in the run directory: a package it asked for that the repo
@@ -439,13 +448,14 @@ if [ -h "$lw/out/live.iso" ] || [ ! -f "$lw/out/live.iso" ] || [ ! -s "$lw/out/l
 	keep_logs
 	die "livemedia-creator ended without an ISO; its logs are in $work"
 fi
-# keep_iso WHY: the drive did not take the ISO. It is moved out of the run dir, which goes when the
-# script ends, into a folder of its own beside it (same filesystem, so a rename), and said.
+# keep_iso WHY [WHAT NEXT]: the drive did not take the ISO. It is moved out of the run dir, which
+# goes when the script ends, into a folder of its own beside it (same filesystem, so a rename), and
+# said.
 keep_iso() {
 	if ! kept=$(mktemp -d "${run%/*}/live-XXXXXX") || ! mv -- "$lw/out/live.iso" "$kept/${iso##*/}"; then
 		die "$1, and the ISO could not be kept out of the run directory, which goes now"
 	fi
-	die "$1. The ISO is kept in $kept/${iso##*/}; move it to $builds once there is room"
+	die "$1. The ISO is kept in $kept/${iso##*/}; ${2:-move it to $builds once there is room}"
 }
 isz=$(($(wc -c <"$lw/out/live.iso")))
 # The drive may have gone during the build (pulled, unmounted, a dead FUSE mount), so df failing
@@ -458,7 +468,17 @@ free_kib "$builds" || keep_iso "cannot read the free space of $builds"
 # name, also across a crash or a pulled drive. The removals on failure are best effort: a drive
 # that failed the copy (remounted read-only, gone) refuses them too, and the ISO is kept either way.
 work=$(mktemp -d "$builds/.live-XXXXXX") || keep_iso "cannot make a folder in $builds for the ISO"
-if ! cp -- "$lw/out/live.iso" "$work/live.iso" || ! sync -f -- "$work" || ! mv -- "$work/live.iso" "$iso"; then
+if ! cp -- "$lw/out/live.iso" "$work/live.iso" || ! sync -f -- "$work"; then
+	rm -rf -- "$work" || :
+	keep_iso "writing the ISO to $iso failed"
+fi
+# The lock keeps other runs off the name, not a person or another program: whatever took it during
+# the build stays as it is, since mv would replace it and a failed write-out below removes the name.
+if [ -e "$iso" ] || [ -h "$iso" ]; then
+	rm -rf -- "$work" || :
+	keep_iso "$iso appeared during the build and is left as it is" "move it to $builds under another name"
+fi
+if ! mv -- "$work/live.iso" "$iso"; then
 	rm -rf -- "$work" || :
 	keep_iso "writing the ISO to $iso failed"
 fi
