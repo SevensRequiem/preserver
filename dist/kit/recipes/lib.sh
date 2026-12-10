@@ -16,10 +16,10 @@ while [ $# -gt 0 ]; do
 		shift
 		;;
 	--no-canary)
-		[ -n "${canary:-}" ] || die "usage: sh $0 [--prefix DIR]"
+		[ -n "${canary:-}" ] || die "usage: sh $me [--prefix DIR]"
 		no_canary=1
 		;;
-	*) die "usage: sh $0 [--prefix DIR]${canary:+ [--no-canary]}" ;;
+	*) die "usage: sh $me [--prefix DIR]${canary:+ [--no-canary]}" ;;
 	esac
 	shift
 done
@@ -91,7 +91,6 @@ take() {
 		fi
 	done
 	[ -n "$file" ] || die "the drive's toolchains set ${dir##*/} has no $recipe $version file for this machine (looked for: $*)"
-	rundir
 	echo "checking $recipe/$file against the set's SHA256SUMS"
 	fetch "$recipe/$file" "$run/$file" "$dir" || exit 1
 	tarball=$run/$file

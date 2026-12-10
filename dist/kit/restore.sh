@@ -9,7 +9,7 @@ set -eu
 . "$(dirname -- "$0")/common.sh"
 
 if [ $# -ne 2 ]; then
-	echo "usage: sh $0 FILE DEST" >&2
+	echo "usage: sh $me FILE DEST" >&2
 	echo "  FILE is a .bundle.age or .tar.zst.age on the drive; identity.age is found above it" >&2
 	exit 2
 fi
@@ -29,7 +29,6 @@ candidates() {
 	done
 }
 
-rundir
 bin=
 for c in $(candidates); do
 	if fetch "$c" "$run/preserver" && chmod 700 -- "$run/preserver" && "$run/preserver" --version >/dev/null 2>&1; then

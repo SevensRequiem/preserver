@@ -5,7 +5,7 @@
 # Run it as: sh kit/scripts/recipes/zig.sh [--prefix DIR]
 set -eu
 export LC_ALL=C
-kit_up=../..
+kit_up=../.. kit_also=scripts/recipes/lib.sh
 # shellcheck source=../common.sh
 . "$(dirname -- "$0")/../common.sh"
 # shellcheck source=lib.sh

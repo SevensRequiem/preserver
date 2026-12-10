@@ -63,7 +63,7 @@ fi
 . "$(dirname -- "$0")/common.sh"
 
 [ $# -eq 1 ] || {
-	echo "usage: sh $0 NAME" >&2
+	echo "usage: sh $me NAME" >&2
 	exit 2
 }
 name=$1
@@ -89,7 +89,6 @@ for c in dnf rpm rpmkeys; do
 	command -v "$c" >/dev/null 2>&1 || die "$c is missing: is this Fedora?"
 done
 
-rundir
 case $run in
 *[[:cntrl:]]*) die "the run directory's path holds a control character; refused" ;;
 esac
@@ -210,7 +209,7 @@ EOF
 		IFS= read -r answer || answer=
 		case $answer in
 		y | Y | yes | Yes | YES)
-			as_root rebuild-srpm.sh "add $user to the mock group" mock-group "$user" ||
+			as_root "add $user to the mock group" mock-group "$user" ||
 				die "adding $user to the mock group failed"
 			echo "Added $user to the mock group. It takes effect at the next login: log out and in again, then run this again."
 			exit 0
@@ -231,7 +230,7 @@ else
 	command -v rpmbuild >/dev/null 2>&1 || die "neither mock nor rpmbuild is installed. Install one from this drive (sh kit/scripts/offline-dnf.sh first):
   sudo dnf --repo='preserver-offline*' install mock
   sudo dnf --repo='preserver-offline*' install rpm-build"
-	as_root rebuild-srpm.sh "install the build dependencies of ${srpm##*/} with dnf builddep" \
+	as_root "install the build dependencies of ${srpm##*/} with dnf builddep" \
 		builddep "$srpm" "$release_url" "$updates_url" "$key_url" ||
 		die "dnf builddep could not install the build dependencies from the drive"
 	echo "building ${srpm##*/} with rpmbuild"

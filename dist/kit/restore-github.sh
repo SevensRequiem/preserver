@@ -8,7 +8,7 @@ set -eu
 . "$(dirname -- "$0")/common.sh"
 
 if [ $# -lt 2 ]; then
-	echo "usage: sh $0 GITHUB_REPOS_DIR DEST [OWNER/REPO...]" >&2
+	echo "usage: sh $me GITHUB_REPOS_DIR DEST [OWNER/REPO...]" >&2
 	echo "  GITHUB_REPOS_DIR is <drive>/preserver/github-repos-personal" >&2
 	exit 2
 fi

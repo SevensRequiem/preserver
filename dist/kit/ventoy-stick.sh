@@ -97,11 +97,13 @@ if [ "${1:-}" = --as-root ]; then
 	exit
 fi
 
+# The kickstarts come from make-ks.sh, which runs from a copy checked when this script starts.
+kit_also=scripts/make-ks.sh
 # shellcheck source=common.sh
 . "$(dirname -- "$0")/common.sh"
 
 if [ $# -lt 1 ]; then
-	echo "usage: sh $0 /dev/sdX [ISO-NAME ...]" >&2
+	echo "usage: sh $me /dev/sdX [ISO-NAME ...]" >&2
 	echo "  /dev/sdX is the whole disk to erase (see lsblk); ISO-NAME a file name from public/isos" >&2
 	exit 2
 fi
@@ -191,7 +193,6 @@ room=$((bytes / 1024 - 65536))
 
 # Everything that can fail without root happens before the question: Ventoy is unpacked from a
 # checked copy, and a kickstart is written for each Fedora netinst.
-rundir
 fetch "$vrel" "$run/ventoy.tar.gz" "$vd" || exit 1
 mkdir -- "$run/ventoy"
 tar -xzf "$run/ventoy.tar.gz" -C "$run/ventoy" || die "unpacking ${vrel##*/} failed"
@@ -200,7 +201,6 @@ for d in "$run"/ventoy/ventoy-*/; do
 	if [ -f "$d/Ventoy2Disk.sh" ]; then vdir=${d%/}; fi
 done
 [ -n "$vdir" ] || die "${vrel##*/} holds no ventoy-*/Ventoy2Disk.sh"
-sh=$(command -v sh)
 json=
 for r in $isos; do
 	n=${r##*/}
@@ -217,7 +217,7 @@ for r in $isos; do
 		;;
 	esac
 	v=${v%%-*}
-	if "$sh" "$kit/scripts/make-ks.sh" --release "$v" --arch "$a" --out "$run/ks-$v-$a.cfg" >/dev/null; then
+	if kit_sh scripts/make-ks.sh --release "$v" --arch "$a" --out "$run/ks-$v-$a.cfg" >/dev/null; then
 		json="$json${json:+,
 }    { \"image\": \"/$n\", \"template\": \"/ventoy/ks-$v-$a.cfg\", \"autosel\": 1 }"
 	else
@@ -244,7 +244,7 @@ printf '> '
 IFS= read -r answer || answer=
 [ "$answer" = "$confirm" ] || die "'$answer' does not match '$confirm'; nothing was written"
 
-as_root ventoy-stick.sh "run Ventoy2Disk.sh -I $dev" "$vdir" "$dev" "$id" || die "Ventoy2Disk.sh did not install Ventoy on $dev"
+as_root "run Ventoy2Disk.sh -I $dev" "$vdir" "$dev" "$id" || die "Ventoy2Disk.sh did not install Ventoy on $dev"
 if command -v udevadm >/dev/null 2>&1; then udevadm settle --timeout=30 || :; fi
 part=$(lsblk -nr -o PATH,LABEL -- "$dev" | awk '$2 == "Ventoy" { print $1; exit }')
 [ -n "$part" ] || die "Ventoy2Disk.sh ended, but $dev has no partition labelled Ventoy"

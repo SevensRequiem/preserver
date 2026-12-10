@@ -2,7 +2,8 @@
 # Builds a Fedora live ISO from the repos on this drive, without a network, with preserver and
 # this kit inside: livemedia-creator --make-iso --no-virt, run as root once (pkexec or sudo).
 # Every package in the image is checked against the Fedora keys in kit/offline/keys/fedora.gpg
-# (the installer itself checks no signatures). The ISO goes to
+# (the installer itself checks no signatures), but only after the install: a package swapped on
+# the drive has run its scriptlets as root by the time it fails the build. The ISO goes to
 # <drive>/preserver/builds/live-<date>.iso, which copies to other drives leave out.
 # Needs Fedora with the drive's release, and the packages lorax, lorax-lmc-novirt and pykickstart.
 # Run it as: sh kit/scripts/build-live.sh
@@ -45,7 +46,7 @@ fi
 . "$(dirname -- "$0")/common.sh"
 
 [ $# -eq 0 ] || {
-	echo "usage: sh $0" >&2
+	echo "usage: sh $me" >&2
 	exit 2
 }
 on_drive
@@ -82,7 +83,6 @@ iso=$builds/live-$(date -u +%Y-%m-%d).iso
 
 # What goes into the image, checked against the kit's SHA256SUMS: the Fedora keys and the
 # release preserver for this machine, else the host build.
-rundir
 fetch offline/keys/fedora.gpg "$run/fedora.gpg" || exit 1
 a=$(host_arch) || exit 1
 bin=
@@ -194,14 +194,19 @@ cp -R -- "\$kit" "\$root/usr/local/share/preserver/kit"
 (cd "\$root/usr/local/share/preserver/kit" && sha256sum -c --quiet SHA256SUMS)
 %end
 EOF
-} >"$work/live.ks"
+} >"$run/live.ks"
 
 cat <<EOF
 Building a Fedora $ver $arch live ISO from this drive. livemedia-creator runs as root and takes
 a while; its logs go to $work.
 EOF
-as_root build-live.sh "run livemedia-creator for $iso" "$work/live.ks" "$work" "$ver" "$(id -u):$(id -g)" ||
+# The kickstart stays in the run dir: livemedia-creator reads it only once the prompt closes and
+# runs its %post --nochroot as root on this machine, so a copy on the drive could be anything by
+# then. The one in $work is only a record.
+if ! as_root "run livemedia-creator for $iso" "$run/live.ks" "$work" "$ver" "$(id -u):$(id -g)"; then
+	cp -- "$run/live.ks" "$work/live.ks" || :
 	die "livemedia-creator failed; its logs and the kickstart are in $work"
+fi
 [ -s "$work/out/live.iso" ] || die "livemedia-creator ended without an ISO; its logs are in $work"
 mv -- "$work/out/live.iso" "$iso"
 rm -rf -- "$work"

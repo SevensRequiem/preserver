@@ -6,7 +6,7 @@
 # Run it as: sh kit/scripts/recipes/go.sh [--prefix DIR] [--no-canary]
 set -eu
 export LC_ALL=C
-kit_up=../..
+kit_up=../.. kit_also=scripts/recipes/lib.sh
 canary=1
 # shellcheck source=../common.sh
 . "$(dirname -- "$0")/../common.sh"
@@ -38,7 +38,6 @@ for f in "$kit"/age/age-v*-source.tar.gz; do
 	if [ -f "$f" ]; then src=${f##*/}; fi
 done
 [ -n "$src" ] || die "Go is installed, but the canary cannot run: the kit has no age source (age/age-v*-source.tar.gz). --no-canary skips it"
-rundir
 fetch "age/$src" "$run/age-src.tar.gz" || exit 1
 d=$(top "$run/age-src.tar.gz")
 tar -tf "$run/age-src.tar.gz" | awk -v w="$d/vendor/modules.txt" '{ n = $0; sub(/^(\.\/)+/, "", n) } n == w { f = 1 } END { exit !f }' ||

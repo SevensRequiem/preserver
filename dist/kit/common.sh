@@ -1,10 +1,17 @@
 # Sourced by the kit's scripts: the kit's path, a private run directory, copies checked against
 # the kit's SHA256SUMS, and age. Nothing runs from the drive (it may be noexec): binaries are
 # copied into the run directory and checked there.
+#
+# A script started from the drive runs again from a copy before it does anything: the end of
+# this file copies the kit's SHA256SUMS, the script, this file and the kit file named by kit_also
+# into the run directory, checks each copy against that SHA256SUMS copy and execs the script's
+# copy. sh reads a script while it runs it (bash goes back to the file before every command it
+# forks), so a script read from the drive would run whatever someone who can write the drive put
+# after the line it is on, also after a sudo prompt whose timestamp is still fresh. Every later
+# check reads the SHA256SUMS copy, so the kit counts as it was when the person started the
+# script, not as it is when a prompt closes.
 # shellcheck shell=sh disable=SC2034 # age is read by the scripts that source this file
 
-# kit_up is how far the script sits below the kit: "..", or "../.." for scripts/recipes/.
-kit=$(cd -- "$(dirname -- "$0")/${kit_up:-..}" && pwd -P)
 run=
 tmp=
 cleanup() {
@@ -20,39 +27,46 @@ die() {
 	exit 1
 }
 
-# rundir: makes $run, a fresh directory under the user's cache. Home is rarely noexec, /tmp
-# often is.
-rundir() {
-	[ -z "$run" ] || return 0
-	base=${XDG_CACHE_HOME:-}
-	case $base in
-	/*) ;;
-	*) base=$HOME/.cache ;;
-	esac
-	case $base in
-	/*) ;;
-	*) die "HOME is not an absolute path" ;;
-	esac
-	mkdir -p -- "$base/preserver"
-	# The template is absolute, so it cannot be read as an option.
-	run=$(mktemp -d "$base/preserver/kit-run.XXXXXX")
-}
+sh=$(command -v sh) || :
+case $sh in
+/*) ;;
+*) sh=/bin/sh ;;
+esac
 
-# listed REL [SUMS]: the hash SUMS (the kit's SHA256SUMS by default) gives for REL, empty when
-# it lists none.
+# script is the checked copy that is running, me the drive's file it was copied from (for
+# messages); both stay empty until the script runs from its copy.
+script=
+me=
+if [ -n "${PRESERVER_KIT_RUN:-}" ]; then
+	kit=$PRESERVER_KIT run=$PRESERVER_KIT_RUN
+	unset PRESERVER_KIT PRESERVER_KIT_RUN
+	script=$0
+	me=$kit/${0#"$run"/}
+else
+	# kit_up is how far the script sits below the kit: "..", or "../.." for scripts/recipes/.
+	kit=$(cd -- "$(dirname -- "$0")/${kit_up:-..}" && pwd -P)
+fi
+
+# listed REL [SUMS]: the hash SUMS (the run dir's copy of the kit's SHA256SUMS by default) gives
+# for REL, empty when it lists none.
 listed() {
-	awk -v f="$1" 'substr($0, 65, 2) == "  " && substr($0, 67) == f { print substr($0, 1, 64); exit }' "${2:-$kit/SHA256SUMS}"
+	awk -v f="$1" 'substr($0, 65, 2) == "  " && substr($0, 67) == f { print substr($0, 1, 64); exit }' "${2:-$run/SHA256SUMS}"
 }
 
 # fetch REL OUT [DIR]: copies DIR/REL (DIR is the kit by default) to OUT and checks the copy
-# against DIR/SHA256SUMS, so what is checked is what runs.
+# against DIR/SHA256SUMS (for the kit, the copy taken when the script started), so what is
+# checked is what runs.
 fetch() {
 	base=${3:-$kit}
 	sums_name="the kit's SHA256SUMS"
-	[ "$base" = "$kit" ] || sums_name=$base/SHA256SUMS
-	want=$(listed "$1" "$base/SHA256SUMS")
+	if [ "$base" = "$kit" ]; then
+		want=$(listed "$1")
+	else
+		sums_name=$base/SHA256SUMS
+		want=$(listed "$1" "$base/SHA256SUMS")
+	fi
 	[ -n "$want" ] || {
-		printf '%s\n' "$1: not listed in $base/SHA256SUMS" >&2
+		printf '%s\n' "$1: not listed in $sums_name" >&2
 		return 1
 	}
 	cp -- "$base/$1" "$2"
@@ -148,30 +162,21 @@ url() {
 	END { print "file://" out }'
 }
 
-# as_root SCRIPT WHAT ARGS...: kit/scripts/SCRIPT's root half (--as-root ARGS) as root, through
-# pkexec with a graphical session, else sudo; WHAT says what for. Root runs a copy in the run
-# dir, checked against SHA256SUMS before the prompt: root reads the script only once the prompt
-# closes, and anyone who can write the drive could swap the drive's file while it waits. Root
-# halves come before the script sources this file, so the copy needs nothing beside it.
+# as_root WHAT ARGS...: this script's root half (--as-root ARGS) as root, through pkexec with a
+# graphical session, else sudo; WHAT says what for. Root runs the script's checked copy, the one
+# running now: root reads it only once the prompt closes, and the drive's file may be anything by
+# then. Root halves come before the script sources this file, so the copy needs nothing beside it.
 as_root() {
-	what=$2
-	rundir
-	self=$run/root-$1
-	fetch "scripts/$1" "$self" || exit 1
-	shift 2
-	sh=$(command -v sh)
-	case $sh in
-	/*) ;;
-	*) sh=/bin/sh ;;
-	esac
+	what=$1
+	shift
 	if [ "$(id -u)" = 0 ]; then
-		"$sh" "$self" --as-root "$@"
+		"$sh" "$script" --as-root "$@"
 	elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && command -v pkexec >/dev/null 2>&1; then
 		echo "asking for root through pkexec to $what"
-		pkexec "$sh" "$self" --as-root "$@"
+		pkexec "$sh" "$script" --as-root "$@"
 	elif command -v sudo >/dev/null 2>&1; then
 		echo "asking for root through sudo to $what"
-		sudo -- "$sh" "$self" --as-root "$@"
+		sudo -- "$sh" "$script" --as-root "$@"
 	else
 		die "root is needed to $what: run this from a desktop session (pkexec) or with sudo installed"
 	fi
@@ -248,7 +253,6 @@ use_age() {
 		return 0
 	fi
 	[ -n "$tarball" ] || die "age is not installed and the kit has no age for linux-$goarch"
-	rundir
 	fetch "age/$tarball" "$run/age.tar.gz" || exit 1
 	tar -xzf "$run/age.tar.gz" -C "$run" age/age
 	age=$run/age/age
@@ -269,3 +273,45 @@ identity() {
 	done
 	return 1
 }
+
+# kit_sh REL ARGS...: the kit script REL (this script's kit_also), run from its checked copy in a
+# run directory of its own inside this one, with the same SHA256SUMS copy.
+kit_sh() {
+	sub=$(mktemp -d "$run/sub.XXXXXX")
+	cp -R -- "$run/SHA256SUMS" "$run/scripts" "$sub/"
+	f=$1
+	shift
+	PRESERVER_KIT=$kit PRESERVER_KIT_RUN=$sub "$sh" "$sub/$f" "$@"
+}
+
+# Started from the drive: the copies described at the top, then the script again from its copy.
+if [ -z "$script" ]; then
+	here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+	case $here/ in
+	"$kit"/scripts/*) ;;
+	*) die "$0 is not in the scripts folder of a kit" ;;
+	esac
+	base=${XDG_CACHE_HOME:-}
+	case $base in
+	/*) ;;
+	*) base=$HOME/.cache ;;
+	esac
+	case $base in
+	/*) ;;
+	*) die "HOME is not an absolute path" ;;
+	esac
+	# Under the user's cache: home is rarely noexec, /tmp often is. The template is absolute, so
+	# it cannot be read as an option.
+	mkdir -p -- "$base/preserver"
+	run=$(mktemp -d "$base/preserver/kit-run.XXXXXX")
+	[ -f "$kit/SHA256SUMS" ] || die "$kit/SHA256SUMS is missing: the kit is incomplete"
+	cp -- "$kit/SHA256SUMS" "$run/SHA256SUMS"
+	script=$run/${here#"$kit"/}/${0##*/}
+	for f in "${script#"$run"/}" scripts/common.sh ${kit_also:+"$kit_also"}; do
+		mkdir -p -- "$run/${f%/*}"
+		fetch "$f" "$run/$f" || exit 1
+	done
+	PRESERVER_KIT=$kit PRESERVER_KIT_RUN=$run
+	export PRESERVER_KIT PRESERVER_KIT_RUN
+	exec "$sh" "$script" "$@"
+fi

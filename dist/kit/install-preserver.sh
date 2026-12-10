@@ -14,7 +14,6 @@ rel=preserver/release
 [ -f "$kit/$rel/preserver-install.tar.gz" ] || die "the kit has no preserver-install.tar.gz"
 command -v bash >/dev/null 2>&1 || die "bash is not installed; the release's install.sh needs it"
 
-rundir
 mkdir -- "$run/release"
 for f in "$kit/$rel"/*; do
 	[ -f "$f" ] || continue

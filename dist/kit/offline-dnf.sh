@@ -101,7 +101,7 @@ case $#,${1:-} in
 0,) remove= ;;
 1,--remove) remove=1 ;;
 *)
-	echo "usage: sh $0 [--remove]" >&2
+	echo "usage: sh $me [--remove]" >&2
 	exit 2
 	;;
 esac
@@ -111,7 +111,7 @@ if [ -n "$remove" ]; then
 		echo "$repo_file is not there; nothing to remove"
 		exit 0
 	fi
-	as_root offline-dnf.sh "remove $repo_file" remove || die "removing $repo_file failed"
+	as_root "remove $repo_file" remove || die "removing $repo_file failed"
 	[ ! -e "$repo_file" ] || die "$repo_file is still there"
 	[ ! -e "$key_file" ] || die "$key_file is still there"
 	echo "Removed $repo_file and $key_file"
@@ -128,7 +128,6 @@ fi
 
 key=offline/keys/fedora.gpg
 key_sum=$(listed "$key")
-rundir
 fetch "$key" "$run/fedora.gpg" || exit 1
 
 release_url=$(url "$release")
@@ -146,7 +145,7 @@ set_up() {
 if set_up; then
 	echo "$repo_file is already set up for this drive"
 else
-	as_root offline-dnf.sh "write $repo_file and $key_file" write "$release_url" "$updates_url" "$run/fedora.gpg" "$key_sum" ||
+	as_root "write $repo_file and $key_file" write "$release_url" "$updates_url" "$run/fedora.gpg" "$key_sum" ||
 		die "writing $repo_file failed"
 	set_up || die "$repo_file or $key_file does not hold what was written"
 	echo "Wrote $repo_file and $key_file"

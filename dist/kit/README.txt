@@ -21,9 +21,11 @@ made to a FAT or exFAT drive the kit is one file, kit.tar: extract it first with
 the kit/ directory it makes. The scripts that read the drive's repos or toolchains refuse to run
 from a kit anywhere else.
 
-Every program the scripts use, and the part of a script that runs as root, is first copied into
-a private directory under ~/.cache/preserver (Windows: %LOCALAPPDATA%\preserver), checked
-against SHA256SUMS there, and run from that copy. The directory is removed when the script ends.
+Every program the scripts use, and each script itself, is first copied into a private directory
+under ~/.cache/preserver (Windows: %LOCALAPPDATA%\preserver), checked against SHA256SUMS there,
+and run from that copy. SHA256SUMS is copied there too when the script starts, and every later
+check reads that copy, so a change to the drive while a script waits for you (a password prompt,
+a question) cannot change the script or the files it checked. The directory is removed when the script ends.
 
 
 What is in the kit
@@ -175,7 +177,9 @@ the packages lorax, lorax-lmc-novirt and pykickstart; when one is missing the sc
 dnf command (offline-dnf.sh can make the drive the source) and stops. livemedia-creator runs as
 root, once, and takes a while; the ISO goes to preserver/builds/live-<date>.iso. Every package in
 the image is checked against the Fedora keys in offline/keys/fedora.gpg and must be the drive's
-own file; one that is not fails the build. builds/ is not copied to other drives.
+own file; one that is not fails the build. That check runs after the installer is done, and the
+installer checks no signatures and runs each package's install scripts as root on this machine:
+build only from a drive nobody else could have written to. builds/ is not copied to other drives.
 
 
 Rebuilding a Fedora package

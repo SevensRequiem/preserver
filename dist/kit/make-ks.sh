@@ -12,7 +12,7 @@ export LC_ALL=C
 . "$(dirname -- "$0")/common.sh"
 
 usage() {
-	echo "usage: sh $0 [--release N] [--arch ARCH] [--no-updates] [--out FILE]" >&2
+	echo "usage: sh $me [--release N] [--arch ARCH] [--no-updates] [--out FILE]" >&2
 	echo "  N is the Fedora release (default: the newest the drive holds), ARCH the target machine's (default x86_64)" >&2
 	exit 2
 }

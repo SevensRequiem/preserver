@@ -237,6 +237,8 @@ cat >"$fakes/findmnt" <<'FINDMNT'
 # Answers "findmnt -n -r -o TARGET -T PATH" for FAKE_MNT, escaped the way -r escapes, and the
 # drive's UUID, SOURCE and FSROOT.
 [ "$1 $2 $3 $5" = "-n -r -o -T" ] || exit 64
+# $ROOTLOG.early plays a change to the drive after a script started and before it asks anything.
+[ ! -x "$ROOTLOG.early" ] || "$ROOTLOG.early"
 case $4 in
 TARGET) ;;
 UUID) printf '%s\n' "${FAKE_UUID-1234-ABCD}"; exit 0 ;;
@@ -267,8 +269,8 @@ SUDO
 chmod +x "$fakes"/*
 rf=$t/etc/yum.repos.d/preserver-offline.repo
 kf=$t/etc/pki/rpm-gpg/preserver-offline-fedora.gpg
-# The root halves run from the run dir, never from the drive.
-runroot="$XDG_CACHE_HOME/preserver/kit-run\.[^/ ]*/root-"
+# Scripts, and so their root halves, run from checked copies in the run dir, never from the drive.
+runroot="$XDG_CACHE_HOME/preserver/kit-run\.[^/ ]*/scripts/"
 osrel() { printf 'NAME="Fedora Linux"\nID=%s\nVERSION_ID=%s\n' "$1" "$2" >"$t/etc/os-release"; }
 osrel fedora 45
 
@@ -291,18 +293,18 @@ export FAKE_MNT=$mnt
 fed="file://$t/media/My%20Drive/preserver/public/repo-fedora/fedora"
 
 # dnf GUI|TTY ARGS...: runs offline-dnf.sh from the drive at $FAKE_MNT, with a graphical session
-# or without one.
+# or without one. KIT_SH picks the shell that starts it (sh by default).
 dnf() {
 	local d=
 	[ "$1" = GUI ] && d=:0
 	shift
 	: >"$ROOTLOG"
-	DISPLAY=$d PATH=$fakes:$base "$t/base/sh" "$FAKE_MNT/preserver/kit/scripts/offline-dnf.sh" "$@" >"$t/out" 2>&1
+	DISPLAY=$d PATH=$fakes:$base "${KIT_SH:-$t/base/sh}" "$FAKE_MNT/preserver/kit/scripts/offline-dnf.sh" "$@" >"$t/out" 2>&1
 }
 no_root() { [ ! -s "$ROOTLOG" ] || fail "$1: asked for root: $(cat "$ROOTLOG")"; }
 
 dnf GUI || fail "offline-dnf with a graphical session"
-[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^pkexec /.*/sh ${runroot}offline-dnf\.sh --as-root write .* ${runroot%root-}fedora\.gpg [0-9a-f]\{64\}$" "$ROOTLOG" ||
+[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^pkexec /.*/sh ${runroot}offline-dnf\.sh --as-root write .* ${runroot%scripts/}fedora\.gpg [0-9a-f]\{64\}$" "$ROOTLOG" ||
 	fail "not one pkexec call: $(cat "$ROOTLOG")"
 grep -qx "baseurl=$fed/releases/45/Everything/$arch/os" "$rf" && grep -qx "baseurl=$fed/updates/45/Everything/$arch" "$rf" ||
 	fail "baseurls: $(cat "$rf")"
@@ -329,7 +331,7 @@ ok "a key copy that is not the kit's key is written again"
 rm "$rf" "$kf"
 ds=$mnt/preserver/kit/scripts/offline-dnf.sh
 printf '#!/bin/sh\ntouch %s\n' "'$t/swapped'" >"$t/evil.sh"
-# mv, not a rewrite in place: the user half still reads its own file, as sh does a script.
+# mv, a new file; the case after the next rewrites the file in place.
 printf '#!/bin/sh\nmv -f %s %s\n' "'$t/evil.sh'" "'$ds'" >"$ROOTLOG.hook"
 chmod +x "$ROOTLOG.hook"
 dnf TTY || fail "offline-dnf with the script swapped at the prompt"
@@ -338,6 +340,43 @@ grep -q swapped "$ds" || fail "the hook did not swap the script"
 [ ! -e "$t/swapped" ] && [ -f "$rf" ] && [ -f "$kf" ] || fail "root ran the drive's script, not the checked copy"
 cp "$repo/dist/kit/offline-dnf.sh" "$ds"
 ok "root runs the checked copy of the script, not the drive's file swapped at the prompt"
+
+# The script and its SHA256SUMS line changed together after the script started (here while it
+# looks for the drive; ventoy-stick and rebuild-srpm wait for an answer before they ask for root):
+# every check reads the SHA256SUMS copy taken at the start, so root runs the script as it was.
+rm "$rf" "$kf"
+ks=$mnt/preserver/kit/SHA256SUMS
+cp "$ks" "$t/sums.bak"
+printf '#!/bin/sh\ntouch %s\n' "'$t/early'" >"$t/evil.keep"
+cp "$t/evil.keep" "$t/evil.sh"
+esum=$(sha256sum <"$t/evil.sh")
+awk -v s="${esum%% *}" 'substr($0, 67) == "scripts/offline-dnf.sh" { $0 = s "  scripts/offline-dnf.sh" } { print }' "$ks" >"$t/sums.evil"
+printf '#!/bin/sh\n[ ! -e %s ] || mv -f %s %s\n[ ! -e %s ] || mv -f %s %s\n' "'$t/evil.sh'" "'$t/evil.sh'" "'$ds'" \
+	"'$t/sums.evil'" "'$t/sums.evil'" "'$ks'" >"$ROOTLOG.early"
+chmod +x "$ROOTLOG.early"
+dnf GUI || fail "offline-dnf with the script and SHA256SUMS changed after it started"
+rm "$ROOTLOG.early"
+cmp -s "$t/evil.keep" "$ds" && grep -q "^${esum%% *}  scripts/offline-dnf.sh$" "$ks" || fail "the hook did not change the script and SHA256SUMS"
+[ ! -e "$t/early" ] && [ -f "$rf" ] && [ -f "$kf" ] || fail "root ran a script SHA256SUMS listed only after the start"
+cp "$repo/dist/kit/offline-dnf.sh" "$ds"
+cp "$t/sums.bak" "$ks"
+ok "a script and SHA256SUMS line changed together after the start never reach root"
+
+# bash goes back to the script file before every command it forks and reads on from there, so a
+# script read from the drive would run a tail rewritten in place while the prompt waits, as the
+# user, with sudo's timestamp still fresh. Started by bash, the script runs from its copy.
+rm "$rf" "$kf"
+awk -v t="$t" '{ print } /as_root "write/ { seen = 1 } seen && /^fi$/ { print "touch \047" t "/tail\047"; exit }' "$ds" >"$t/tail.sh"
+grep -q "/tail'$" "$t/tail.sh" || fail "no tail to write"
+printf '#!/bin/sh\ncat %s >%s\n' "'$t/tail.sh'" "'$ds'" >"$ROOTLOG.hook"
+chmod +x "$ROOTLOG.hook"
+KIT_SH=$t/base/bash dnf TTY || fail "offline-dnf under bash with the script's tail rewritten at the prompt"
+rm "$ROOTLOG.hook"
+cmp -s "$t/tail.sh" "$ds" || fail "the hook did not rewrite the script"
+[ ! -e "$t/tail" ] && [ -f "$rf" ] && [ -f "$kf" ] || fail "the script ran its tail as rewritten on the drive"
+grep -q "install and upgrade from it" "$t/out" || fail "the script's own tail did not run: $(cat "$t/out")"
+cp "$repo/dist/kit/offline-dnf.sh" "$ds"
+ok "nothing past the start is read from the drive's script, even by bash after a prompt"
 
 echo '# altered' >>"$ds"
 rm "$rf" "$kf"
@@ -878,10 +917,17 @@ FAKE_MISSING="lorax-lmc-novirt pykickstart" bl && fail "build-live without lorax
 grep -qF "sudo dnf install lorax-lmc-novirt pykickstart" "$t/out" && grep -qF "sudo dnf --repo='preserver-offline*' install lorax-lmc-novirt pykickstart" "$t/out" &&
 	no_root "missing packages" && ok "missing host packages are named with the dnf command, nothing installed" || fail "no package message"
 
+# livemedia-creator reads the kickstart once the prompt closes and runs its %post --nochroot as
+# root on the host, so while the prompt waits no kickstart may be on the drive to be swapped.
+printf '#!/bin/sh\nfind %s -name "*.ks" >>%s\n' "'$mnt/preserver/builds'" "'$t/ks-on-drive'" >"$ROOTLOG.hook"
+chmod +x "$ROOTLOG.hook"
+: >"$t/ks-on-drive"
 bl || fail "build-live"
+rm "$ROOTLOG.hook"
+[ ! -s "$t/ks-on-drive" ] || fail "a kickstart was on the drive at the prompt: $(cat "$t/ks-on-drive")"
 [ "$(wc -l <"$ROOTLOG")" -eq 1 ] &&
-	grep -q "^sudo -- /.*/sh ${runroot}build-live\.sh --as-root $mnt/preserver/builds/\.live-[^/]*/live.ks $mnt/preserver/builds/\.live-[^/ ]* 45 1000:1000$" "$ROOTLOG" ||
-	fail "not one sudo call: $(cat "$ROOTLOG")"
+	grep -q "^sudo -- /.*/sh ${runroot}build-live\.sh --as-root ${runroot%scripts/}live\.ks $mnt/preserver/builds/\.live-[^/ ]* 45 1000:1000$" "$ROOTLOG" ||
+	fail "not one sudo call with the run dir's kickstart: $(cat "$ROOTLOG")"
 [ "$(cat "$live")" = iso ] || fail "no ISO at $live"
 [ -z "$(find "$mnt/preserver/builds" -name '.live-*')" ] || fail "work dir left behind"
 for a in --make-iso --no-virt --ks --resultdir; do grep -qx -- "$a" "$t/lmc.args" || fail "livemedia-creator without $a"; done
