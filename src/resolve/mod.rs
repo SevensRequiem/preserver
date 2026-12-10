@@ -317,7 +317,7 @@ impl Resolver<'_> {
             all.into_iter()
                 .filter(|c| !c.draft && re.is_match(&c.tag_name))
                 .reduce(|best, c| {
-                    if listing::ver_less(&best.tag_name, &c.tag_name) {
+                    if listing::ver_cmp(&best.tag_name, &c.tag_name).is_lt() {
                         c
                     } else {
                         best
@@ -518,6 +518,42 @@ pub(crate) mod tests {
             plain_http: true,
             stop: &never,
         }
+    }
+
+    /// Holds a version comparator to what `sort_by` needs, a total order: antisymmetric,
+    /// transitive, and equal only for equal strings. The names differ only in leading zeros
+    /// and separators, which once made `02_11` equal to both `2.11` and `2_11` while those two
+    /// differed; a sort may panic on such a comparator past 20 elements.
+    pub(crate) fn total_order(cmp: fn(&str, &str) -> std::cmp::Ordering) {
+        let mut v: Vec<String> = Vec::new();
+        for major in ["2", "02"] {
+            for sep in [".", "_", "%20"] {
+                for minor in ["11", "011", "9"] {
+                    for tail in ["", "a", "_A", "_ErrataA"] {
+                        v.push(format!("{major}{sep}{minor}{tail}"));
+                    }
+                }
+            }
+        }
+        v.extend(["", "a", "2", "02", "x9", "9x", "99999999999999999999999"].map(String::from));
+        for a in &v {
+            for b in &v {
+                let ab = cmp(a, b);
+                assert_eq!(ab, cmp(b, a).reverse(), "{a} vs {b}");
+                assert_eq!(ab.is_eq(), a == b, "{a} vs {b}");
+                if ab.is_gt() {
+                    continue;
+                }
+                for c in &v {
+                    if cmp(b, c).is_le() {
+                        assert!(cmp(a, c).is_le(), "{a} <= {b} <= {c}");
+                    }
+                }
+            }
+        }
+        let mut sorted = v.clone();
+        sorted.sort_by(|a, b| cmp(a, b));
+        assert!(sorted.windows(2).all(|w| cmp(&w[0], &w[1]).is_lt()));
     }
 
     fn http(resolve: Resolve) -> Source {

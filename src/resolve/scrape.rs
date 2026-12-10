@@ -3,8 +3,8 @@
 //! confined to an allowlist (scrape) or the start page's directory (crawl).
 
 use super::href::{self, Link};
-use super::listing::{join, percent_decode, ver_less};
-use super::{Item, Resolver, dir_url, hex, name_byte, url_base, valid_file_name};
+use super::listing::{join, percent_bytes, percent_decode, ver_cmp};
+use super::{Item, Resolver, dir_url, hex, name_byte, url_base};
 use crate::catalog::Source;
 use crate::net::download::HttpStatus;
 use anyhow::{Context, Result, bail};
@@ -23,8 +23,8 @@ const DIR_TRIES: usize = 3;
 /// The numbers in a version, left to right, then the letters it ends in, then the whole
 /// string: `2_10` and `2.11` compare by 2,10 against 2,11 whatever the separators, and an
 /// errata letter outranks none and an earlier one (`6_5` < `6.5a`, `2_8_A` < `2.8B`,
-/// `6_0_Errata_A` < `6_0_Errata_B`) without the separators' bytes deciding. A percent escape
-/// is a separator: the 20 of `2_6%20Errata%20A` is no number.
+/// `6_0_Errata_A` < `6_0_ErrataB` < `6_0_C`) without the separators' bytes deciding. A
+/// percent escape is a separator: the 20 of `2_6%20Errata%20A` is no number.
 fn newer(a: &str, b: &str) -> Ordering {
     fn plain(s: &str) -> String {
         let mut out = String::with_capacity(s.len());
@@ -46,24 +46,38 @@ fn newer(a: &str, b: &str) -> Ordering {
             .collect()
     }
     fn letters(s: &str) -> String {
-        s.rsplit(|c: char| !c.is_ascii_alphabetic())
+        let run = s
+            .rsplit(|c: char| !c.is_ascii_alphabetic())
             .next()
             .unwrap_or_default()
-            .to_ascii_lowercase()
+            .to_ascii_lowercase();
+        // `ErrataA`, written with no separator, is the letter A: the run "errataa" would
+        // otherwise rank by its 'e', above a later `Errata_B` or `C`.
+        match run.strip_prefix("errata") {
+            Some(letter) if !letter.is_empty() => letter.to_string(),
+            _ => run,
+        }
     }
     let (pa, pb) = (plain(a), plain(b));
     nums(&pb)
         .cmp(&nums(&pa))
         .then_with(|| letters(&pb).cmp(&letters(&pa)))
-        .then_with(|| {
-            if ver_less(b, a) {
-                Ordering::Less
-            } else if ver_less(a, b) {
-                Ordering::Greater
-            } else {
-                Ordering::Equal
-            }
+        .then_with(|| ver_cmp(b, a))
+}
+
+/// A linked file's name: `url_base` decoded, with a space (`%20`), a byte sequence that is
+/// not UTF-8 or any other character a file name may not hold turned into one `_`, so the
+/// file is still taken rather than refused by `resolve`, which fails the whole set, or left
+/// out. A name still invalid (not starting with a letter or digit) is left for `resolve` to
+/// refuse.
+fn held_name(base: &str) -> String {
+    String::from_utf8_lossy(&percent_bytes(base))
+        .chars()
+        .map(|c| match u8::try_from(c) {
+            Ok(b) if name_byte(b) => c,
+            _ => '_',
         })
+        .collect()
 }
 
 /// `scheme://authority`'s authority, lower-cased; `None` with userinfo, which would put the
@@ -169,20 +183,7 @@ impl Resolver<'_> {
                 .or_else(|| g.get(1))
                 .map_or("", |m| m.as_str())
                 .to_string();
-            // A space (`%20`) or any other byte a file name may not hold becomes `_`, so a
-            // newest file named that way is not refused by `resolve`, failing the whole set.
-            // A name still invalid (not starting with a letter or digit) is left for `resolve`
-            // to refuse.
-            let Some(name) = percent_decode(url_base(&u)).map(|n| {
-                n.chars()
-                    .map(|c| match u8::try_from(c) {
-                        Ok(b) if name_byte(b) => c,
-                        _ => '_',
-                    })
-                    .collect::<String>()
-            }) else {
-                continue;
-            };
+            let name = held_name(url_base(&u));
             cands.push((
                 group("f"),
                 ver.clone(),
@@ -249,9 +250,16 @@ impl Resolver<'_> {
         let mut read: u64 = 0;
         let mut items = Vec::new();
         while let Some((url, hops)) = queue.pop_front() {
-            let Some(name) = percent_decode(url_base(&url)).filter(|n| valid_file_name(n)) else {
-                continue;
-            };
+            // Mapped as `scrape` maps it, never left out: a dropped file is a cut-off tree. A
+            // name still invalid fails the resolve in `resolve`.
+            let name = held_name(url_base(&url));
+            if percent_decode(url_base(&url)).as_deref() != Some(name.as_str()) {
+                tracing::warn!(
+                    "{}: {} saved as {name}; the pages' links to it miss it offline",
+                    s.name,
+                    super::shown(&url)
+                );
+            }
             let page = std::path::Path::new(&name)
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
@@ -308,9 +316,17 @@ impl Resolver<'_> {
                 let Some(u) = join(&url, &l.href) else {
                     continue;
                 };
-                let flat = u
-                    .strip_prefix(&prefix)
-                    .is_some_and(|rest| !rest.is_empty() && !rest.contains(['/', '?']));
+                // Decoded too: `%2e%2e`, `..%2Fx` or `..%5Cx` is no file in this directory,
+                // and a server may resolve it outside.
+                let flat = u.strip_prefix(&prefix).is_some_and(|rest| {
+                    let name = percent_bytes(rest);
+                    !rest.contains(['/', '?'])
+                        && !name.is_empty()
+                        && !name.contains(&b'/')
+                        && !name.contains(&b'\\')
+                        && name != b"."
+                        && name != b".."
+                });
                 if !flat || !self.web(&u) || !seen.insert(u.clone()) {
                     continue;
                 }
@@ -381,7 +397,7 @@ fn product_links(page: &str) -> Result<Vec<Link>> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{downloader, resolver, serve};
+    use super::super::tests::{downloader, resolver, serve, total_order};
     use super::*;
     use crate::catalog::{Catalog, Kind, Resolve};
     use std::fmt::Write as _;
@@ -404,6 +420,13 @@ mod tests {
             ("6.6_Errata_A", "6.6"),
             ("2_6_Errata_B", "2_6%20Errata%20A"),
             ("6_5A", "6.5"),
+            // An errata letter with no separator before it ranks by that letter alone.
+            ("2_12_Errata_B", "2_12_ErrataA"),
+            ("2_12_C", "2_12_ErrataA"),
+            ("2_11_B", "2_11_ErrataA"),
+            ("6_0_Errata_B", "6_0_ErrataA"),
+            ("6_0_ErrataB", "6_0_Errata_A"),
+            ("2_12_ErrataA", "2_12"),
         ] {
             assert_eq!(newer(later, earlier), Ordering::Less, "{later} > {earlier}");
             assert_eq!(
@@ -412,6 +435,7 @@ mod tests {
                 "{later} > {earlier}"
             );
         }
+        total_order(newer);
     }
 
     #[test]
@@ -440,6 +464,11 @@ mod tests {
             (
                 br#"<a href="/res/UEFI_Spec_2_13%E2%80%93x.pdf">a</a>"#.as_slice(),
                 Ok("UEFI_Spec_2_13_x.pdf"),
+            ),
+            // Escapes that are not UTF-8 (a Latin-1 é) are no reason to skip the newest file.
+            (
+                br#"<a href="/res/UEFI_Spec_2_12.pdf">a</a> <a href="/res/UEFI_Spec_2_13%E9.pdf">b</a>"#,
+                Ok("UEFI_Spec_2_13_.pdf"),
             ),
             (
                 br#"<a href="/res/UEFI_Spec_2_13_x.pdf">a</a> <a href="/res/UEFI%20Spec%202_13%20x.pdf">b</a>"#,
@@ -981,6 +1010,53 @@ mod tests {
         s.url = srv.url("gabi/latest/gone.html");
         let err = format!("{:#}", r.resolve(&s).unwrap_err());
         assert!(err.contains("404"), "{err}");
+    }
+
+    #[test]
+    fn a_crawl_maps_names_a_file_cannot_hold() {
+        let index = br#"<a href="Lecture%201.pdf">1</a> <a href="Notes%E9.txt">n</a>
+            <a href="%2e%2e">dots</a> <a href="..%2Fx.html">slash</a> <a href="..%5Cx.html">bs</a>
+            <a href="%2E">dot</a>"#;
+        let srv = serve(&[
+            ("t/index.html", index),
+            ("t/Lecture%201.pdf", b"pdf"),
+            ("t/Notes%E9.txt", b"txt"),
+        ]);
+        let dl = downloader();
+        let r = resolver(&dl, "");
+        let items = r.resolve(&crawl(srv.url("t/index.html"))).unwrap();
+        let got: Vec<_> = items
+            .iter()
+            .map(|i| (i.name.as_str(), i.url.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("index.html", srv.url("t/index.html").as_str()),
+                ("Lecture_1.pdf", srv.url("t/Lecture%201.pdf").as_str()),
+                ("Notes_.txt", srv.url("t/Notes%E9.txt").as_str()),
+            ]
+        );
+        let paths: Vec<_> = srv.hits().into_iter().map(|h| h.path).collect();
+        let tree = ["t/index.html", "t/Lecture%201.pdf", "t/Notes%E9.txt"];
+        assert!(
+            paths.iter().all(|p| tree.contains(&p.as_str())),
+            "{paths:?}"
+        );
+
+        // A mapped name that is still no file name fails the crawl, never shrinks it.
+        let srv = serve(&[
+            ("t/index.html", br#"<a href="%20x.pdf">x</a>"#),
+            ("t/%20x.pdf", b"x"),
+        ]);
+        let err = format!(
+            "{:#}",
+            r.resolve(&crawl(srv.url("t/index.html"))).unwrap_err()
+        );
+        assert!(
+            err.contains("bad or duplicate file name \"_x.pdf\""),
+            "{err}"
+        );
     }
 
     /// A start page linking `n` files, all of them served.
