@@ -7,6 +7,9 @@ Run the scripts with sh, never directly: the drive may not allow running program
   sh kit/scripts/restore-github.sh DIR DEST     restore every GitHub repo (Linux)
   sh kit/scripts/install-preserver.sh           install preserver (Linux)
   sh kit/scripts/offline-dnf.sh [--remove]      install Fedora packages from the drive
+  sh kit/scripts/make-ks.sh                     install Fedora on another machine from the drive
+  sh kit/scripts/ventoy-stick.sh /dev/sdX       make a bootable Ventoy stick (erases the stick)
+  sh kit/scripts/build-live.sh                  build a Fedora live ISO from the drive
   kit\scripts\restore.bat FILE DEST             restore one backup (Windows)
 
 Run them from the drive's preserver/ directory, or give the full path to the script. On a copy
@@ -100,6 +103,62 @@ release than the drive holds, the script says which ones the drive has and chang
   sh kit/scripts/offline-dnf.sh --remove
 
 deletes the file again.
+
+
+Installing Fedora from the drive
+--------------------------------
+
+  sh kit/scripts/make-ks.sh [--release N] [--arch ARCH] [--no-updates]
+
+writes a kickstart, preserver/kit-extra/ks-<UUID>.cfg, and prints the two boot arguments that
+point the Fedora netinst at it and at the drive's Fedora mirror (the newest release the drive
+holds, for x86_64 unless --arch says otherwise). Boot the netinst with the drive plugged in, add
+the arguments to the kernel line, and the installer takes every package from the drive: no
+network needed. The kickstart names only the install source, the updates repository and a
+minimal package set. It never chooses, wipes or partitions a disk: the installer asks for the
+disk, the user and the language as usual. The drive is found by its filesystem UUID, so it must
+be mounted as a whole filesystem, not from a subdirectory.
+
+
+A bootable Ventoy stick
+-----------------------
+
+  sh kit/scripts/ventoy-stick.sh /dev/sdX [ISO-NAME ...]
+
+installs Ventoy on the USB stick /dev/sdX, which ERASES everything on it, then copies ISOs from
+the drive's public/isos set (by default the Fedora netinst; name others to copy those instead)
+and this kit onto it. For the Fedora netinst it adds a kickstart (as make-ks.sh writes) and
+ventoy/ventoy.json, so Ventoy offers the drive install at boot. Before anything is written:
+
+  - the Ventoy release must be on the drive (public/isos/<version>/ventoy/) and match its
+    SHA256SUMS; the script never downloads it;
+  - the disk this drive is on, the disk the running system is on, and any disk with a mounted
+    filesystem are refused;
+  - the script says that it runs Ventoy2Disk.sh, a third-party script, as root, and you type the
+    disk's model and size exactly as shown.
+
+Root is asked for once (a password dialog on a desktop, sudo in a terminal), only to run
+Ventoy2Disk.sh -i; the stick is then mounted with udisksctl and filled as your user.
+
+Ventoy is trusted only as far as the HTTPS connection to GitHub it was downloaded over and the
+sha256.txt published beside it: Ventoy signs nothing. With Secure Boot on, Ventoy's boot loader
+is not signed by Microsoft: the first boot shows a blue MOK manager screen; choose "Enroll key
+from disk", pick the ENROLL_THIS_KEY_IN_MOKMANAGER.cer on the VTOYEFI partition, and reboot.
+
+
+Building a live ISO
+-------------------
+
+  sh kit/scripts/build-live.sh
+
+builds a Fedora live ISO for this machine's release and architecture from the drive's Fedora
+mirror, without a network, with preserver (/usr/local/bin/preserver) and this kit
+(/usr/local/share/preserver/kit) inside. It needs Fedora with the release the drive holds and
+the packages lorax, lorax-lmc-novirt and pykickstart; when one is missing the script prints the
+dnf command (offline-dnf.sh can make the drive the source) and stops. livemedia-creator runs as
+root, once, and takes a while; the ISO goes to preserver/builds/live-<date>.iso. Every package in
+the image is checked against the Fedora keys in offline/keys/fedora.gpg and must be the drive's
+own file; one that is not fails the build. builds/ is not copied to other drives.
 
 
 Restoring on Windows
