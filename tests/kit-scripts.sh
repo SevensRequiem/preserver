@@ -763,6 +763,48 @@ grep -q "cannot open /dev/sdb (unplugged?); nothing was written" "$t/out" || fai
 target
 ok "the root half refuses a disk swapped in under the same name, mounted or unplugged while the password prompt waited"
 
+# $t/rewrite DIR NAME TEXT: writes TEXT to DIR/NAME and puts its hash on NAME's line in
+# DIR/SHA256SUMS, as someone who can write the drive would while a prompt waits.
+cat >"$t/rewrite" <<'REWRITE'
+#!/bin/sh
+set -e
+printf '%s\n' "$3" >"$1/$2"
+s=$(sha256sum <"$1/$2")
+awk -v s="${s%% *}" -v n="$2" 'substr($0, 67) == n { $0 = s "  " n } { print }' "$1/SHA256SUMS" >"$1/SHA256SUMS.new"
+mv "$1/SHA256SUMS.new" "$1/SHA256SUMS"
+REWRITE
+chmod +x "$t/rewrite"
+dk=$mnt/preserver/kit
+# at_prompt DIR NAME TEXT: $t/rewrite as the hook the fake sudo runs while its prompt waits.
+at_prompt() {
+	printf '#!/bin/sh\n%s %s %s %s\n' "'$t/rewrite'" "'$1'" "'$2'" "'$3'" >"$ROOTLOG.hook"
+	chmod +x "$ROOTLOG.hook"
+}
+cp "$dk/SHA256SUMS" "$t/kit-sums.bak"
+cp "$dk/offline/keys/fedora.gpg" "$t/kit-key.bak"
+cp "$isos/SHA256SUMS" "$t/isos-sums.bak"
+cp "$isos/fedora-netinst/$fiso" "$t/iso.bak"
+target
+at_prompt "$dk" offline/keys/fedora.gpg "other keys"
+vs /dev/sdb && fail "ready with a kit changed together with its SHA256SUMS at the prompt"
+rm "$ROOTLOG.hook"
+[ "$(cat "$stick/kit/offline/keys/fedora.gpg")" = "other keys" ] || fail "the hook did not change the kit before it was copied"
+grep -q "the kit's SHA256SUMS on the drive changed after this script started" "$t/out" && ! grep -q "is ready" "$t/out" ||
+	fail "no refusal of a kit changed at the prompt: $(cat "$t/out")"
+cp "$t/kit-sums.bak" "$dk/SHA256SUMS"
+cp "$t/kit-key.bak" "$dk/offline/keys/fedora.gpg"
+target
+at_prompt "$isos" "fedora-netinst/$fiso" "other netinst"
+vs /dev/sdb && fail "ready with an ISO changed together with its SHA256SUMS at the prompt"
+rm "$ROOTLOG.hook"
+grep -q "the copy of $fiso on the stick does not match $isos/SHA256SUMS as it was when this script started" "$t/out" &&
+	! grep -q "is ready" "$t/out" || fail "no refusal of an ISO changed at the prompt: $(cat "$t/out")"
+cp "$t/isos-sums.bak" "$isos/SHA256SUMS"
+cp "$t/iso.bak" "$isos/fedora-netinst/$fiso"
+target
+clean_run "kit changed at the prompt"
+ok "a kit file or an ISO changed on the drive together with its SHA256SUMS line while the prompt waits is refused on the stick"
+
 target
 vs GUI /dev/sdb "$fiso" debian-13.2.0-amd64-netinst.iso || fail "ventoy-stick with a graphical session"
 grep -q "^pkexec /.*/sh .*ventoy-stick.sh --as-root .* /dev/sdb disk 30752636928 7 4C53  SanDisk\\\\x20Ultra$" "$ROOTLOG" && [ -f "$stick/debian-13.2.0-amd64-netinst.iso" ] ||
@@ -939,6 +981,20 @@ ok "build-live runs livemedia-creator once through sudo, checks every package, p
 bl && fail "built over an existing ISO"
 grep -q "already exists" "$t/out" && no_root "existing ISO" && ok "an existing ISO of the day is refused" || fail "no refusal"
 rm "$live"
+
+# The %post copies the kit long after the prompt: a kit file changed on the drive together with
+# its SHA256SUMS line while the prompt waits keeps the kit out of the image and fails the build.
+at_prompt "$dk" offline/keys/fedora.gpg "other keys"
+bl && fail "build-live with the kit changed together with its SHA256SUMS at the prompt"
+rm "$ROOTLOG.hook"
+[ "$(cat "$dk/offline/keys/fedora.gpg")" = "other keys" ] || fail "the hook did not change the kit"
+grep -q "the kit's SHA256SUMS on the drive changed after build-live started" "$t/post.out" &&
+	grep -q "livemedia-creator failed" "$t/out" && [ ! -e "$live" ] || fail "no refusal of a kit changed at the prompt: $(cat "$t/post.out")"
+cp "$t/kit-sums.bak" "$dk/SHA256SUMS"
+cp "$t/kit-key.bak" "$dk/offline/keys/fedora.gpg"
+rm -rf "$mnt"/preserver/builds/.live-*
+clean_run "build-live with the kit changed"
+ok "a kit changed on the drive with its SHA256SUMS while build-live's prompt waits never goes into the image"
 
 touch "$t/lmc-fail"
 bl && fail "build-live after livemedia-creator failed"

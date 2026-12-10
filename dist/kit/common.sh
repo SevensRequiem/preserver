@@ -9,7 +9,8 @@
 # forks), so a script read from the drive would run whatever someone who can write the drive put
 # after the line it is on, also after a sudo prompt whose timestamp is still fresh. Every later
 # check reads the SHA256SUMS copy, so the kit counts as it was when the person started the
-# script, not as it is when a prompt closes.
+# script, not as it is when a prompt closes. That holds for a whole copy of the kit too (on a
+# Ventoy stick, in a live image): its SHA256SUMS must equal the copy before it is checked.
 # shellcheck shell=sh disable=SC2034 # age is read by the scripts that source this file
 
 run=
@@ -53,18 +54,16 @@ listed() {
 	awk -v f="$1" 'substr($0, 65, 2) == "  " && substr($0, 67) == f { print substr($0, 1, 64); exit }' "${2:-$run/SHA256SUMS}"
 }
 
-# fetch REL OUT [DIR]: copies DIR/REL (DIR is the kit by default) to OUT and checks the copy
-# against DIR/SHA256SUMS (for the kit, the copy taken when the script started), so what is
-# checked is what runs.
+# fetch REL OUT [DIR SUMS]: copies DIR/REL (DIR is the kit by default) to OUT and checks the copy
+# against SUMS, the run dir's copy of DIR/SHA256SUMS (for the kit, the copy taken when the script
+# started), so what is checked is what runs. A set's SHA256SUMS is copied once, before the script
+# waits for anything, and only that copy is read: a file and its line changed together while a
+# question or a password prompt waits then count for nothing.
 fetch() {
 	base=${3:-$kit}
 	sums_name="the kit's SHA256SUMS"
-	if [ "$base" = "$kit" ]; then
-		want=$(listed "$1")
-	else
-		sums_name=$base/SHA256SUMS
-		want=$(listed "$1" "$base/SHA256SUMS")
-	fi
+	[ "$base" = "$kit" ] || sums_name=$base/SHA256SUMS
+	want=$(listed "$1" "${4:-$run/SHA256SUMS}")
 	[ -n "$want" ] || {
 		printf '%s\n' "$1: not listed in $sums_name" >&2
 		return 1

@@ -157,6 +157,7 @@ updates=$(q "$updates")
 key=$(q "$run/fedora.gpg")
 bin=$(q "$bin")
 kit=$(q "$kit")
+sums=$(q "$run/SHA256SUMS")
 k=\$(mktemp -d)
 trap 'rm -rf "\$k"' EXIT
 mkdir "\$k/db" "\$k/ks"
@@ -191,6 +192,10 @@ mkdir -p "\$root/usr/local/bin" "\$root/usr/local/share/preserver"
 cp -- "\$bin" "\$root/usr/local/bin/preserver"
 chmod 755 "\$root/usr/local/bin/preserver"
 cp -R -- "\$kit" "\$root/usr/local/share/preserver/kit"
+# The kit is copied long after the prompt: its SHA256SUMS must be the one build-live took at the
+# start before it vouches for the rest.
+[ "\$(sha256sum <"\$sums")" = "\$(sha256sum <"\$root/usr/local/share/preserver/kit/SHA256SUMS")" ] ||
+	{ echo "the kit's SHA256SUMS on the drive changed after build-live started; not putting it in the image" >&2; exit 1; }
 (cd "\$root/usr/local/share/preserver/kit" && sha256sum -c --quiet SHA256SUMS)
 %end
 EOF

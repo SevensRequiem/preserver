@@ -1078,6 +1078,48 @@ fn restore_bat_never_takes_the_gui_for_the_cli() {
     }
 }
 
+// cmd re-reads a running batch file at a saved offset after every command, so restore.bat must
+// leave the drive's file before anything waits for a password, and from then on read only the
+// run dir's copies. Nothing on this host runs cmd, so this holds the text to that shape.
+#[test]
+fn restore_bat_runs_from_its_checked_copy() {
+    let (_, bat) = EMBEDDED
+        .iter()
+        .find(|(rel, _)| *rel == "scripts/restore.bat")
+        .unwrap();
+    let lines: Vec<&str> = bat.lines().map(str::trim).collect();
+    let at = |l: &str| lines.iter().position(|x| *x == l).unwrap();
+    let chain = lines
+        .iter()
+        .position(|l| l.starts_with(r#""%RUN%\restore.bat" "#))
+        .expect("no chain to the copy");
+    let copied = at(":copied");
+    assert!(chain < copied);
+    assert!(at(r#"call :fetch "scripts/restore.bat" "%RUN%\restore.bat" || ("#) < chain);
+    // Before the chain nothing waits for the person, and after it the drive's SHA256SUMS is gone.
+    for (i, l) in lines.iter().enumerate() {
+        if l.contains(r"%KIT%\SHA256SUMS") {
+            assert!(i < chain, "line {i} reads the drive's SHA256SUMS: {l}");
+        }
+        if i < chain && !l.starts_with("rem") {
+            for prompt in ["preserver.exe", "age.exe", "set /p", "pause"] {
+                assert!(!l.contains(prompt), "line {i} runs before the copy: {l}");
+            }
+        }
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains(r#"findstr /l /c:"  %~1" "%RUN%\SHA256SUMS""#))
+    );
+    // The copy deletes itself with RUN: the exit must be on the same line, already parsed.
+    let rd: Vec<&&str> = lines[copied..]
+        .iter()
+        .filter(|l| l.starts_with(r#"rd /s /q "%RUN%""#))
+        .collect();
+    assert_eq!(rd, [&r#"rd /s /q "%RUN%" 2>nul & exit /b %RC%"#]);
+}
+
 #[test]
 fn a_fetched_file_on_a_generated_name_is_refused_and_left_intact() {
     let fx = Fx::new();

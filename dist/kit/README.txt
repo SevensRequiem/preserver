@@ -25,7 +25,9 @@ Every program the scripts use, and each script itself, is first copied into a pr
 under ~/.cache/preserver (Windows: %LOCALAPPDATA%\preserver), checked against SHA256SUMS there,
 and run from that copy. SHA256SUMS is copied there too when the script starts, and every later
 check reads that copy, so a change to the drive while a script waits for you (a password prompt,
-a question) cannot change the script or the files it checked. The directory is removed when the script ends.
+a question) cannot change the script or the files it checked. The same goes for the SHA256SUMS
+of the ISOs and toolchains on the drive, and for the kit that ventoy-stick.sh and build-live.sh
+copy onto a stick or into an image. The directory is removed when the script ends.
 
 
 What is in the kit

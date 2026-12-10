@@ -115,14 +115,18 @@ for c in lsblk udisksctl; do
 done
 on_drive
 
-# The newest version of the isos set, and Ventoy in it.
+# The newest version of the isos set, and Ventoy in it. Its SHA256SUMS is read from a copy taken
+# now, before the question and the password prompt, like the kit's (common.sh): Ventoy and the
+# ISOs on the stick are held to it, so a file and its line changed while either waits are refused.
 vd=
 for d in "$archive"/public/isos/*/; do
 	if [ -f "$d/SET.toml" ] && [ -f "$d/SHA256SUMS" ]; then vd=${d%/}; fi
 done
+isums=$run/isos.sums
+if [ -n "$vd" ]; then cp -- "$vd/SHA256SUMS" "$isums"; fi
 names() {
 	[ -n "$vd" ] || return 0
-	awk 'substr($0, 65, 2) == "  " { print substr($0, 67) }' "$vd/SHA256SUMS"
+	awk 'substr($0, 65, 2) == "  " { print substr($0, 67) }' "$isums"
 }
 vrel=$(names | grep '^ventoy/ventoy-[^/]*-linux\.tar\.gz$' | tail -n 1) || :
 [ -n "$vrel" ] ||
@@ -193,7 +197,7 @@ room=$((bytes / 1024 - 65536))
 
 # Everything that can fail without root happens before the question: Ventoy is unpacked from a
 # checked copy, and a kickstart is written for each Fedora netinst.
-fetch "$vrel" "$run/ventoy.tar.gz" "$vd" || exit 1
+fetch "$vrel" "$run/ventoy.tar.gz" "$vd" "$isums" || exit 1
 mkdir -- "$run/ventoy"
 tar -xzf "$run/ventoy.tar.gz" -C "$run/ventoy" || die "unpacking ${vrel##*/} failed"
 vdir=
@@ -283,8 +287,12 @@ udisksctl unmount --block-device "$part" >/dev/null || die "udisksctl could not 
 mount_part
 for r in $isos; do
 	got=$(sha256sum <"$mnt/${r##*/}")
-	[ "${got%% *}" = "$(listed "$r" "$vd/SHA256SUMS")" ] || die "the copy of ${r##*/} on the stick does not match $vd/SHA256SUMS"
+	[ "${got%% *}" = "$(listed "$r" "$isums")" ] || die "the copy of ${r##*/} on the stick does not match $vd/SHA256SUMS as it was when this script started"
 done
+# The kit was copied after the prompt: its SHA256SUMS must be the one taken at the start before it
+# vouches for the rest.
+[ "$(sha256sum <"$run/SHA256SUMS")" = "$(sha256sum <"$mnt/kit/SHA256SUMS")" ] ||
+	die "the kit's SHA256SUMS on the drive changed after this script started; the kit on the stick is not the one checked"
 (cd "$mnt/kit" && sha256sum -c --quiet SHA256SUMS) || die "the kit on the stick does not match its SHA256SUMS"
 if [ -n "$json" ]; then
 	for f in "$run"/ks-*.cfg "$run/ventoy.json"; do

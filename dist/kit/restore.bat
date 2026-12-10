@@ -4,19 +4,22 @@ rem preserver.exe (the release build, else this host's build), copied into a pri
 rem directory and checked against the kit's SHA256SUMS there; without one, the kit's age.exe
 rem decrypts the file, which then needs git (a .bundle) or tar with zstd (a .tar.zst).
 rem Run it as: kit\scripts\restore.bat FILE DEST
+rem
+rem Before anything else it copies the kit's SHA256SUMS and itself into the run directory, checks
+rem its copy against that SHA256SUMS copy and goes on in the copy. cmd reads a batch file while
+rem it runs it, going back to the file at a saved offset after every command, so a script run
+rem from the drive would run whatever someone who can write the drive put past the current line
+rem while preserver or age waits for the password. The copy is started without call, which ends
+rem the drive file's run for good, and every later check reads the SHA256SUMS copy, so the kit
+rem counts as it was when the person started the script.
 setlocal EnableExtensions DisableDelayedExpansion
 if "%~2"=="" (
   echo usage: restore.bat FILE DEST
   echo   FILE is a .bundle.age or .tar.zst.age on the drive; identity.age is found above it
   exit /b 2
 )
-set "FILE=%~f1"
-set "DEST=%~f2"
+if defined PRESERVER_KIT_RUN if /i "%~dp0"=="%PRESERVER_KIT_RUN%\" goto copied
 for %%k in ("%~dp0..") do set "KIT=%%~fk"
-if not exist "%FILE%" (
-  echo "%FILE%": no such file
-  exit /b 1
-)
 if not defined LOCALAPPDATA (
   echo LOCALAPPDATA is not set
   exit /b 1
@@ -26,6 +29,35 @@ if not exist "%LOCALAPPDATA%\preserver" mkdir "%LOCALAPPDATA%\preserver" || exit
 set "RUN=%LOCALAPPDATA%\preserver\kit-run.%RANDOM%%RANDOM%"
 if exist "%RUN%" goto mkrun
 mkdir "%RUN%" || exit /b 1
+if not exist "%KIT%\SHA256SUMS" (
+  echo "%KIT%\SHA256SUMS" is missing: the kit is incomplete
+  rd /s /q "%RUN%" 2>nul
+  exit /b 1
+)
+copy /y /b "%KIT%\SHA256SUMS" "%RUN%\SHA256SUMS" >nul || (
+  rd /s /q "%RUN%" 2>nul
+  exit /b 1
+)
+call :fetch "scripts/restore.bat" "%RUN%\restore.bat" || (
+  rd /s /q "%RUN%" 2>nul
+  exit /b 1
+)
+set "PRESERVER_KIT=%KIT%"
+set "PRESERVER_KIT_RUN=%RUN%"
+"%RUN%\restore.bat" "%~f1" "%~f2"
+
+:copied
+set "KIT=%PRESERVER_KIT%"
+set "RUN=%PRESERVER_KIT_RUN%"
+set "PRESERVER_KIT="
+set "PRESERVER_KIT_RUN="
+set "FILE=%~f1"
+set "DEST=%~f2"
+if not exist "%FILE%" (
+  echo "%FILE%": no such file
+  set "RC=1"
+  goto cleanup
+)
 
 set "BIN="
 call :try "preserver/release/preserver-x86_64-pc-windows-msvc.exe"
@@ -84,8 +116,8 @@ echo   a .tar.zst: tar -xf "%OUT%" -C DIR  (needs a tar with zstd; a Dnn goes ov
 :done
 set "RC=%ERRORLEVEL%"
 :cleanup
-rd /s /q "%RUN%" 2>nul
-exit /b %RC%
+rem One line: this file is in RUN, and cmd would read a next line from the file rd just removed.
+rd /s /q "%RUN%" 2>nul & exit /b %RC%
 
 rem try REL: copies kit\REL into the run dir as preserver.exe, checks it, and runs --version.
 :try
@@ -100,12 +132,13 @@ call :fetch "%~1" "%RUN%\preserver.exe" || exit /b 1
 set "BIN=%~1"
 exit /b 0
 
-rem fetch REL OUT: copies kit\REL to OUT and checks the copy against the kit's SHA256SUMS.
+rem fetch REL OUT: copies kit\REL to OUT and checks the copy against the run dir's copy of the
+rem kit's SHA256SUMS, taken when the script started.
 :fetch
 set "WANT="
 set "GOT="
 set "R=%~1"
-for /f "tokens=1,2" %%a in ('findstr /l /c:"  %~1" "%KIT%\SHA256SUMS"') do if "%%b"=="%~1" if not defined WANT set "WANT=%%a"
+for /f "tokens=1,2" %%a in ('findstr /l /c:"  %~1" "%RUN%\SHA256SUMS"') do if "%%b"=="%~1" if not defined WANT set "WANT=%%a"
 if not defined WANT (
   echo %~1: not listed in the kit's SHA256SUMS
   exit /b 1

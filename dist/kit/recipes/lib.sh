@@ -41,16 +41,15 @@ toolchain() {
 		if [ -f "$f" ]; then dir=${f%/SET.toml}; fi
 	done
 	[ -n "$dir" ] || die "the drive has no toolchains set ($sets); 'preserver public toolchains' fetches it on a machine with a network"
-	# SET.toml is read only once it matches its version's sums.
-	sw=$(listed SET.toml "$dir/SHA256SUMS")
-	sg=$(sha256sum <"$dir/SET.toml")
-	[ -n "$sw" ] && [ "${sg%% *}" = "$sw" ] ||
-		die "$dir/SET.toml does not match its SHA256SUMS, refused (damaged or altered drive)"
+	# The set's sums are copied once (fetch, common.sh), and SET.toml is read from its checked copy.
+	[ -f "$dir/SHA256SUMS" ] || die "$dir/SHA256SUMS is missing: the toolchains set is incomplete"
+	cp -- "$dir/SHA256SUMS" "$run/set.sums"
+	fetch SET.toml "$run/SET.toml" "$dir" "$run/set.sums" || exit 1
 	version=$(awk -v s="$recipe" '
 		/^\[/ { in_src = ($0 == "[[source]]"); hit = 0; next }
 		in_src && $0 == "name = \"" s "\"" { hit = 1 }
 		in_src && hit && /^version = "/ { v = substr($0, 12); sub(/"$/, "", v); print v; exit }
-	' "$dir/SET.toml")
+	' "$run/SET.toml")
 	[ -n "$version" ] || die "the drive's toolchains set ${dir##*/} has no $recipe: it was copied without it or fetched before it was in the catalog; 'preserver public toolchains' fetches it on a machine with a network"
 	case $version in
 	-* | *[!A-Za-z0-9._+-]*) die "the toolchains set gives $recipe the version '$version'; refused" ;;
@@ -85,14 +84,14 @@ installed() {
 take() {
 	file=
 	for n in "$@"; do
-		if [ -n "$(listed "$recipe/$n" "$dir/SHA256SUMS")" ]; then
+		if [ -n "$(listed "$recipe/$n" "$run/set.sums")" ]; then
 			file=$n
 			break
 		fi
 	done
 	[ -n "$file" ] || die "the drive's toolchains set ${dir##*/} has no $recipe $version file for this machine (looked for: $*)"
 	echo "checking $recipe/$file against the set's SHA256SUMS"
-	fetch "$recipe/$file" "$run/$file" "$dir" || exit 1
+	fetch "$recipe/$file" "$run/$file" "$dir" "$run/set.sums" || exit 1
 	tarball=$run/$file
 }
 
