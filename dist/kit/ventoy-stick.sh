@@ -34,6 +34,8 @@ ident() {
 # multi-device btrfs or bcachefs is caught by its filesystem UUID (only those: an ISO9660 UUID is
 # the image's, shared by every copy of it); an open LUKS, LVM or md device shows as a
 # node stacked on DEV; ZFS holds its pool members with neither, so a zfs_member is refused outright.
+# A loop device over DEV or a partition of it is no sysfs holder either, so lsblk shows it, and a
+# mount from it, apart from DEV's tree: its backing_file names the node it reads.
 # Each column that can be empty comes last, since lsblk -r leaves an empty field blank.
 busy() {
 	l=$(lsblk -nr -o PATH,MOUNTPOINT -- "$1") || return 1
@@ -42,6 +44,12 @@ busy() {
 	printf '%s\n' "$l" | awk '$1 != "disk" && $1 != "part" { print $2 " (" $1 ") is open on it" }'
 	l=$(lsblk -nr -o PATH,FSTYPE -- "$1") || return 1
 	printf '%s\n' "$l" | awk '$2 == "zfs_member" { print $1 " is a ZFS pool member (if its pool is really gone: wipefs -a " $1 ")" }'
+	l=$(lsblk -nr -o PATH -- "$1") || return 1
+	for f in /sys/block/loop*/loop/backing_file; do
+		b=$(cat -- "$f" 2>/dev/null) || continue
+		n=${f%/loop/backing_file}
+		printf '%s\n' "$l" | b=$b n=/dev/${n##*/} awk '$1 == ENVIRON["b"] { print ENVIRON["n"] " is a loop device on " $1 }'
+	done
 	u=$(lsblk -nr -o UUID,PATH,MOUNTPOINT) || return 1
 	l=$(lsblk -nr -o PATH,FSTYPE,UUID -- "$1") || return 1
 	{

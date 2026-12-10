@@ -384,7 +384,8 @@ fn inputs_hash(
 
 /// What a kit tree's own `SHA256SUMS` lists, read by `listed`.
 struct Listed {
-    /// The inputs hash of a `KIT.toml` the assembler wrote; empty when there is none.
+    /// The inputs hash of a `KIT.toml` the assembler wrote for these sums (`own_kit`); empty
+    /// when there is none, and then a listed name may be a person's file.
     inputs: String,
     files: BTreeMap<String, String>,
     /// The directories on the disk that lead to listed names.
@@ -432,17 +433,16 @@ fn parse_sums(sums: &str) -> Option<BTreeMap<String, String>> {
     Some(files)
 }
 
-/// The `KIT.toml` in `tree` if the assembler wrote it for the sums `files`. Kits before format
-/// 3 predate `listed`, so for them it only says the file is the assembler's, never that every
-/// line of `files` is.
+/// The `KIT.toml` in `tree` if the assembler wrote it for exactly the sums `files`: its `listed`
+/// digest covers every other line. Kits before format 3 predate `listed`, so nothing proves
+/// that a line in their sums is not one a person added, and they are never the assembler's.
 fn own_kit(tree: &Path, files: &BTreeMap<String, String>) -> Option<KitFile> {
     let built = sums_digest(files.iter().filter(|(r, _)| *r != "KIT.toml"));
     read_meta(&tree.join("KIT.toml"))
         .ok()
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|t| toml::from_str::<KitFile>(&t).ok())
-        .filter(|k| k.format > 0 && !k.inputs.is_empty())
-        .filter(|k| k.format < 3 || k.listed == built)
+        .filter(|k| k.format >= 3 && !k.inputs.is_empty() && k.listed == built)
 }
 
 /// Reads `tree` as the assembler leaves it: a `SHA256SUMS` of `<sha256>  <path>` lines and,
@@ -480,10 +480,12 @@ fn holds(files: &BTreeMap<String, String>, dir: &str) -> bool {
         .is_some_and(|(k, _)| k.starts_with(&p))
 }
 
-/// Gives back the listed names of a `kit/` `listed` accepts, for a copy to hold the primary's
-/// kit to.
+/// Gives back the listed names of a `kit/` that holds only what an assembly wrote, for a copy
+/// to hold the primary's kit to.
 pub(crate) fn sums(kit: &Path) -> Option<BTreeMap<String, String>> {
-    listed(kit).map(|l| l.files)
+    listed(kit)
+        .filter(|l| !l.inputs.is_empty())
+        .map(|l| l.files)
 }
 
 /// Whether `kit` holds only what an assembly wrote, or is not there. A copy deletes a target's
@@ -588,7 +590,7 @@ fn prune(tree: &Path) -> bool {
         .unwrap_or_default();
     let proven = files.get("KIT.toml").is_some_and(|h| {
         read_meta(&tree.join("KIT.toml")).is_ok_and(|b| sha256_hex(&b) == *h)
-            && own_kit(tree, &files).is_some_and(|k| k.format >= 3)
+            && own_kit(tree, &files).is_some()
     });
     let files = if proven { files } else { BTreeMap::new() };
     prune_dir(tree, "", &files);

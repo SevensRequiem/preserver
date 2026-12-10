@@ -632,9 +632,10 @@ fn a_file_a_person_listed_in_the_kits_sums_is_kept_whole() {
     assert_sums(&kit);
 }
 
-#[test]
-fn a_kit_before_format_3_keeps_every_listed_file_when_kept() {
-    let fx = Fx::new();
+/// Turns the assembled kit into one an older preserver wrote (format 2, no `listed` digest)
+/// whose sums also list a person's howto.txt, a `.DS_Store` beside it, and gives back the
+/// generated names.
+fn format_2_kit_with_a_listed_file(fx: &Fx) -> Vec<String> {
     fx.full_version();
     fx.assemble().unwrap();
     let kit = fx.kit();
@@ -660,8 +661,16 @@ fn a_kit_before_format_3_keeps_every_listed_file_when_kept() {
     }
     writeln!(sums, "{}  howto.txt", sha256_hex(b"howto")).unwrap();
     std::fs::write(kit.join("SHA256SUMS"), sums).unwrap();
-    std::fs::write(kit.join("notes.txt"), b"mine").unwrap();
     std::fs::write(kit.join(".DS_Store"), b"finder").unwrap();
+    generated
+}
+
+#[test]
+fn a_kit_before_format_3_keeps_every_listed_file_when_kept() {
+    let fx = Fx::new();
+    let generated = format_2_kit_with_a_listed_file(&fx);
+    let kit = fx.kit();
+    std::fs::write(kit.join("notes.txt"), b"mine").unwrap();
     fx.host(b"host v2");
     let done = fx.assemble().unwrap();
     assert_eq!(done.kept.len(), 1);
@@ -671,6 +680,26 @@ fn a_kit_before_format_3_keeps_every_listed_file_when_kept() {
     // Only the litter went.
     let mut want = generated;
     want.extend(["howto.txt".to_string(), "notes.txt".to_string()]);
+    want.sort();
+    assert_eq!(files(kept), want);
+    assert_sums(&kit);
+}
+
+#[test]
+fn a_kit_before_format_3_holding_only_listed_files_is_not_taken_as_built() {
+    let fx = Fx::new();
+    let generated = format_2_kit_with_a_listed_file(&fx);
+    let kit = fx.kit();
+    // Nothing unlisted is left to give howto.txt away: only the format can.
+    assert!(!pristine(&kit));
+    assert!(sums(&kit).is_none());
+    fx.host(b"host v2");
+    let done = fx.assemble().unwrap();
+    assert_eq!(done.kept.len(), 1);
+    let kept = &done.kept[0];
+    assert_eq!(std::fs::read(kept.join("howto.txt")).unwrap(), b"howto");
+    let mut want = generated;
+    want.push("howto.txt".to_string());
     want.sort();
     assert_eq!(files(kept), want);
     assert_sums(&kit);
