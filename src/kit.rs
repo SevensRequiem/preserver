@@ -61,6 +61,38 @@ const EMBEDDED: &[(&str, &str)] = &[
         "scripts/build-live.sh",
         include_str!("../dist/kit/build-live.sh"),
     ),
+    (
+        "scripts/rebuild-srpm.sh",
+        include_str!("../dist/kit/rebuild-srpm.sh"),
+    ),
+    (
+        "scripts/recipes/lib.sh",
+        include_str!("../dist/kit/recipes/lib.sh"),
+    ),
+    (
+        "scripts/recipes/go.sh",
+        include_str!("../dist/kit/recipes/go.sh"),
+    ),
+    (
+        "scripts/recipes/zig.sh",
+        include_str!("../dist/kit/recipes/zig.sh"),
+    ),
+    (
+        "scripts/recipes/node.sh",
+        include_str!("../dist/kit/recipes/node.sh"),
+    ),
+    (
+        "scripts/recipes/rust.sh",
+        include_str!("../dist/kit/recipes/rust.sh"),
+    ),
+    (
+        "scripts/recipes/gcc.sh",
+        include_str!("../dist/kit/recipes/gcc.sh"),
+    ),
+    (
+        "scripts/recipes/musl.sh",
+        include_str!("../dist/kit/recipes/musl.sh"),
+    ),
 ];
 
 /// The `gpgkey` of the offline dnf repo: the Fedora keyring compiled into this binary, never

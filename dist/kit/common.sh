@@ -3,7 +3,8 @@
 # copied into the run directory and checked there.
 # shellcheck shell=sh disable=SC2034 # age is read by the scripts that source this file
 
-kit=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
+# kit_up is how far the script sits below the kit: "..", or "../.." for scripts/recipes/.
+kit=$(cd -- "$(dirname -- "$0")/${kit_up:-..}" && pwd -P)
 run=
 tmp=
 cleanup() {

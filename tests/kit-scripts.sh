@@ -721,3 +721,269 @@ FAKE_MNT=$odd bl || fail "build-live on a mount point with odd characters"
 [ -f "$odd/preserver/builds/live-$(date -u +%Y-%m-%d).iso" ] && grep -q "^2 packages checked" "$t/post.out" &&
 	[ -x "$t/sysroot/usr/local/bin/preserver" ] || fail "odd mount: $(cat "$t/out")"
 ok "quotes, \$, % and ; in the mount point survive into the kickstart's %post"
+
+# rebuild-srpm.sh: fakes for id (user "tester", groups from FAKE_GROUPS, the group database from
+# FAKE_DB_GROUPS), dnf, mock, rpmbuild and usermod, ahead of the fakes above. The root half's
+# fakes write to fixed paths: the fake pkexec and sudo clear the environment.
+k4=$t/k4 mockbin=$t/mockbin
+mkdir -p "$k4" "$mockbin"
+unset ANSWER
+cat >"$k4/id" <<'ID'
+#!/bin/sh
+case "$*" in
+-u) echo "${FAKE_UID:-1000}" ;;
+-g | '-u -- tester') echo 1000 ;;
+-un) echo tester ;;
+-nG) echo "tester wheel ${FAKE_GROUPS:-}" ;;
+'-nG -- tester') echo "tester wheel ${FAKE_DB_GROUPS:-}" ;;
+*) exit 1 ;;
+esac
+ID
+sed "s|__T__|$t|g" >"$k4/dnf" <<'DNF'
+#!/bin/sh
+{ printf '%s\n' "$@"; echo --; } >>__T__/dnf.args
+last= dest=
+for a; do
+	last=$a
+	case $a in
+	--repofrompath=*)
+		r=${a#--repofrompath=}
+		case ${r#*,} in file:///*) ;; *) echo "not a file:// repo: $r" >&2; exit 64 ;; esac
+		printf '%s\n' "$@" | grep -qx -- "--setopt=${r%%,*}.gpgcheck=1" || { echo "${r%%,*} without gpgcheck" >&2; exit 65; } ;;
+	--destdir=*) dest=${a#--destdir=} ;;
+	esac
+done
+case " $* " in
+*" download --source "*) [ "$last" = hello-libs ] || exit 1 ;;
+*" download --arch=src "*) [ "$last" = hello ] || exit 1 ;;
+*" builddep "*)
+	[ "$1" = -y ] && [ -f "$last" ] || exit 66
+	touch __T__/builddep.done
+	exit 0 ;;
+*) exit 64 ;;
+esac
+cp __T__/srpm "$dest/hello-2.12-1.fc45.src.rpm"
+DNF
+sed "s|__T__|$t|g" >"$mockbin/mock" <<'MOCK'
+#!/bin/sh
+printf '%s\n' "$@" >__T__/mock.args
+[ "$1 $3 $5" = "-r --resultdir --rebuild" ] && [ -f "$6" ] || exit 64
+cp -- "$2" __T__/mock.cfg
+mkdir -p "$4" && echo rpm >"$4/hello-2.12-1.fc45.x86_64.rpm"
+MOCK
+sed "s|__T__|$t|g" >"$k4/rpmbuild" <<'RPMBUILD'
+#!/bin/sh
+printf '%s\n' "$@" >__T__/rpmbuild.args
+[ "$1 $3" = "--define --rebuild" ] && [ -f "$4" ] && [ "$(id -u)" != 0 ] || exit 64
+top=${2#_topdir }
+mkdir -p "$top/RPMS/x86_64" && echo rpm >"$top/RPMS/x86_64/hello-2.12-1.fc45.x86_64.rpm"
+RPMBUILD
+sed "s|__T__|$t|g" >"$k4/usermod" <<'USERMOD'
+#!/bin/sh
+printf '%s\n' "$*" >>__T__/usermod.log
+USERMOD
+chmod +x "$k4"/* "$mockbin"/*
+cp "$repo/dist/kit/rebuild-srpm.sh" "$mnt/preserver/kit/scripts/"
+sums "$mnt/preserver/kit"
+echo "signed srpm" >"$t/srpm"
+srcrepo=$mnt/preserver/public/repo-fedora/fedora/releases/45/Everything/source/tree
+srpm_out=$HOME/rpmbuild/preserver
+# rs GUI|TTY MOCK|NOMOCK ARGS...: runs rebuild-srpm.sh from the drive, answering $ANSWER.
+rs() {
+	local d='' p=$k4:$fakes:$base
+	[ "$1" = GUI ] && d=:0
+	[ "$2" = MOCK ] && p=$mockbin:$p
+	shift 2
+	: >"$ROOTLOG"
+	rm -rf "$t/dnf.args" "$t/mock.args" "$t/mock.cfg" "$t/rpmbuild.args" "$t/usermod.log" "$t/builddep.done" "$srpm_out"
+	printf '%s\n' "${ANSWER:-}" | DISPLAY=$d PATH=$p "$t/base/sh" "$mnt/preserver/kit/scripts/rebuild-srpm.sh" "$@" >"$t/out" 2>&1
+}
+nothing_run() { no_root "$1"; [ ! -e "$t/dnf.args" ] || fail "$1: dnf ran"; }
+
+for bad in -rf 'a b' 'foo/bar' '$(id)' '' '.hidden' 'x;y' "$(printf 'a\nb')"; do
+	rs TTY MOCK "$bad" && fail "rebuild-srpm took the name '$bad'"
+	grep -q "is not a package name" "$t/out" || fail "no name message for '$bad'"
+	nothing_run "name '$bad'"
+done
+rs TTY MOCK && fail "rebuild-srpm without a name"
+grep -q usage: "$t/out" && nothing_run usage || fail "no usage message"
+ok "rebuild-srpm refuses anything but a package name before it runs anything"
+
+rs TTY MOCK hello-libs && fail "rebuild-srpm without a source repo"
+grep -q "the drive has no Fedora 45 source repo .*repo-fedora" "$t/out" && nothing_run "no source repo" &&
+	ok "rebuild-srpm without the drive's source repo names the set that mirrors it" || fail "no source repo message"
+mkdir -p "$srcrepo/repodata" && touch "$srcrepo/repodata/repomd.xml"
+
+FAKE_UID=0 rs TTY MOCK hello-libs && fail "rebuild-srpm as root"
+grep -q "not as root" "$t/out" && nothing_run root && ok "rebuild-srpm does not run as root" || fail "no root refusal"
+
+FAKE_GROUPS=mock rs TTY MOCK hello-libs || fail "rebuild-srpm with mock"
+no_root mock
+[ -f "$srpm_out/hello-libs/hello-2.12-1.fc45.x86_64.rpm" ] || fail "mock result not in $srpm_out"
+grep -qx -- --source "$t/dnf.args" || fail "dnf download --source not used"
+c=$t/mock.cfg
+[ "$(grep -c '^gpgcheck=1$' "$c")" -eq 3 ] && [ "$(grep -Eic '^ *gpgcheck' "$c")" -eq 3 ] && ! grep -qi nogpgcheck "$c" ||
+	fail "mock config: gpgcheck not on in [main] and both repos: $(cat "$c")"
+grep -qx 'reposdir=/dev/null' "$c" && grep -qx "config_opts\['use_bootstrap'\] = False" "$c" ||
+	fail "mock config: other repos or a bootstrap chroot"
+grep -qx "baseurl=$fed/releases/45/Everything/$arch/os" "$c" && grep -qx "baseurl=$fed/updates/45/Everything/$arch" "$c" ||
+	fail "mock config: baseurls: $(grep baseurl "$c")"
+[ "$(grep -c '^baseurl=' "$c")" -eq 2 ] && grep -q '^gpgkey=file:///.*/kit-run\..*/fedora.gpg$' "$c" || fail "mock config: repos or key"
+clean_run rebuild-srpm
+ok "rebuild-srpm builds in mock from the drive's repos only, gpgcheck on everywhere, nothing as root"
+
+ANSWER=y rs GUI MOCK hello-libs || fail "joining the mock group"
+[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^pkexec /.*/sh $mnt/preserver/kit/scripts/rebuild-srpm.sh --as-root mock-group tester$" "$ROOTLOG" ||
+	fail "not one pkexec call: $(cat "$ROOTLOG")"
+[ "$(cat "$t/usermod.log")" = "-aG mock -- tester" ] && grep -q "log out and in again" "$t/out" && [ ! -e "$t/mock.args" ] ||
+	fail "usermod: $(cat "$t/usermod.log" 2>/dev/null)"
+ok "joining the mock group is one pkexec usermod -aG mock, after asking, and then a new login"
+FAKE_DB_GROUPS=mock rs GUI MOCK hello-libs && fail "built in a session without the new group"
+grep -q "log out and in again" "$t/out" && no_root "new group" || fail "no new-login message"
+
+ANSWER=n rs TTY MOCK hello-libs || fail "rebuild-srpm with rpmbuild"
+[ "$(wc -l <"$ROOTLOG")" -eq 1 ] && grep -q "^sudo -- /.*/sh $mnt/preserver/kit/scripts/rebuild-srpm.sh --as-root builddep $XDG_CACHE_HOME/preserver/kit-run\..*/hello-2.12-1.fc45.src.rpm file:///" "$ROOTLOG" ||
+	fail "not one sudo builddep call: $(cat "$ROOTLOG")"
+[ -e "$t/builddep.done" ] && [ ! -e "$t/mock.args" ] && [ -f "$srpm_out/hello-libs/hello-2.12-1.fc45.x86_64.rpm" ] ||
+	fail "rpmbuild path: $(cat "$t/out")"
+grep -q "^_topdir $XDG_CACHE_HOME/preserver/kit-run\." "$t/rpmbuild.args" || fail "rpmbuild not in the run dir"
+clean_run rebuild-srpm-rpmbuild
+ok "without mock: one sudo dnf builddep from the drive (gpgcheck on), then rpmbuild --rebuild as the user"
+rs TTY NOMOCK hello || fail "a source package name, without mock"
+grep -qx -- --arch=src "$t/dnf.args" || fail "source name not looked up with --arch=src"
+
+echo unsigned >"$t/srpm"
+FAKE_GROUPS=mock rs TTY MOCK hello-libs && fail "built an unsigned source rpm"
+grep -q "is not signed by a Fedora key" "$t/out" && [ ! -e "$t/mock.args" ] && no_root unsigned ||
+	fail "no signature refusal"
+echo "signed srpm" >"$t/srpm"
+rs TTY NOMOCK nosuch && fail "built a package the drive lacks"
+grep -q "have no package or source package named nosuch" "$t/out" && no_root nosuch &&
+	ok "an unsigned source rpm or a missing package is refused before any build" || fail "no missing message"
+
+# Toolchain recipes: a kit with the recipes and an age source tarball, a toolchains set with Go
+# and Rust (fake tarballs, gzip whatever their names say: tar reads the compression from the
+# bytes) and node listed before them in SET.toml.
+tcd=$t/tc/preserver
+tck=$tcd/kit
+mkdir -p "$tck/scripts/recipes" "$tck/age"
+cp "$repo/dist/kit/common.sh" "$tck/scripts/"
+cp "$repo"/dist/kit/recipes/*.sh "$tck/scripts/recipes/"
+mkdir -p "$t/agesrc/age-1.4.0/vendor" "$t/agesrc/age-1.4.0/cmd/age"
+echo "# modules" >"$t/agesrc/age-1.4.0/vendor/modules.txt"
+tar -czf "$tck/age/age-v1.4.0-source.tar.gz" -C "$t/agesrc" age-1.4.0
+sums "$tck"
+# The fake go checks the offline environment and vendor/, and "builds" an age that prefixes
+# "enc:" and takes it off again.
+mkdir -p "$t/gotar/go/bin"
+cat >"$t/gotar/go/bin/go" <<'GO'
+#!/bin/sh
+case $1 in
+version) echo "go version go1.25.5 linux" ;;
+build)
+	[ "$GOTOOLCHAIN $GOFLAGS $GOPROXY" = "local -mod=vendor off" ] || { echo "not offline" >&2; exit 1; }
+	[ -f vendor/modules.txt ] && [ "$2 $3 $5" = "-trimpath -o ./cmd/..." ] || exit 1
+	printf '#!/bin/sh\ncase $1 in -o) echo AGE-SECRET-KEY-1 >"$2" ;; -y) echo age1fake ;; esac\n' >"$4/age-keygen"
+	printf '#!/bin/sh\ncase $1 in -r) sed "s/^/enc:/" ;; -d) sed "s/^enc://" ;; esac\n' >"$4/age"
+	chmod +x "$4/age" "$4/age-keygen" ;;
+*) exit 1 ;;
+esac
+GO
+chmod +x "$t/gotar/go/bin/go"
+rdir=rust-1.92.0-$arch-unknown-linux-gnu
+mkdir -p "$t/rusttar/$rdir"
+cat >"$t/rusttar/$rdir/install.sh" <<'RUST'
+#!/bin/bash
+for a; do case $a in --prefix=*) p=${a#*=} ;; --destdir=*) d=${a#*=} ;; esac; done
+mkdir -p "$d$p/bin" && printf '#!/bin/sh\necho rustc 1.92.0\n' >"$d$p/bin/rustc" && chmod +x "$d$p/bin/rustc"
+RUST
+ver_dir=$tcd/public/toolchains/2026-12-01
+# toolchains: (re)writes the set from the fixture trees.
+toolchains() {
+	rm -rf "$tcd/public/toolchains"
+	mkdir -p "$ver_dir/go" "$ver_dir/rust" "$ver_dir/node"
+	tar -czf "$ver_dir/go/go1.25.5.linux-$goarch.tar.gz" -C "$t/gotar" go
+	tar -czf "$ver_dir/rust/$rdir.tar.xz" -C "$t/rusttar" "$rdir"
+	cat >"$ver_dir/SET.toml" <<'SET'
+set = "toolchains"
+version = "2026-12-01"
+
+[[source]]
+name = "node"
+kind = "http"
+version = "v22.12.0"
+
+[[source]]
+name = "go"
+kind = "http"
+url = "https://go.dev/dl/?mode=json"
+version = "go1.25.5"
+
+[[source]]
+name = "rust"
+kind = "http"
+version = "1.92.0"
+
+[[entry]]
+source = "zig"
+version = "0.15.1"
+SET
+	sums "$ver_dir"
+}
+# tc RECIPE ARGS...: runs a recipe from the toolchain kit.
+tc() {
+	local r=$1
+	shift
+	PATH=$k4:$fakes:$base "$t/base/sh" "$tck/scripts/recipes/$r.sh" "$@" >"$t/out" 2>&1
+}
+gopfx=$HOME/.local/opt/go-1.25.5
+
+tc go && fail "go recipe without a toolchains set"
+grep -q "the drive has no toolchains set" "$t/out" && [ ! -e "$gopfx" ] || fail "no missing-set message"
+toolchains
+tc zig && fail "zig recipe without zig in the set"
+grep -q "the drive's toolchains set 2026-12-01 has no zig" "$t/out" && clean_run zig ||
+	fail "no missing-source message: $(cat "$t/out")"
+ok "a recipe refuses when the drive has no toolchains set or the set has no such source"
+FAKE_UID=0 tc go && fail "a recipe as root"
+grep -q "do not run as root" "$t/out" || fail "no root refusal"
+tc go --prefix relative/dir && fail "a relative prefix"
+grep -q "absolute path" "$t/out" && [ ! -e "$gopfx" ] && ok "recipes refuse root and relative prefixes" || fail "no prefix refusal"
+
+cp "$ver_dir/go/go1.25.5.linux-$goarch.tar.gz" "$t/go.tar.gz"
+echo tampered >>"$ver_dir/go/go1.25.5.linux-$goarch.tar.gz"
+tc go && fail "installed a Go tarball that does not match the sums"
+grep -q "go/go1.25.5.linux-$goarch.tar.gz: does not match $ver_dir/SHA256SUMS, refused" "$t/out" &&
+	[ ! -e "$gopfx" ] && [ -z "$(find "$HOME/.local/opt" -mindepth 1 -maxdepth 1 2>/dev/null)" ] && clean_run go-tampered ||
+	fail "tampered Go: $(cat "$t/out")"
+ok "the Go recipe refuses a tarball whose hash does not match the set's SHA256SUMS, and installs nothing"
+cp "$t/go.tar.gz" "$ver_dir/go/go1.25.5.linux-$goarch.tar.gz"
+
+tc go || fail "go recipe: $(cat "$t/out")"
+[ -x "$gopfx/bin/go" ] && [ "$(head -n 1 "$gopfx/.preserver-recipe")" = "recipe go go1.25.5" ] || fail "Go not installed in $gopfx"
+grep -qxF "  export PATH='$gopfx/bin':\"\$PATH\"" "$t/out" || fail "no PATH line: $(cat "$t/out")"
+grep -q "canary passed" "$t/out" && clean_run go && [ -z "$(find "$HOME/.local/opt" -name '.go-*')" ] ||
+	fail "canary: $(cat "$t/out")"
+ok "the Go recipe installs the checked tarball under ~/.local/opt, prints the PATH line, and builds age offline as the canary"
+tc go || fail "go recipe again"
+grep -q "already installed" "$t/out" && grep -q "canary passed" "$t/out" || fail "rerun: $(cat "$t/out")"
+rm "$gopfx/.preserver-recipe"
+tc go && fail "installed over a foreign tree"
+grep -q "exists and is not this recipe's install" "$t/out" || fail "no foreign-prefix refusal"
+echo "recipe go go1.25.5" >"$gopfx/.preserver-recipe"
+ok "a rerun keeps the install; a prefix holding anything else is refused"
+
+rm -rf "$t/agesrc/age-1.4.0/vendor"
+tar -czf "$tck/age/age-v1.4.0-source.tar.gz" -C "$t/agesrc" age-1.4.0
+sums "$tck"
+tc go && fail "canary with an age source without vendor/"
+grep -q "does not vendor its modules" "$t/out" && clean_run go-novendor || fail "no vendor refusal: $(cat "$t/out")"
+tc go --no-canary || fail "go --no-canary"
+ok "the canary refuses an age source that does not vendor its modules; --no-canary skips it"
+
+rpfx="$t/opt dir/rust"
+tc rust --prefix "$rpfx" || fail "rust recipe: $(cat "$t/out")"
+[ -x "$rpfx/bin/rustc" ] && [ "$(head -n 1 "$rpfx/.preserver-recipe")" = "recipe rust 1.92.0" ] &&
+	grep -qxF "  export PATH='$rpfx/bin':\"\$PATH\"" "$t/out" && clean_run rust ||
+	fail "rust not installed: $(cat "$t/out")"
+ok "the Rust recipe installs through the dist tarball's install.sh into the prefix"

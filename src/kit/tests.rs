@@ -238,6 +238,14 @@ fn assembles_the_layout_with_sums_and_kit_toml_last() {
             "scripts/install-preserver.sh",
             "scripts/make-ks.sh",
             "scripts/offline-dnf.sh",
+            "scripts/rebuild-srpm.sh",
+            "scripts/recipes/gcc.sh",
+            "scripts/recipes/go.sh",
+            "scripts/recipes/lib.sh",
+            "scripts/recipes/musl.sh",
+            "scripts/recipes/node.sh",
+            "scripts/recipes/rust.sh",
+            "scripts/recipes/zig.sh",
             "scripts/restore-github.sh",
             "scripts/restore.bat",
             "scripts/restore.sh",
@@ -1120,6 +1128,8 @@ fn the_dry_run_layout_names_every_file() {
         "scripts/make-ks.sh",
         "scripts/ventoy-stick.sh",
         "scripts/build-live.sh",
+        "scripts/rebuild-srpm.sh",
+        "scripts/recipes/go.sh",
         FEDORA_KEY,
         AGE,
         "age/sigsum/trust-policy",
@@ -1155,4 +1165,33 @@ fn embedded_text_is_plain_with_fixed_line_ends_whatever_the_checkout() {
         }
     }
     assert!(host_triple().contains(std::env::consts::ARCH));
+}
+
+/// A toolchain recipe finds its files under `public/toolchains/<version>/<name>/`, so each one
+/// must be named after a source the compiled-in catalog fetches into that set: a recipe whose
+/// source is renamed, disabled or dropped could never run, and must go with it.
+#[test]
+fn every_recipe_names_an_enabled_toolchains_source() {
+    let catalog = crate::catalog::Catalog::embedded().unwrap();
+    let toolchains = catalog
+        .sets
+        .iter()
+        .find(|s| s.name == "toolchains")
+        .expect("the catalog has a toolchains set");
+    let recipes: Vec<&str> = EMBEDDED
+        .iter()
+        .filter_map(|(rel, _)| rel.strip_prefix("scripts/recipes/"))
+        .filter(|f| *f != "lib.sh")
+        .map(|f| f.strip_suffix(".sh").expect("a recipe is a .sh file"))
+        .collect();
+    assert_eq!(recipes, ["go", "zig", "node", "rust", "gcc", "musl"]);
+    for r in recipes {
+        let s = toolchains.sources.iter().find(|s| s.name == r);
+        let s = s.unwrap_or_else(|| panic!("recipe {r}: no such toolchains source"));
+        assert!(s.on(), "recipe {r}: its source is disabled");
+        assert!(
+            !s.kind().in_place(),
+            "recipe {r}: its source is not versioned"
+        );
+    }
 }

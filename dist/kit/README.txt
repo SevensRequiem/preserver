@@ -10,6 +10,9 @@ Run the scripts with sh, never directly: the drive may not allow running program
   sh kit/scripts/make-ks.sh                     install Fedora on another machine from the drive
   sh kit/scripts/ventoy-stick.sh /dev/sdX       make a bootable Ventoy stick (erases the stick)
   sh kit/scripts/build-live.sh                  build a Fedora live ISO from the drive
+  sh kit/scripts/rebuild-srpm.sh NAME           rebuild a Fedora package from the drive's sources
+  sh kit/scripts/recipes/go.sh                  install Go from the drive (also zig, node, rust,
+                                                gcc, musl: see "Toolchains from the drive")
   kit\scripts\restore.bat FILE DEST             restore one backup (Windows)
 
 Run them from the drive's preserver/ directory, or give the full path to the script. On a copy
@@ -39,6 +42,8 @@ What is in the kit
   offline/keys/fedora.gpg
                    the Fedora package signing keys, as compiled into that preserver
   scripts/         the scripts above; common.sh holds what they share
+  scripts/recipes/ one toolchain recipe per source of the toolchains set; lib.sh holds what
+                   they share
 
 The kit is rebuilt from scratch whenever its inputs change. Put your own files in kit-extra/,
 next to this kit folder: preserver never changes or deletes anything in it and copies it along
@@ -161,6 +166,57 @@ the image is checked against the Fedora keys in offline/keys/fedora.gpg and must
 own file; one that is not fails the build. builds/ is not copied to other drives.
 
 
+Rebuilding a Fedora package
+---------------------------
+
+  sh kit/scripts/rebuild-srpm.sh NAME
+
+rebuilds the Fedora package NAME (a package name, or the name of its source package) for this
+machine's release from the drive's Fedora mirror, without a network. The mirror must hold the
+release's source repository (releases/<N>/Everything/source/tree, which the public set
+repo-fedora fetches); if it does not, the script says so and stops. The source rpm must be signed
+by a key in offline/keys/fedora.gpg. The packages go to ~/rpmbuild/preserver/NAME.
+
+With mock installed, the package is built in a mock chroot whose only repositories are the
+drive's, with signature checks on. mock runs only for members of the mock group, and members
+can get root through it; if you are not one, the script asks whether to add you (one password
+prompt), after which you log in again and rerun it. Without mock, or if you say no, it installs
+the build dependencies from the drive with dnf builddep (one password prompt) and runs
+rpmbuild --rebuild as you. mock or rpm-build itself can come from the drive:
+
+  sudo dnf --repo='preserver-offline*' install mock      (after sh kit/scripts/offline-dnf.sh)
+
+
+Toolchains from the drive
+-------------------------
+
+When the drive holds the public set toolchains, one recipe per toolchain installs it for your
+user, never as root:
+
+  sh kit/scripts/recipes/go.sh [--prefix DIR] [--no-canary]
+  sh kit/scripts/recipes/rust.sh [--prefix DIR]
+  sh kit/scripts/recipes/zig.sh [--prefix DIR]
+  sh kit/scripts/recipes/node.sh [--prefix DIR]
+  sh kit/scripts/recipes/gcc.sh [--prefix DIR]
+  sh kit/scripts/recipes/musl.sh [--prefix DIR]
+
+Each takes the version named in the newest public/toolchains/<date>/SET.toml, checks the file
+against that version's SHA256SUMS, installs into ~/.local/opt/NAME-VERSION (or DIR), and prints
+the line that puts it on PATH. The install appears only once complete, and a rerun leaves it as
+it is. Go, Zig and Node (on x86_64) come from their binary tarballs, Rust from its dist tarball's
+install.sh; GCC, musl and Node on other machines are built from source, which needs a compiler,
+make, and for GCC the GMP, MPFR and MPC development files (gmp-devel mpfr-devel libmpc-devel on
+Fedora). A recipe whose toolchain the set does not hold says so and stops.
+
+SHA256SUMS on the drive shows a file is undamaged, not that nobody rewrote the drive. Most of the
+set's files have their upstream signature beside them (.sig, .asc, .minisig, SHASUMS256.txt.asc)
+for a check by hand with gpg or minisign; Go's tarballs carry none.
+
+After installing Go, go.sh builds age from age/age-v*-source.tar.gz with it, offline, and sends a
+message through the result: a check that the toolchain works without a network. --no-canary
+skips it.
+
+
 Restoring on Windows
 --------------------
 
@@ -205,7 +261,8 @@ Building age from source
 ------------------------
 
 age/age-v*-source.tar.gz includes its dependencies (vendor/), so it builds without a network.
-It needs Go 1.25 or newer; the archive's public/toolchains set may hold one. Extract it, change
+It needs Go 1.25 or newer; the archive's public/toolchains set may hold one, which
+kit/scripts/recipes/go.sh installs (and builds age with as its check). Extract it, change
 into the directory it makes, and run
 
   GOTOOLCHAIN=local go build -mod=vendor -trimpath -o . ./cmd/...
