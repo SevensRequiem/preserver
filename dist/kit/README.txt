@@ -175,13 +175,24 @@ Building a live ISO
 builds a Fedora live ISO for this machine's release and architecture from the drive's Fedora
 mirror, without a network, with preserver (/usr/local/bin/preserver) and this kit
 (/usr/local/share/preserver/kit) inside. It needs Fedora with the release the drive holds and
-the packages lorax, lorax-lmc-novirt and pykickstart; when one is missing the script prints the
-dnf command (offline-dnf.sh can make the drive the source) and stops. livemedia-creator runs as
-root, once, and takes a while; the ISO goes to preserver/builds/live-<date>.iso. Every package in
-the image is checked against the Fedora keys in offline/keys/fedora.gpg and must be the drive's
-own file; one that is not fails the build. That check runs after the installer is done, and the
-installer checks no signatures and runs each package's install scripts as root on this machine:
-build only from a drive nobody else could have written to. builds/ is not copied to other drives.
+the packages lorax, lorax-lmc-novirt, pykickstart and createrepo_c; when one is missing the
+script prints the dnf command (offline-dnf.sh can make the drive the source) and stops.
+
+The installer checks no signatures and runs each package's install scripts as root on this
+machine, so before it asks for root the script works out every package the image needs (dnf, from
+the drive's repos only), copies them off the drive into its run folder under ~/.cache/preserver,
+checks each copy against the Fedora keys in offline/keys/fedora.gpg and makes the checked copies a
+repo of their own; the installer is pointed at that repo and nothing else. A package that is
+unsigned or signed by another key stops the script there, before any password prompt. The copies
+need room: the script adds up their sizes first and stops, with the number, when the run folder's
+filesystem has less free. A package the installer still asks for that the checked repo does not
+hold stops the build too: it never comes unchecked from the drive. The signatures prove Fedora
+built a package, not that it is the newest one: a drive someone rolled back to older signed
+packages still builds.
+
+livemedia-creator runs as root, once, and takes a while; the ISO goes to
+preserver/builds/live-<date>.iso. After the install every package in the image is checked once
+more against its checked copy. builds/ is not copied to other drives.
 
 
 Rebuilding a Fedora package

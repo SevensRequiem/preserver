@@ -1,12 +1,13 @@
 #!/bin/sh
 # Builds a Fedora live ISO from the repos on this drive, without a network, with preserver and
 # this kit inside: livemedia-creator --make-iso --no-virt, run as root once (pkexec or sudo).
-# Every package in the image is checked against the Fedora keys in kit/offline/keys/fedora.gpg
-# (the installer itself checks no signatures), but only after the install: a package swapped on
-# the drive has run its scriptlets as root by the time it fails the build. The ISO goes to
+# The installer checks no signatures and runs every package's scriptlets as root on this machine,
+# so before root is asked the packages the image needs are copied off the drive into the run
+# directory, each checked against the Fedora keys in kit/offline/keys/fedora.gpg, and the checked
+# copies become the only repo the kickstart names. The ISO goes to
 # <drive>/preserver/builds/live-<date>.iso, which copies to other drives leave out.
-# Needs Fedora with the drive's release, and the packages lorax, lorax-lmc-novirt and pykickstart.
-# Run it as: sh kit/scripts/build-live.sh
+# Needs Fedora with the drive's release, and the packages lorax, lorax-lmc-novirt, pykickstart and
+# createrepo_c. Run it as: sh kit/scripts/build-live.sh
 set -eu
 export LC_ALL=C
 
@@ -51,13 +52,23 @@ fi
 }
 on_drive
 host_fedora
+# boot: what lorax's live templates take from the image to make it boot (the BIOS and UEFI CD
+# loaders, shim, syslinux's menu files), and what anaconda adds for its bootloader step on either
+# firmware (grub2-efi, efibootmgr, grub2-tools, grub2-pc), so the image does not depend on how
+# this machine booted.
 case $arch in
 x86_64) boot='grub2-efi-x64-cdboot
+grub2-efi-x64
 grub2-pc
+grub2-tools
 grub2-tools-extra
+efibootmgr
 shim-x64
 syslinux' ;;
 aarch64) boot='grub2-efi-aa64-cdboot
+grub2-efi-aa64
+grub2-tools
+efibootmgr
 shim-aa64' ;;
 *) die "live ISOs are built for x86_64 and aarch64 only, not $arch" ;;
 esac
@@ -66,9 +77,11 @@ if ! fedora_repo "$ver" "$arch"; then
 	die "this machine is Fedora $ver $arch; the drive has no Fedora repo (the public set repo-fedora) yet"
 fi
 
-command -v rpm >/dev/null 2>&1 || die "rpm is missing: is this Fedora?"
+for c in dnf rpm rpmkeys; do
+	command -v "$c" >/dev/null 2>&1 || die "$c is missing: is this Fedora?"
+done
 missing=
-for p in lorax lorax-lmc-novirt pykickstart; do
+for p in lorax lorax-lmc-novirt pykickstart createrepo_c; do
 	rpm -q --quiet -- "$p" || missing="$missing $p"
 done
 [ -z "$missing" ] || die "missing packages:$missing. Install them with
@@ -118,11 +131,168 @@ case $run in
 *[[:cntrl:]]*) die "the run directory's path holds a control character; refused" ;;
 esac
 
-mkdir -p -- "$builds"
-work=$(mktemp -d "$builds/.live-XXXXXX")
+# The packages. livemedia-creator --no-virt runs anaconda on this machine as root, and anaconda
+# installs with signature checks off: whatever it reads from a repo runs its scriptlets as root
+# before anything could look at it. So the image is installed only from checked copies: dnf works
+# out what the kickstart needs from the drive's repos, those rpms are copied into the run dir and
+# each checked against the kit's Fedora keys, and createrepo_c makes the checked copies the one
+# repo the kickstart names. Nothing of it is on the drive when root reads it.
+#
+# pkgs: the kickstart's %packages besides @core. The second line is what anaconda adds by itself
+# for this kickstart (ext4, the firewall and timezone commands, the network), listed so the checked
+# repo holds it. A package anaconda still asks for that the repo lacks stops the build: the repo is
+# all it can install from.
+pkgs="kernel kernel-modules kernel-modules-extra dracut-live dracut-config-generic glibc-langpack-en
+e2fsprogs firewalld chrony NetworkManager langpacks-core-en
+$boot
+age git-core rsync cryptsetup zstd"
+# nopkgs: the kickstart's exclusions, which dnf leaves out of the resolve as anaconda does.
+nopkgs=dracut-config-rescue
+
+# The drive's comps, for @core and for the checked repo, so anaconda reads the groups dnf used.
+# repomd's group entry names it; Fedora's is zstd-compressed. At most 32 MiB come out, as for any
+# drive metadata (copy_meta).
+copy_meta "$release/repodata/repomd.xml" "$run/repomd.xml"
+groups=$(awk 'BEGIN { RS = "<" }
+/^data[ \t\r\n]/ { t = ""; if (match($0, /type="[^"]*"/)) t = substr($0, RSTART + 6, RLENGTH - 7) }
+/^location[ \t\r\n]/ && t == "group" {
+	if ($0 ~ /xml:base/) exit
+	if (match($0, /href="[^"]*"/)) print substr($0, RSTART + 6, RLENGTH - 7)
+	exit
+}' "$run/repomd.xml")
+case $groups in
+repodata/*/* | repodata/.*) die "the drive's repomd names its comps as $groups; refused" ;;
+repodata/[A-Za-z0-9]*) ;;
+*) die "the drive's Fedora $ver repo has no comps (no group entry in $release/repodata/repomd.xml)" ;;
+esac
+case $groups in *[!A-Za-z0-9._/-]*) die "the drive's repomd names its comps as $groups; refused" ;; esac
+c=$release/$groups
+if [ -h "$c" ] || [ ! -f "$c" ]; then die "$c is not a regular file; refused"; fi
+# unpack FILE: FILE decompressed by its name to stdout.
+unpack() {
+	case $1 in
+	*.zst) zstd -dcq -- "$1" ;;
+	*.xz) xz -dc -- "$1" ;;
+	*.gz) gzip -dc -- "$1" ;;
+	*.xml) cat -- "$1" ;;
+	*) echo "$1: unknown compression" >&2; return 1 ;;
+	esac
+}
+{ unpack "$c" || : >"$run/comps.err"; } | head -c 33554433 >"$run/comps.xml"
+[ "$(($(wc -c <"$run/comps.xml")))" -le 33554432 ] || die "$c unpacks to more than 32 MiB; refused"
+[ ! -e "$run/comps.err" ] || die "cannot unpack $c"
+# The mandatory, default and conditional members of group core (anaconda installs those of @core;
+# a conditional one is taken whatever it depends on, as a spare).
+awk 'BEGIN { RS = "<" }
+/^group[ \t\r\n>]/ { g = 1; id = ""; n = 0; next }
+g && /^\/group>/ { if (id == "core") { for (i = 1; i <= n; i++) print p[i]; found = 1 } g = 0; next }
+g && /^id>/ { id = $0; sub(/^id>/, "", id); gsub(/[ \t\r\n]/, "", id); next }
+g && /^packagereq[ \t\r\n>]/ {
+	head = $0; sub(/>.*/, "", head)
+	if (head ~ /type="optional"/) next
+	name = $0; sub(/^[^>]*>/, "", name); gsub(/[ \t\r\n]/, "", name)
+	p[++n] = name
+}
+END { exit !found }' "$run/comps.xml" >"$run/core.list" || die "the drive's comps ($c) has no group core"
+# shellcheck disable=SC2086 # pkgs is a list of plain names, one word each
+printf '%s\n' $pkgs | cat - "$run/core.list" | awk -v x=" $nopkgs " 'index(x, " " $0 " ") == 0 && !seen[$0]++' >"$run/live.names"
+if grep -qv '^[A-Za-z0-9][A-Za-z0-9._+-]*$' "$run/live.names"; then
+	die "the drive's comps ($c) lists a package name that is not one: $(grep -v '^[A-Za-z0-9][A-Za-z0-9._+-]*$' "$run/live.names" | head -n 1 | tr -c '[:print:]\n' '?')"
+fi
+
+# What the image needs, as file:// URLs into the drive's two repos: once resolved together, as
+# anaconda resolves its one transaction, and once name by name, which adds the other providers a
+# smaller set would pick. Recommends count (anaconda installs them), the host's installed packages
+# do not (--alldeps), and only this machine's architecture and noarch. reposdir=/dev/null keeps
+# the host's repo files out, so no other kit script's repo ids can clash with these.
 release_url=$(url "$release")
 updates_url=
 if [ -n "$updates" ]; then updates_url=$(url "$updates"); fi
+mkdir -- "$run/live" "$run/live/Packages" "$run/db" "$run/ks"
+for how in --together ''; do
+	set -- -q --releasever="$ver" --setopt=reposdir=/dev/null --setopt=cachedir="$run/dnf-cache" \
+		--setopt=logdir="$run" --setopt=install_weak_deps=True --setopt=excludepkgs="$nopkgs" \
+		--repofrompath="preserver-live,$release_url" --repo=preserver-live
+	if [ -n "$updates_url" ]; then
+		set -- "$@" --repofrompath="preserver-live-updates,$updates_url" --repo=preserver-live-updates
+	fi
+	# shellcheck disable=SC2046,SC2086 # one checked name per line, none with blanks; how is one word or none
+	dnf "$@" download --resolve --alldeps $how --arch="$arch" --arch=noarch --url -- $(cat "$run/live.names") \
+		>>"$run/live.urls" 2>>"$run/dnf.log" ||
+		die "dnf could not resolve the image's packages from the drive's Fedora $ver repos; dnf said:
+$(tail -n 5 -- "$run/dnf.log")"
+done
+
+# Each URL must be a Packages/<x>/<name>.rpm of one of the two repos, written as given to dnf or
+# as the plain path; one copy per file name, the first. Lines are "<repo> <path in the repo>".
+LIVE_R1=$release_url/ LIVE_R2=file://$release/ LIVE_U1='' LIVE_U2=''
+if [ -n "$updates" ]; then LIVE_U1=$updates_url/ LIVE_U2=file://$updates/; fi
+export LIVE_R1 LIVE_R2 LIVE_U1 LIVE_U2
+awk 'function dec(s,   out, i, hi, lo) {
+	out = ""
+	while ((i = index(s, "%")) > 0) {
+		hi = index("0123456789abcdef", tolower(substr(s, i + 1, 1))) - 1
+		lo = index("0123456789abcdef", tolower(substr(s, i + 2, 1))) - 1
+		if (hi < 0 || lo < 0) return ""
+		out = out substr(s, 1, i - 1) sprintf("%c", hi * 16 + lo)
+		s = substr(s, i + 3)
+	}
+	return out s
+}
+function under(p) { return p != "" && substr($0, 1, length(p)) == p ? substr($0, length(p) + 1) : "" }
+$0 == "" { next }
+{
+	repo = "release"; rel = under(ENVIRON["LIVE_R1"])
+	if (rel == "") rel = under(ENVIRON["LIVE_R2"])
+	if (rel == "") { repo = "updates"; rel = under(ENVIRON["LIVE_U1"]) }
+	if (rel == "") rel = under(ENVIRON["LIVE_U2"])
+	rel = dec(rel)
+	if (rel !~ /^Packages\/[A-Za-z0-9]\/[A-Za-z0-9][A-Za-z0-9._+~^-]*\.rpm$/) {
+		l = $0; gsub(/[^[:print:]]/, "?", l)
+		print "dnf named " l ", which is not a package in the drive'\''s Fedora repos; refused" >"/dev/stderr"
+		exit 1
+	}
+	b = rel; sub(/.*\//, "", b)
+	if (!seen[b]++) print repo " " rel
+}' "$run/live.urls" >"$run/live.list" || exit 1
+[ -s "$run/live.list" ] || die "dnf named no packages for the image"
+
+# Room for the copies, before any is made: what the drive's files take, against what the run
+# dir's filesystem has free (KiB).
+need=0 n=0
+while read -r r rel; do
+	if [ "$r" = release ]; then f=$release/$rel; else f=$updates/$rel; fi
+	if [ -h "$f" ] || [ ! -f "$f" ]; then die "$f is not a regular file; refused"; fi
+	s=$(du -k -- "$f")
+	need=$((need + ${s%%[!0-9]*})) n=$((n + 1))
+done <"$run/live.list"
+free=$(df -Pk -- "$run" | awk 'NR == 2 { print $4 }')
+case $free in '' | *[!0-9]*) die "df gave no free space for $run" ;; esac
+[ "$free" -ge "$need" ] ||
+	die "the image's $n packages need $((need / 1024 + 1)) MiB in $run, and its filesystem has $((free / 1024)) MiB free; refused"
+echo "copying the image's $n packages ($((need / 1024 + 1)) MiB) off the drive to check them"
+while read -r r rel; do
+	if [ "$r" = release ]; then f=$release/$rel; else f=$updates/$rel; fi
+	cp -- "$f" "$run/live/Packages/${rel##*/}" || die "cannot copy $f"
+done <"$run/live.list"
+
+# Every copy signed by a key in the kit's checked fedora.gpg, in a keyring of its own (never the
+# host's rpmdb): an unsigned package or one another key signed stops the build here, before root.
+rpmkeys --dbpath "$run/db" --define "_keyringpath $run/ks" --import "$run/fedora.gpg" ||
+	die "rpmkeys could not import the kit's Fedora keys"
+for p in "$run"/live/Packages/*.rpm; do
+	case $(rpmkeys --dbpath "$run/db" --define "_keyringpath $run/ks" --checksig -- "$p") in
+	*': digests signatures OK') ;;
+	*) die "${p##*/} in the drive's Fedora repos is not signed by a Fedora key in kit/offline/keys/fedora.gpg; refused before asking for root (damaged or altered drive)" ;;
+	esac
+done
+echo "$n packages signed by a Fedora key"
+createrepo_c --quiet --groupfile "$run/comps.xml" -- "$run/live" >"$run/createrepo.log" 2>&1 ||
+	die "createrepo_c could not index the checked packages:
+$(tail -n 5 -- "$run/createrepo.log")"
+
+mkdir -p -- "$builds"
+work=$(mktemp -d "$builds/.live-XXXXXX")
 {
 	cat <<EOF
 # Written by the preserver kit (sh kit/scripts/build-live.sh) for livemedia-creator --make-iso
@@ -137,26 +307,15 @@ rootpw --lock
 bootloader --location=none
 part / --size=8192 --fstype=ext4
 shutdown
-url --url=$release_url
-EOF
-	if [ -n "$updates_url" ]; then echo "repo --name=preserver-updates --baseurl=$updates_url"; fi
-	cat <<EOF
+url --url=$(url "$run/live")
 
 %packages
 @core
-kernel
-kernel-modules
-kernel-modules-extra
-dracut-live
-dracut-config-generic
--dracut-config-rescue
-glibc-langpack-en
-$boot
-age
-git-core
-rsync
-cryptsetup
-zstd
+-$nopkgs
+EOF
+	# shellcheck disable=SC2086 # pkgs is a list of plain names, one word each
+	printf '%s\n' $pkgs
+	cat <<EOF
 %end
 
 %post
@@ -167,8 +326,7 @@ passwd -d root >/dev/null
 %post --nochroot --erroronfail
 set -eu
 root=\${ANA_INSTALL_PATH:-/mnt/sysimage}
-release=$(q "$release")
-updates=$(q "$updates")
+repo=$(q "$run/live")
 key=$(q "$run/fedora.gpg")
 bin=$(q "$bin")
 kit=$(q "$run/kit")
@@ -177,8 +335,9 @@ k=\$(mktemp -d)
 trap 'rm -rf "\$k"' EXIT
 mkdir "\$k/db" "\$k/ks"
 rpmkeys --dbpath "\$k/db" --define "_keyringpath \$k/ks" --import "\$key"
-# The installer checks no signatures, so every package in the image must be the drive's file
-# (same header digest) and that file signed by a Fedora key. Only an imported key is skipped: name
+# Checked again after the install: build-live checked every copy before root was asked, and this
+# holds the image to them, so every package in the image must be a copy in the checked repo (same
+# header digest) and that copy signed by a Fedora key. Only an imported key is skipped: name
 # gpg-pubkey, no arch, and nothing an installed package could carry (files or scripts); a package
 # merely named gpg-pubkey-* is checked like any other. NAME and ARCH appear twice per line, so a
 # blank in either adds fields and the line is refused.
@@ -187,14 +346,10 @@ n=0
 while read -r name arch carry nevra hdr rest; do
 	[ -n "\$hdr" ] && [ -z "\$rest" ] || { echo "rpm listed an unreadable package line: \$name \$arch \$nevra" >&2; exit 1; }
 	if [ "\$name \$arch \$carry" = "gpg-pubkey (none) -" ]; then continue; fi
-	c=\$(printf '%s' "\$nevra" | awk '{ print tolower(substr(\$0, 1, 1)) }')
-	f=
-	for d in "\$release" "\$updates"; do
-		if [ -n "\$d" ] && [ -f "\$d/Packages/\$c/\$nevra.rpm" ]; then f=\$d/Packages/\$c/\$nevra.rpm; fi
-	done
-	[ -n "\$f" ] || { echo "\$nevra is in the image but not in the drive's repos" >&2; exit 1; }
+	f=\$repo/Packages/\$nevra.rpm
+	[ -f "\$f" ] || { echo "\$nevra is in the image but not in the checked repo" >&2; exit 1; }
 	[ "\$(rpm -qp --nosignature --qf '%{SHA256HEADER}' -- "\$f")" = "\$hdr" ] ||
-		{ echo "\$nevra in the image is not the drive's \$f" >&2; exit 1; }
+		{ echo "\$nevra in the image is not the checked copy \$f" >&2; exit 1; }
 	case \$(rpmkeys --dbpath "\$k/db" --define "_keyringpath \$k/ks" --checksig -- "\$f") in
 	*': digests signatures OK') ;;
 	*) echo "\$f is not signed by a Fedora key" >&2; exit 1 ;;
@@ -234,7 +389,10 @@ EOF
 # then. The one in $work is only a record.
 if ! as_root "run livemedia-creator for $iso" "$run/live.ks" "$work" "$ver" "$(id -u):$(id -g)"; then
 	cp -- "$run/live.ks" "$work/live.ks" || :
-	die "livemedia-creator failed; its logs and the kickstart are in $work"
+	die "livemedia-creator failed; its logs and the kickstart are in $work. anaconda installs only
+from the checked repo this script made in the run directory: a package it asked for that the repo
+does not hold (its packaging log in $work names it) stops the build by design, rather than coming
+unchecked from the drive"
 fi
 [ -s "$work/out/live.iso" ] || die "livemedia-creator ended without an ISO; its logs are in $work"
 mv -- "$work/out/live.iso" "$iso"
