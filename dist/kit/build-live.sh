@@ -265,17 +265,18 @@ $0 == "" { next }
 }' "$run/live.urls" >"$run/live.list" || exit 1
 [ -s "$run/live.list" ] || die "dnf named no packages for the image"
 
-# free_kib PATH: sets free to the KiB df reports free on PATH's filesystem.
+# free_kib PATH: sets free to the KiB df reports free on PATH's filesystem, or fails. The caller
+# decides what a failure means: before root it refuses, after the build the ISO must be kept.
 free_kib() {
 	free=$(df -Pk -- "$1" | awk 'NR == 2 { print $4 }')
-	case $free in '' | *[!0-9]*) die "df gave no free space for $1" ;; esac
+	case $free in '' | *[!0-9]*) return 1 ;; esac
 }
 # Room for the copies, before any is made: the drive's files' lengths, against what the run dir's
 # filesystem has free (KiB). Each copy takes at most the length measured here, so a file that
 # grows or is swapped after this pass cannot write past the room checked. A length is rounded up
 # as s / 1024 + 1, never s + 1023, which wraps negative for a (sparse) file near 2^63 bytes, and
 # the sum is held to free after every file, so it stays below free plus one file and cannot wrap.
-free_kib "$run"
+free_kib "$run" || die "df gave no free space for $run"
 n=$(($(wc -l <"$run/live.list")))
 need=0
 while read -r r rel; do
@@ -315,11 +316,11 @@ $(tail -n 5 -- "$run/createrepo.log")"
 # checked copies, and it is then copied to builds/ on the drive. Its packages' size stands in for
 # it (the image is their installed files, squashed), an estimate, not a bound: the drive is held to
 # the real ISO again before the copy, and the ISO outlives a failed copy (keep_iso).
-free_kib "$run"
+free_kib "$run" || die "df gave no free space for $run"
 [ "$free" -ge "$need" ] ||
 	die "the ISO is built in $run beside the checked packages and takes about their $((need / 1024 + 1)) MiB, and that filesystem has $((free / 1024)) MiB left; refused"
 mkdir -p -- "$builds"
-free_kib "$builds"
+free_kib "$builds" || die "df gave no free space for $builds"
 [ "$free" -ge "$need" ] ||
 	die "the ISO goes to $builds and takes about its packages' $((need / 1024 + 1)) MiB, and the drive has $((free / 1024)) MiB free; refused"
 lw=$run/lmc
@@ -447,16 +448,24 @@ keep_iso() {
 	die "$1. The ISO is kept in $kept/${iso##*/}; move it to $builds once there is room"
 }
 isz=$(($(wc -c <"$lw/out/live.iso")))
-free_kib "$builds"
+# The drive may have gone during the build (pulled, unmounted, a dead FUSE mount), so df failing
+# here means the drive did not take the ISO, not a reason to drop it with the run dir.
+free_kib "$builds" || keep_iso "cannot read the free space of $builds"
 [ "$free" -gt $((isz / 1024)) ] ||
 	keep_iso "the ISO takes $((isz / 1048576 + 1)) MiB, and the drive has $((free / 1024)) MiB free in $builds"
 # Copied into a folder of its own on the drive, written out (sync -f reports write-back errors),
 # then renamed into place and the rename written out, so a partial copy never carries the ISO's
-# name, also across a crash or a pulled drive.
+# name, also across a crash or a pulled drive. The removals on failure are best effort: a drive
+# that failed the copy (remounted read-only, gone) refuses them too, and the ISO is kept either way.
 work=$(mktemp -d "$builds/.live-XXXXXX") || keep_iso "cannot make a folder in $builds for the ISO"
-if ! cp -- "$lw/out/live.iso" "$work/live.iso" || ! sync -f -- "$work" || ! mv -- "$work/live.iso" "$iso" ||
-	! sync -f -- "$builds"; then
-	rm -rf -- "$work"
+if ! cp -- "$lw/out/live.iso" "$work/live.iso" || ! sync -f -- "$work" || ! mv -- "$work/live.iso" "$iso"; then
+	rm -rf -- "$work" || :
+	keep_iso "writing the ISO to $iso failed"
+fi
+if ! sync -f -- "$builds"; then
+	rm -rf -- "$work" || :
+	rm -f -- "$iso" ||
+		keep_iso "writing the ISO to $iso failed, and $iso could not be removed: delete it, it was not confirmed written"
 	keep_iso "writing the ISO to $iso failed"
 fi
 rm -rf -- "$work"
