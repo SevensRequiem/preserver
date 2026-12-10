@@ -138,8 +138,9 @@ pub(crate) fn mount_added(object: &str, wanted: &[DriveId]) -> Result<Option<(Dr
 }
 
 /// Whole disks: block objects on a drive that are not partitions. Mapped devices (LUKS
-/// cleartext, LVM) have no drive and count through what they sit on.
-fn disks(objs: &Objects) -> Vec<Disk> {
+/// cleartext, LVM) have no drive and count through what they sit on. `seq_of` reads a disk's
+/// `diskseq` from its device numbers.
+fn disks(objs: &Objects, seq_of: &dyn Fn(u64) -> Option<u64>) -> Vec<Disk> {
     let path_prop = |ifs: &Interfaces, iface: &str, name: &str| {
         prop::<OwnedObjectPath>(ifs, iface, name).filter(|p| p.as_str() != "/")
     };
@@ -178,9 +179,13 @@ fn disks(objs: &Objects) -> Vec<Disk> {
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join(" ");
+            // A disk without device numbers keeps 0, which no descriptor matches.
+            let dev = prop(ifs, BLOCK, "DeviceNumber").unwrap_or_default();
             let mut d = Disk {
                 object: path.to_string(),
                 device: c_string(prop(ifs, BLOCK, "Device").unwrap_or_default()),
+                dev,
+                seq: (dev != 0).then(|| seq_of(dev)).flatten(),
                 drive_id: text("Id"),
                 model,
                 size: prop(ifs, BLOCK, "Size").unwrap_or_default(),
@@ -205,7 +210,10 @@ fn disks(objs: &Objects) -> Vec<Disk> {
 }
 
 pub(crate) fn list_disks() -> Result<Vec<Disk>> {
-    Ok(disks(&objects(&Connection::system()?)?))
+    Ok(disks(
+        &objects(&Connection::system()?)?,
+        &super::blockdev::diskseq,
+    ))
 }
 
 /// Opens a whole disk through udisks, which asks polkit (`org.freedesktop.udisks2.open-device`,
@@ -546,7 +554,10 @@ mod tests {
                 ],
             )]),
         );
-        objs.insert(opath(&format!("{BD}sdb")), block("sdb", stick, "", vec![]));
+        objs.insert(
+            opath(&format!("{BD}sdb")),
+            block("sdb", stick, "", vec![("DeviceNumber", ov(0x810u64))]),
+        );
         let mut sdb1 = block("sdb1", stick, "AAAA-0001", vec![]);
         sdb1.insert(
             PARTITION.into(),
@@ -586,13 +597,15 @@ mod tests {
             block("loop0", "/", "", vec![]),
         );
 
-        let got = disks(&objs);
+        let got = disks(&objs, &|dev| (dev == 0x810).then_some(42));
         assert_eq!(got.len(), 1, "{got:?}");
         assert_eq!(
             got[0],
             Disk {
                 object: format!("{BD}sdb"),
                 device: "/dev/sdb".into(),
+                dev: 0x810,
+                seq: Some(42),
                 drive_id: "SanDisk-Cruzer-Blade-4C53".into(),
                 model: "SanDisk Cruzer Blade".into(),
                 size: 16_000_000_000,

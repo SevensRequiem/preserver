@@ -4,6 +4,7 @@
 
 use super::{App, Done};
 use crate::config::Config;
+use crate::platform::Disk;
 use crate::public::gb;
 use crate::write_iso::{self, Choices, Progress, REAL};
 use eframe::egui;
@@ -52,7 +53,7 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
             )
         });
     }
-    let Some((path, key, phrase)) = pickers(&mut app.iso, ui) else {
+    let Some((path, disk, phrase)) = pickers(&mut app.iso, ui) else {
         return;
     };
     let prog = Arc::new(Progress::default());
@@ -61,15 +62,15 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
     app.spawn(move |paths| {
         Done::Wrote(
             Config::load(&paths.cfg)
-                .and_then(|cfg| write_iso::write(&paths, &cfg, &REAL, &path, &key, &phrase, &run))
+                .and_then(|cfg| write_iso::write(&paths, &cfg, &REAL, &path, &disk, &phrase, &run))
                 .map_err(|e| format!("{e:#}")),
         )
     });
 }
 
-/// Draws the pickers and the tick; on "Write", the ISO's path, the disk's key and the phrase
-/// the tick confirmed.
-fn pickers(form: &mut Form, ui: &mut egui::Ui) -> Option<(PathBuf, String, String)> {
+/// Draws the pickers and the tick; on "Write", the ISO's path, the disk as it was listed and
+/// the phrase the tick confirmed.
+fn pickers(form: &mut Form, ui: &mut egui::Ui) -> Option<(PathBuf, Disk, String)> {
     let c = match &form.choices {
         _ if form.loading => {
             ui.spinner();
@@ -130,7 +131,7 @@ fn pickers(form: &mut Form, ui: &mut egui::Ui) -> Option<(PathBuf, String, Strin
     if !write {
         return None;
     }
-    let out = (i.path.clone(), write_iso::key(d).to_string(), phrase);
+    let out = (i.path.clone(), d.clone(), phrase);
     form.ticked = false;
     Some(out)
 }

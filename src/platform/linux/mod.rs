@@ -5,7 +5,7 @@ mod signal;
 mod tray;
 mod udisks;
 
-pub(crate) use blockdev::host_disks;
+pub(crate) use blockdev::{disk_ident, host_disks};
 pub(crate) use fs::{
     block_size, disk_free, drop_cache, exchange, fs_type, is_mounted, link_self, open_beneath,
     open_regular, open_rw_regular, private_dir_all, private_dir_new, private_file,

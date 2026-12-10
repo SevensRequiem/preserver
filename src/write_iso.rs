@@ -9,13 +9,15 @@
 use crate::config::{Config, DriveId, load_drives};
 use crate::copy::rules;
 use crate::paths::Paths;
-use crate::platform::{self, Disk, HostDisks};
+use crate::platform::{self, Disk, DiskIdent, HostDisks};
 use crate::public::gb;
 use crate::public::versioned::{read_sums, version_dirs};
-use crate::queue::Target;
+use crate::queue::{JobKind, JobState, Store, Target};
 use crate::resolve::hex;
+use crate::status::Status;
 use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -47,6 +49,14 @@ impl Iso {
 /// `preserver/public/` is `<set>/<version>/<rel>`, and the version's `SHA256SUMS` must list
 /// `rel`. Anything else (a download elsewhere, a stage, an in-place tree) is refused.
 pub(crate) fn locate_iso(path: &Path) -> Result<Iso> {
+    locate(path, &mut HashMap::new())
+}
+
+/// Each version's sums parsed once, by version directory: a listing of many ISOs reads the
+/// drive's `SHA256SUMS` (up to the `read_meta` cap) once per version, not once per ISO.
+type SumsCache = HashMap<PathBuf, HashMap<String, String>>;
+
+fn locate(path: &Path, sums: &mut SumsCache) -> Result<Iso> {
     let file = std::fs::canonicalize(path).with_context(|| path.display().to_string())?;
     let parts: Vec<&std::ffi::OsStr> = file.iter().collect();
     let not_ours = || {
@@ -79,8 +89,10 @@ pub(crate) fn locate_iso(path: &Path) -> Result<Iso> {
     if !vdir.join("SET.toml").is_file() {
         bail!("{set}/{version} is not a published version of a set (no SET.toml)");
     }
-    let sha256 = read_sums(&vdir.join("SHA256SUMS"))
-        .remove(&rel)
+    let sha256 = sums
+        .entry(vdir.clone())
+        .or_insert_with(|| read_sums(&vdir.join("SHA256SUMS")))
+        .get(&rel)
         .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
         .filter(|_| rel != "SET.toml")
         .with_context(|| format!("{rel} is not listed in {set}/{version}/SHA256SUMS"))?
@@ -116,15 +128,22 @@ pub(crate) fn isos(archive: &Path) -> Vec<Iso> {
         .collect();
     sets.sort();
     let mut out = Vec::new();
+    let mut sums = SumsCache::new();
     for set in sets {
         for version in version_dirs(&public.join(&set)) {
             let vdir = public.join(&set).join(&version);
-            let mut rels: Vec<String> = read_sums(&vdir.join("SHA256SUMS"))
-                .into_keys()
+            let mut rels: Vec<String> = sums
+                .entry(vdir.clone())
+                .or_insert_with(|| read_sums(&vdir.join("SHA256SUMS")))
+                .keys()
                 .filter(|r| r.to_ascii_lowercase().ends_with(".iso"))
+                .cloned()
                 .collect();
             rels.sort();
-            out.extend(rels.iter().filter_map(|r| locate_iso(&vdir.join(r)).ok()));
+            out.extend(
+                rels.iter()
+                    .filter_map(|r| locate(&vdir.join(r), &mut sums).ok()),
+            );
         }
     }
     out
@@ -162,8 +181,8 @@ impl std::fmt::Display for Refusal {
     }
 }
 
-/// What no ISO may be written over: the primary, copy targets, registered drives, and the
-/// disks the running system uses.
+/// What no ISO may be written over: the primary, copy targets (of rules and of one-off
+/// copies), registered drives, and the disks the running system uses.
 #[derive(Debug, Clone)]
 pub(crate) struct Guard {
     primary: DriveId,
@@ -184,6 +203,33 @@ impl Guard {
             let id = d.id.parse().ok()?;
             Some((id, format!("registered drive {}", d.id)))
         }));
+        // One-off copies (`copy <id>` without -t) have no rule: the daemon still wants the
+        // target of an unfinished one (`mount_added`), and `status/copy.json` remembers the
+        // drives finished ones wrote. Entries from before the `drive` field fall back to the
+        // target's name, which is the id unless the drive had a label.
+        let jobs = Store::new(paths.queue.clone()).jobs()?;
+        let unfinished = jobs.into_iter().filter_map(|j| match j.kind {
+            JobKind::Copy {
+                target: Target::Drive { id, .. },
+                ..
+            } if !matches!(j.state, JobState::Done | JobState::Canceled) => Some(id),
+            _ => None,
+        });
+        let written = Status::read(&paths.status_file("copy"))
+            .sets
+            .into_iter()
+            .filter(|v| v["name"].as_str().is_some_and(|n| n.starts_with("once-")))
+            .filter_map(|v| {
+                let drive = v["drive"].as_str().filter(|s| !s.is_empty());
+                let name = v["target"].as_str().and_then(|t| t.split('/').next());
+                drive.or(name)?.parse().ok()
+            });
+        for id in unfinished.chain(written).collect::<Vec<DriveId>>() {
+            if !protected.iter().any(|(p, _)| p.key() == id.key()) {
+                let what = format!("the target of a one-off copy to {id}");
+                protected.push((id, what));
+            }
+        }
         Ok(Self {
             primary: cfg.primary_uuid.clone(),
             protected,
@@ -255,8 +301,9 @@ pub(crate) fn key(d: &Disk) -> &str {
 }
 
 /// The disk `arg` names: its udisks drive id, its device (`/dev/sdb`), or the id of a
-/// filesystem on it. Two disks matching (sticks written from the same ISO share its id) is
-/// an error, not a choice.
+/// filesystem on it. Two disks matching (sticks written from the same ISO share its id, and
+/// sticks with no serial share a drive id) is an error, not a choice; the device always tells
+/// them apart, and `write` checks that it is still the disk that was confirmed.
 pub(crate) fn pick<'a>(disks: &'a [Disk], arg: &str) -> Result<&'a Disk> {
     let id: Option<DriveId> = arg.parse().ok();
     let hits: Vec<&Disk> = disks
@@ -273,7 +320,7 @@ pub(crate) fn pick<'a>(disks: &'a [Disk], arg: &str) -> Result<&'a Disk> {
         [d] => Ok(d),
         [] => bail!("no disk matches {arg:?}; 'preserver write-iso <iso>' lists them"),
         _ => bail!(
-            "{arg:?} matches more than one disk ({}): name one by its drive id",
+            "{arg:?} matches more than one disk ({}): name one by its device",
             hits.iter()
                 .map(|d| d.device.as_str())
                 .collect::<Vec<_>>()
@@ -318,8 +365,11 @@ fn join(why: &[Refusal]) -> String {
 pub(crate) struct Env<'a> {
     pub disks: &'a (dyn Fn() -> Result<Vec<Disk>> + Sync),
     pub host: &'a (dyn Fn() -> io::Result<HostDisks> + Sync),
-    /// The whole disk, for writing (`true`) or reading.
+    /// The whole disk, for writing (`true`) or reading. udisks opens it by object path, which
+    /// is named after the kernel name a newly attached disk inherits.
     pub open: &'a (dyn Fn(&Disk, bool) -> Result<File> + Sync),
+    /// What an open descriptor is on: its device numbers and `diskseq` (`Disk::{dev, seq}`).
+    pub ident: &'a (dyn Fn(&File) -> io::Result<DiskIdent> + Sync),
 }
 
 fn open_real(d: &Disk, write: bool) -> Result<File> {
@@ -330,7 +380,43 @@ pub(crate) const REAL: Env<'static> = Env {
     disks: &platform::list_disks,
     host: &platform::host_disks,
     open: &open_real,
+    ident: &platform::disk_ident,
 };
+
+/// The same attach of the same disk: what tells two disks at one device name apart. Not the
+/// filesystem ids or mounts, which the write itself changes.
+fn same(a: &Disk, b: &Disk) -> bool {
+    (
+        &a.object,
+        &a.device,
+        a.dev,
+        a.seq,
+        &a.drive_id,
+        &a.model,
+        a.size,
+    ) == (
+        &b.object,
+        &b.device,
+        b.dev,
+        b.seq,
+        &b.drive_id,
+        &b.model,
+        b.size,
+    )
+}
+
+fn refuse(guard: &Guard, d: &Disk, need: u64) -> Result<()> {
+    let why = guard.refusals(d, need);
+    if !why.is_empty() {
+        bail!(
+            "refusing to write to {} ({}): {}",
+            d.device,
+            phrase(d),
+            join(&why)
+        );
+    }
+    Ok(())
+}
 
 /// The ISO and the disk, once nothing refuses them; what the CLI shows before it asks.
 pub(crate) fn prepare(
@@ -345,16 +431,60 @@ pub(crate) fn prepare(
     let guard = Guard::load(paths, cfg, host)?;
     let disks = (env.disks)().context("list disks (udisks2)")?;
     let disk = pick(&disks, target)?.clone();
-    let why = guard.refusals(&disk, iso.len);
-    if !why.is_empty() {
+    refuse(&guard, &disk, iso.len)?;
+    Ok((iso, disk))
+}
+
+/// `want` as udisks lists it now, if it is still that disk.
+fn relist(env: &Env, want: &Disk) -> Result<Disk> {
+    (env.disks)()
+        .context("list disks (udisks2)")?
+        .into_iter()
+        .find(|d| d.object == want.object && same(d, want))
+        .with_context(|| {
+            format!(
+                "{} ({}) is gone or was replaced since it was confirmed",
+                want.device,
+                phrase(want)
+            )
+        })
+}
+
+/// Everything `prepare` and the confirmation checked, checked again on the disk as it is now.
+fn cleared(
+    paths: &Paths,
+    cfg: &Config,
+    env: &Env,
+    want: &Disk,
+    typed: &str,
+    need: u64,
+) -> Result<()> {
+    let now = relist(env, want)?;
+    let host = (env.host)().context("which disks the system uses")?;
+    refuse(&Guard::load(paths, cfg, host)?, &now, need)?;
+    if !confirmed(&now, typed) {
         bail!(
-            "refusing to write to {} ({}): {}",
-            disk.device,
-            phrase(&disk),
-            join(&why)
+            "the confirmation {:?} does not match {:?}",
+            typed.trim(),
+            phrase(&now)
         );
     }
-    Ok((iso, disk))
+    Ok(())
+}
+
+/// The descriptor udisks handed back is on the confirmed attach of the confirmed disk. Without
+/// a `diskseq` on either side (a kernel before 5.15) the device numbers and the relisting
+/// are all there is.
+fn held(env: &Env, f: &File, want: &Disk) -> Result<()> {
+    let (dev, seq) = (env.ident)(f).context("which disk udisks opened")?;
+    if (dev, seq) != (want.dev, want.seq) {
+        bail!(
+            "udisks opened another disk than the {} ({}) that was confirmed: it was unplugged or replaced",
+            want.device,
+            phrase(want)
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -464,26 +594,22 @@ fn pump(
     Ok(hex(&h.finalize()))
 }
 
-/// Writes the ISO over the whole disk and reads it back. Everything `prepare` checks is
-/// checked again here, and `typed` must still match the disk: what was confirmed may have
-/// been unplugged since.
+/// Writes the ISO over the whole disk `disk` (as `prepare` or the GUI's listing found it) and
+/// reads it back. The ISO is hashed first, then everything `prepare` checks is checked again
+/// on the disk as udisks lists it now, `typed` must still match it, and it must still be the
+/// same attach of the same disk: a stick swapped while the ISO was hashed would otherwise
+/// inherit its device name. The descriptor udisks opens after the polkit prompt is checked
+/// the same way before a byte is written, and again for the read-back.
 pub(crate) fn write(
     paths: &Paths,
     cfg: &Config,
     env: &Env,
     iso: &Path,
-    target: &str,
+    disk: &Disk,
     typed: &str,
     prog: &Progress,
 ) -> Result<String> {
-    let (iso, disk) = prepare(paths, cfg, env, iso, target)?;
-    if !confirmed(&disk, typed) {
-        bail!(
-            "the confirmation {:?} does not match {:?}; nothing written",
-            typed.trim(),
-            phrase(&disk)
-        );
-    }
+    let iso = locate_iso(iso)?;
     let mut src =
         platform::open_regular(&iso.path).with_context(|| iso.path.display().to_string())?;
     prog.enter(Stage::Checking, iso.len);
@@ -495,6 +621,7 @@ pub(crate) fn write(
         );
     }
     src.seek(SeekFrom::Start(0))?;
+    cleared(paths, cfg, env, disk, typed, iso.len).context("nothing written")?;
     prog.enter(Stage::Writing, iso.len);
     let partial = || {
         format!(
@@ -503,8 +630,19 @@ pub(crate) fn write(
         )
     };
     let mut dst =
-        (env.open)(&disk, true).context("open the disk for writing (udisks OpenForRestore)")?;
-    let wrote = pump(&mut src, Some(&mut dst), iso.len, prog).with_context(partial)?;
+        (env.open)(disk, true).context("open the disk for writing (udisks OpenForRestore)")?;
+    held(env, &dst, disk)
+        .and_then(|()| cleared(paths, cfg, env, disk, typed, iso.len))
+        .context("nothing written")?;
+    // Stop is checked before each chunk is written, so one pressed during the polkit prompt
+    // ends the run here with the disk untouched.
+    let wrote = pump(&mut src, Some(&mut dst), iso.len, prog).map_err(|e| {
+        if e.is::<Stopped>() && prog.done.load(Ordering::Relaxed) == 0 {
+            e.context("nothing written")
+        } else {
+            e.context(partial())
+        }
+    })?;
     dst.sync_all().with_context(partial)?;
     // The written pages stay cached: without this the read-back would read memory.
     platform::drop_cache(&dst).context("drop the written pages from the cache")?;
@@ -518,8 +656,12 @@ pub(crate) fn write(
     }
     prog.enter(Stage::Reading, iso.len);
     let unchecked = || format!("{} was written but not read back", disk.device);
-    let mut back = (env.open)(&disk, false)
+    let mut back = (env.open)(disk, false)
         .context("open the disk to read it back (udisks OpenForBackup)")
+        .with_context(unchecked)?;
+    // A read-back of another disk could pass if it holds the same image.
+    held(env, &back, disk)
+        .and_then(|()| relist(env, disk).map(drop))
         .with_context(unchecked)?;
     platform::drop_cache(&back).with_context(unchecked)?;
     let read = pump(&mut back, None, iso.len, prog).with_context(unchecked)?;
@@ -533,7 +675,7 @@ pub(crate) fn write(
         "{} written to {} ({}) and read back",
         iso.name(),
         disk.device,
-        phrase(&disk)
+        phrase(disk)
     ))
 }
 
@@ -614,7 +756,7 @@ pub(crate) fn cli(paths: &Paths, cfg: &Config, iso: &Path, target: Option<&str>)
     let prog = Arc::new(Progress::default());
     stop_on_signal(&prog)?;
     let msg = std::thread::scope(|s| {
-        let run = s.spawn(|| write(paths, cfg, &env, iso, target, &typed, &prog));
+        let run = s.spawn(|| write(paths, cfg, &env, iso, &disk, &typed, &prog));
         let (mut shown, mut at) = (Stage::Starting, Instant::now());
         while !run.is_finished() {
             std::thread::sleep(Duration::from_millis(250));

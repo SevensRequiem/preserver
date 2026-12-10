@@ -5,6 +5,8 @@ use std::sync::Mutex;
 
 const PRIMARY: &str = "0123-ABCD";
 const MIB: u64 = 1 << 20;
+/// 8:16, what the kernel gives the second SCSI disk, and so the stick swapped in after it.
+const SDB: u64 = 0x810;
 
 fn config() -> Config {
     Config::parse(&format!("owners = [\"o\"]\nprimary_uuid = \"{PRIMARY}\"\n")).unwrap()
@@ -42,6 +44,8 @@ fn stick(size: u64) -> Disk {
     Disk {
         object: "/org/freedesktop/UDisks2/block_devices/sdb".into(),
         device: "/dev/sdb".into(),
+        dev: SDB,
+        seq: Some(7),
         drive_id: "SanDisk-Cruzer-Blade-4C53".into(),
         model: "SanDisk Cruzer Blade".into(),
         size,
@@ -226,6 +230,79 @@ fn guard_reads_copy_rules_and_registered_drives() {
 }
 
 #[test]
+fn guard_reads_one_off_copy_targets() {
+    let tmp = TempDir::new();
+    let p = paths(tmp.path());
+    let store = Store::new(p.queue.clone());
+    let drive = |id: &str| Target::Drive {
+        id: id.parse().unwrap(),
+        subdir: String::new(),
+        label: String::new(),
+    };
+    let copy = |target| JobKind::Copy {
+        target,
+        sets: vec!["personal".into()],
+        size: None,
+        rule: None,
+    };
+    let primary: DriveId = PRIMARY.parse().unwrap();
+    store
+        .create(&copy(drive("DDDD-0004")), &primary, 5)
+        .unwrap();
+    let mut done = store
+        .create(&copy(drive("9999-0009")), &primary, 5)
+        .unwrap();
+    done.state = JobState::Done;
+    store.save(&mut done).unwrap();
+    std::fs::create_dir_all(&p.status).unwrap();
+    Status {
+        sets: vec![
+            serde_json::json!({"name": "once-aaa", "target": "My Stick", "drive": "EEEE-0005"}),
+            serde_json::json!({"name": "once-bbb", "target": "FFFF-0006/sub"}),
+            serde_json::json!({"name": "once-ccc", "target": "/srv/copy", "drive": ""}),
+            serde_json::json!({"name": "0123456789ab", "target": "AAAA-1111"}),
+        ],
+        ..Status::default()
+    }
+    .write(&p.status_file("copy"))
+    .unwrap();
+    let g = Guard::load(&p, &config(), HostDisks::default()).unwrap();
+    let refused = |id: &str| {
+        let d = Disk {
+            ids: vec![id.into()],
+            ..stick(16_000_000_000)
+        };
+        g.refusals(&d, 1)
+    };
+    let one_off = |id: &str| {
+        [Refusal::Protected(format!(
+            "the target of a one-off copy to {id}"
+        ))]
+    };
+    assert_eq!(
+        refused("dddd0004"),
+        one_off("DDDD-0004"),
+        "an unfinished job"
+    );
+    assert_eq!(refused("EEEE-0005"), one_off("EEEE-0005"), "a finished one");
+    assert_eq!(
+        refused("FFFF-0006"),
+        one_off("FFFF-0006"),
+        "an entry from before `drive`"
+    );
+    assert_eq!(
+        refused("9999-0009"),
+        [],
+        "a finished job counts through the status only"
+    );
+    assert_eq!(
+        refused("AAAA-1111"),
+        [],
+        "a rule's entry: copy.toml decides those"
+    );
+}
+
+#[test]
 fn the_confirmation_is_the_model_and_size() {
     let d = stick(16_008_609_792);
     assert_eq!(phrase(&d), "SanDisk Cruzer Blade 16.01 GB");
@@ -277,6 +354,21 @@ fn a_disk_is_picked_by_drive_id_device_or_filesystem_id() {
     assert!(format!("{:#}", at("sdb").unwrap_err()).contains("no disk matches"));
     assert_eq!(key(&disks[0]), "SanDisk-Cruzer-Blade-4C53");
     assert_eq!(key(&disks[2]), "/dev/sdd", "no drive id: the device");
+
+    // Two sticks without a serial share a drive id: the device tells them apart.
+    let twin = Disk {
+        object: "o/sde".into(),
+        device: "/dev/sde".into(),
+        ids: Vec::new(),
+        ..disks[0].clone()
+    };
+    let twins = [disks[0].clone(), twin];
+    let e = format!(
+        "{:#}",
+        pick(&twins, "SanDisk-Cruzer-Blade-4C53").unwrap_err()
+    );
+    assert!(e.contains("name one by its device"), "{e}");
+    assert_eq!(pick(&twins, "/dev/sde").unwrap().device, "/dev/sde");
 }
 
 #[test]
@@ -301,47 +393,92 @@ fn the_listing_says_why() {
 
 /// A fake bus and device: `disks` is what udisks would list, the disk is a plain file.
 struct Fake {
+    /// The disk as `prepare` found it and the person confirmed it.
+    confirmed: Disk,
     disks: Vec<Disk>,
+    /// What udisks lists once the disk was opened, to play a swap during the polkit prompt.
+    after_open: Option<Vec<Disk>>,
     host: HostDisks,
     device: PathBuf,
     /// Read back from here instead, to play a failing stick.
     read_from: Option<PathBuf>,
+    /// What the descriptors udisks hands back are on, for writing and for the read-back.
+    ident: DiskIdent,
+    read_ident: DiskIdent,
+    /// Plays Stop pressed while the polkit prompt is open.
+    stop_on_open: bool,
     opened: Mutex<Vec<bool>>,
+    /// The stage and the bytes done at each listing.
+    listed: Mutex<Vec<(Stage, u64)>>,
 }
 
 impl Fake {
-    fn new(root: &Path, size: u64) -> Self {
-        let device = root.join("sdb.img");
+    /// Each fake has a device file of its own, so a run of one cannot hide another's write.
+    fn new(root: &Path, name: &str, size: u64) -> Self {
+        let device = root.join(format!("{name}.img"));
         std::fs::write(&device, vec![0xAA; usize::try_from(size).unwrap()]).unwrap();
         Self {
+            confirmed: stick(size),
             disks: vec![stick(size)],
+            after_open: None,
             host: HostDisks::default(),
             device,
             read_from: None,
+            ident: (SDB, Some(7)),
+            read_ident: (SDB, Some(7)),
+            stop_on_open: false,
             opened: Mutex::new(Vec::new()),
+            listed: Mutex::new(Vec::new()),
         }
     }
 
     fn run(&self, p: &Paths, iso: &Path, typed: &str, prog: &Progress) -> Result<String> {
-        let disks = || Ok(self.disks.clone());
+        let disks = || {
+            let at = (prog.stage(), prog.done.load(Ordering::Relaxed));
+            self.listed.lock().unwrap().push(at);
+            let opened = !self.opened.lock().unwrap().is_empty();
+            Ok(match &self.after_open {
+                Some(d) if opened => d.clone(),
+                _ => self.disks.clone(),
+            })
+        };
         let host = || Ok(self.host.clone());
         let open = |_: &Disk, w: bool| -> Result<File> {
             self.opened.lock().unwrap().push(w);
+            if self.stop_on_open {
+                prog.stop.store(true, Ordering::Relaxed);
+            }
             if w {
                 return Ok(std::fs::OpenOptions::new().write(true).open(&self.device)?);
             }
             Ok(File::open(self.read_from.as_ref().unwrap_or(&self.device))?)
         };
+        let ident = |_: &File| {
+            let reading = self.opened.lock().unwrap().last() == Some(&false);
+            Ok(if reading { self.read_ident } else { self.ident })
+        };
         let env = Env {
             disks: &disks,
             host: &host,
             open: &open,
+            ident: &ident,
         };
-        write(p, &config(), &env, iso, "/dev/sdb", typed, prog)
+        write(p, &config(), &env, iso, &self.confirmed, typed, prog)
     }
 
     fn opened(&self) -> Vec<bool> {
         self.opened.lock().unwrap().clone()
+    }
+
+    fn listed(&self) -> Vec<(Stage, u64)> {
+        self.listed.lock().unwrap().clone()
+    }
+
+    fn untouched(&self) -> bool {
+        std::fs::read(&self.device)
+            .unwrap()
+            .iter()
+            .all(|b| *b == 0xAA)
     }
 }
 
@@ -353,7 +490,7 @@ fn write_then_read_back() {
     let p = paths(tmp.path());
     let data = iso_bytes();
     let iso = publish(tmp.path(), &data, None);
-    let fake = Fake::new(tmp.path(), 12 * MIB);
+    let fake = Fake::new(tmp.path(), "sdb", 12 * MIB);
     let prog = Progress::default();
     let msg = fake.run(&p, &iso, TYPED, &prog).unwrap();
     assert!(
@@ -361,6 +498,16 @@ fn write_then_read_back() {
         "{msg}"
     );
     assert_eq!(fake.opened(), [true, false], "write, then read back");
+    let len = data.len() as u64;
+    assert_eq!(
+        fake.listed(),
+        [
+            (Stage::Checking, len),
+            (Stage::Writing, 0),
+            (Stage::Reading, 0)
+        ],
+        "the disk is looked up once the ISO is hashed, and again after each open"
+    );
     let disk = std::fs::read(&fake.device).unwrap();
     assert_eq!(disk.len() as u64, 12 * MIB, "the device is never truncated");
     assert!(disk[..data.len()] == data[..], "the image");
@@ -379,17 +526,24 @@ fn nothing_is_opened_before_every_check_passes() {
     let data = iso_bytes();
     let wrong = "0".repeat(64);
     let iso = publish(tmp.path(), &data, Some(&wrong));
-    let fake = Fake::new(tmp.path(), 12 * MIB);
+    let fake = Fake::new(tmp.path(), "sdb", 12 * MIB);
     let e = format!(
         "{:#}",
         fake.run(&p, &iso, TYPED, &Progress::default()).unwrap_err()
     );
     assert!(e.contains("does not match its set's SHA256SUMS"), "{e}");
+    assert_eq!(
+        fake.listed(),
+        [],
+        "a bad ISO fails before any disk is looked up"
+    );
 
     let iso = publish(tmp.path(), &data, None);
+    let wrong_typed = Fake::new(tmp.path(), "typed", 12 * MIB);
     let e = format!(
         "{:#}",
-        fake.run(&p, &iso, "SanDisk Cruzer Blade", &Progress::default())
+        wrong_typed
+            .run(&p, &iso, "SanDisk Cruzer Blade", &Progress::default())
             .unwrap_err()
     );
     assert!(
@@ -397,7 +551,7 @@ fn nothing_is_opened_before_every_check_passes() {
         "{e}"
     );
 
-    let small = Fake::new(tmp.path(), 4 * MIB);
+    let small = Fake::new(tmp.path(), "small", 4 * MIB);
     let typed = "SanDisk Cruzer Blade 0.00 GB";
     let e = format!(
         "{:#}",
@@ -409,8 +563,40 @@ fn nothing_is_opened_before_every_check_passes() {
         e.contains("refusing to write to /dev/sdb") && e.contains("the ISO needs"),
         "{e}"
     );
+    assert_eq!(
+        small.listed(),
+        [(Stage::Checking, data.len() as u64)],
+        "the refusals are checked after the hash, right before the open"
+    );
 
-    let mut mounted = Fake::new(tmp.path(), 12 * MIB);
+    // Swapped while the ISO was hashed: another stick at the same device and object path.
+    let mut swapped = Fake::new(tmp.path(), "swapped", 12 * MIB);
+    swapped.disks = vec![Disk {
+        drive_id: "Kingston-DT-1".into(),
+        model: "Kingston DT".into(),
+        seq: Some(8),
+        ..stick(12 * MIB)
+    }];
+    let e = format!(
+        "{:#}",
+        swapped
+            .run(&p, &iso, TYPED, &Progress::default())
+            .unwrap_err()
+    );
+    assert!(e.contains("is gone or was replaced"), "{e}");
+    // The same model without a serial: only the attach tells it apart.
+    let mut twin = Fake::new(tmp.path(), "twin", 12 * MIB);
+    twin.disks = vec![Disk {
+        seq: Some(8),
+        ..stick(12 * MIB)
+    }];
+    let e = format!(
+        "{:#}",
+        twin.run(&p, &iso, TYPED, &Progress::default()).unwrap_err()
+    );
+    assert!(e.contains("is gone or was replaced"), "{e}");
+
+    let mut mounted = Fake::new(tmp.path(), "mounted", 12 * MIB);
     mounted
         .host
         .busy
@@ -429,15 +615,78 @@ fn nothing_is_opened_before_every_check_passes() {
     assert!(e.is::<Stopped>(), "{e:#}");
     assert!(format!("{e:#}").contains("nothing written"), "{e:#}");
 
-    for f in [&fake, &small, &mounted] {
-        assert_eq!(f.opened(), Vec::<bool>::new());
+    for f in [&fake, &wrong_typed, &small, &swapped, &twin, &mounted] {
+        assert_eq!(f.opened(), Vec::<bool>::new(), "{}", f.device.display());
+        assert!(f.untouched(), "{}", f.device.display());
     }
+}
+
+/// udisks opens by object path, named after the kernel name a stick plugged in during the
+/// polkit prompt inherits: the descriptor and the disk behind it are checked before a write.
+#[test]
+fn a_disk_swapped_during_the_prompt_is_not_written() {
+    let tmp = TempDir::new();
+    let p = paths(tmp.path());
+    let data = iso_bytes();
+    let iso = publish(tmp.path(), &data, None);
+    let refused = |f: &Fake| {
+        let e = f.run(&p, &iso, TYPED, &Progress::default()).unwrap_err();
+        assert_eq!(f.opened(), [true], "{e:#}");
+        assert!(f.untouched(), "{e:#}");
+        format!("{e:#}")
+    };
+
+    let mut other = Fake::new(tmp.path(), "other", 12 * MIB);
+    other.ident = (SDB, Some(8));
+    let e = refused(&other);
     assert!(
-        std::fs::read(&fake.device)
-            .unwrap()
-            .iter()
-            .all(|b| *b == 0xAA)
+        e.contains("nothing written") && e.contains("udisks opened another disk"),
+        "{e}"
     );
+    let mut numbers = Fake::new(tmp.path(), "numbers", 12 * MIB);
+    numbers.ident = (0x820, Some(7));
+    assert!(refused(&numbers).contains("udisks opened another disk"));
+
+    let mut relisted = Fake::new(tmp.path(), "relisted", 12 * MIB);
+    relisted.after_open = Some(vec![Disk {
+        drive_id: "Kingston-DT-1".into(),
+        ..stick(12 * MIB)
+    }]);
+    assert!(refused(&relisted).contains("is gone or was replaced"));
+
+    let mut mounted = Fake::new(tmp.path(), "mounted-late", 12 * MIB);
+    mounted.after_open = Some(vec![Disk {
+        mounts: vec!["/run/media/u/S".into()],
+        ..stick(12 * MIB)
+    }]);
+    assert!(refused(&mounted).contains("it is in use (/run/media/u/S)"));
+
+    let mut stopped = Fake::new(tmp.path(), "stopped", 12 * MIB);
+    stopped.stop_on_open = true;
+    let e = refused(&stopped);
+    assert!(
+        e.contains("nothing written") && !e.contains("partial image"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_read_back_of_another_disk_fails() {
+    let tmp = TempDir::new();
+    let p = paths(tmp.path());
+    let data = iso_bytes();
+    let iso = publish(tmp.path(), &data, None);
+    let mut fake = Fake::new(tmp.path(), "sdb", 12 * MIB);
+    fake.read_ident = (SDB, Some(9));
+    let e = format!(
+        "{:#}",
+        fake.run(&p, &iso, TYPED, &Progress::default()).unwrap_err()
+    );
+    assert!(
+        e.contains("was written but not read back") && e.contains("udisks opened another disk"),
+        "{e}"
+    );
+    assert_eq!(fake.opened(), [true, false]);
 }
 
 #[test]
@@ -446,7 +695,7 @@ fn a_bad_read_back_fails() {
     let p = paths(tmp.path());
     let data = iso_bytes();
     let iso = publish(tmp.path(), &data, None);
-    let mut fake = Fake::new(tmp.path(), 12 * MIB);
+    let mut fake = Fake::new(tmp.path(), "sdb", 12 * MIB);
     let mut bad = data.clone();
     bad[3 * usize::try_from(MIB).unwrap()] ^= 1;
     let other = tmp.path().join("bad.img");

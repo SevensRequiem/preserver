@@ -1,7 +1,7 @@
 //! Windows arrives in phase 5. Until then every call that needs the OS reports that.
 
 use crate::config::DriveId;
-use crate::platform::{Disk, DriveAt, DriveEvent, FsInfo, HostDisks};
+use crate::platform::{Disk, DiskIdent, DriveAt, DriveEvent, FsInfo, HostDisks};
 use anyhow::Result;
 use std::fs::File;
 use std::io;
@@ -33,6 +33,10 @@ pub(crate) fn host_disks() -> io::Result<HostDisks> {
 
 pub(crate) fn open_disk(_object: &str, _write: bool) -> Result<File> {
     Err(linux_only().into())
+}
+
+pub(crate) fn disk_ident(_f: &File) -> io::Result<DiskIdent> {
+    Err(linux_only())
 }
 
 pub(crate) fn mount(_id: &DriveId) -> Result<PathBuf> {

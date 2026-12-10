@@ -3,7 +3,7 @@
 //! `slaves/` to the partitions under it, and a partition to its disk, which udisks' mount points
 //! alone do not show (they sit on the mapped device, not the disk).
 
-use crate::platform::HostDisks;
+use crate::platform::{DiskIdent, HostDisks};
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -29,6 +29,34 @@ pub(crate) fn host_disks() -> io::Result<HostDisks> {
         exe.as_deref(),
         &block_dev,
     ))
+}
+
+/// The disk sequence number of the block device with these numbers now, `None` before Linux
+/// 5.15 (no `diskseq` file).
+pub(crate) fn diskseq(dev: u64) -> Option<u64> {
+    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    std::fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/diskseq"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Which attach of which disk an open descriptor is on: its `st_rdev` and the `diskseq` of
+/// the device with those numbers, read while the descriptor is held. Device numbers are not
+/// handed out again while a descriptor keeps the disk alive, so a live device with these
+/// numbers is the descriptor's own, and a sequence number is never reused: a match with what
+/// a listing recorded means the same attach of the same disk. No ioctl (`BLKGETDISKSEQ`), so
+/// no unsafe code.
+pub(crate) fn disk_ident(f: &std::fs::File) -> io::Result<DiskIdent> {
+    let m = f.metadata()?;
+    if !m.file_type().is_block_device() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a block device",
+        ));
+    }
+    Ok((m.rdev(), diskseq(m.rdev())))
 }
 
 /// The device numbers of a block special file.
@@ -240,6 +268,16 @@ mod tests {
             mount_for(&stacked, Path::new("/mnt/x")).map(|m| m.dev),
             Some((8, 17))
         );
+    }
+
+    #[test]
+    fn only_a_block_device_has_an_ident() {
+        let tmp = TempDir::new();
+        let file = tmp.path().join("disk.img");
+        std::fs::write(&file, b"x").unwrap();
+        let e = disk_ident(&std::fs::File::open(&file).unwrap()).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(diskseq(0), None, "0:0 is no disk");
     }
 
     #[test]

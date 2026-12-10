@@ -32,6 +32,11 @@ pub(crate) struct Disk {
     /// The udisks block object, what `open_disk` opens.
     pub object: String,
     pub device: String,
+    /// udisks' `Block.DeviceNumber`, the `st_rdev` of a descriptor on it.
+    pub dev: u64,
+    /// The kernel's disk sequence number (`/sys/dev/block/M:m/diskseq`, Linux 5.15+): unique
+    /// per attach and never reused, unlike the device name and numbers a new stick inherits.
+    pub seq: Option<u64>,
     /// udisks' `Drive.Id`: vendor, model and serial, stable across ports and plug-ins.
     pub drive_id: String,
     /// Vendor and model, as the confirmation asks for them.
@@ -42,6 +47,9 @@ pub(crate) struct Disk {
     pub ids: Vec<String>,
     pub mounts: Vec<PathBuf>,
 }
+
+/// Which disk an open descriptor is on, as `Disk::{dev, seq}`.
+pub(crate) type DiskIdent = (u64, Option<u64>);
 
 /// The whole disks the running system uses, by kernel name (`sda`, `nvme0n1`), each with what
 /// makes it so: a mount point, a swap device, or `/`, `/boot` and the running binary.
