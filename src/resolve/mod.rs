@@ -27,6 +27,10 @@ pub(crate) struct Item {
     pub sig_url: Option<String>,
     pub sums_url: Option<String>,
     pub sums_sig_url: Option<String>,
+    /// A page that changes upstream as a matter of course (a crawled HTML page, versioned by
+    /// its content): with nothing else vouching for it, `verify` records it as served instead
+    /// of holding it to the hash first seen at its URL, which every edit would break.
+    pub as_served: bool,
 }
 
 pub(crate) struct Resolver<'a> {
@@ -231,7 +235,8 @@ impl Resolver<'_> {
             };
             self.check_url(u)?;
             if s.stored.is_empty() {
-                self.head_version(&mut it);
+                // A failed HEAD leaves the label as it is; the download reports the error.
+                let _ = self.head_version(&mut it);
             } else {
                 // A key file's version is its content, so a changed key makes a new set version.
                 let sum = Sha256::digest(self.get(u, 8 << 20)?);
@@ -244,10 +249,8 @@ impl Resolver<'_> {
 
     /// Size, and a version from the `ETag` or `Last-Modified`, of a file with no other
     /// version: an unchanged label carries the file into the next set version.
-    fn head_version(&self, it: &mut Item) {
-        let Ok(h) = self.dl.head(&it.url) else {
-            return;
-        };
+    fn head_version(&self, it: &mut Item) -> Result<()> {
+        let h = self.dl.head(&it.url)?;
         let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok()).unwrap_or_default();
         it.size = get("content-length").parse().ok().and_then(size);
         let etag = get("etag");
@@ -257,6 +260,7 @@ impl Resolver<'_> {
         } else if !get("last-modified").is_empty() {
             it.version = get("last-modified").to_string();
         }
+        Ok(())
     }
 
     /// The latest release, or with `tags` the newest release whose tag matches the pattern:

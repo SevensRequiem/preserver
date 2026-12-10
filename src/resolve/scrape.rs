@@ -6,11 +6,12 @@ use super::href::{self, Link};
 use super::listing::{join, percent_decode, ver_less};
 use super::{Item, Resolver, dir_url, hex, url_base, valid_file_name};
 use crate::catalog::Source;
+use crate::net::download::HttpStatus;
 use anyhow::{Context, Result, bail};
 use regex::Regex;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// One page, in bytes. The largest index used (the WG14 document log) is about 1 MiB.
 const PAGE_LIMIT: u64 = 8 << 20;
@@ -65,7 +66,8 @@ impl Resolver<'_> {
     /// The newest files a page links to. `pattern` runs on each anchor's absolute URL: the
     /// group named `v` (else the first) is the version, an optional group `f` the family, and
     /// each family keeps its newest `top` versions. `text` must match the link's text and the
-    /// rest of its table row. With `dirs`, the newest link matching it is the page searched.
+    /// rest of its table row. With `dirs`, the newest link matching it is the page searched,
+    /// and an older one only when that page has no matching link at all.
     pub(super) fn scrape(&self, s: &Source) -> Result<Vec<Item>> {
         let re = Regex::new(&s.pattern)?;
         let text = (!s.text.is_empty())
@@ -77,12 +79,13 @@ impl Resolver<'_> {
             let (links, _) = self.page_links(&s.url)?;
             let dirs = Regex::new(&s.dirs)?;
             let mut found: Vec<(String, String)> = Vec::new();
+            let mut seen = HashSet::new();
             for l in links.iter().filter(|l| l.anchor) {
                 let Some(u) = join(&s.url, &l.href).filter(|u| self.allowed(s, u)) else {
                     continue;
                 };
                 if let Some(g) = dirs.captures(&u)
-                    && !found.iter().any(|(x, _)| *x == u)
+                    && seen.insert(u.clone())
                 {
                     let v = g.name("v").or_else(|| g.get(1)).map_or("", |m| m.as_str());
                     found.push((u.clone(), v.to_string()));
@@ -94,18 +97,17 @@ impl Resolver<'_> {
         if pages.is_empty() {
             bail!("{}: no link matches {}", s.url, s.dirs);
         }
-        let mut refused = Vec::new();
         for page in &pages {
             let (links, _) = self.page_links(page)?;
             let mut cands: Vec<(String, String, Item)> = Vec::new();
+            let mut seen = HashSet::new();
+            let mut refused = Vec::new();
             for l in links.iter().filter(|l| l.anchor) {
                 let Some(u) = join(page, &l.href).filter(|u| self.web(u)) else {
                     continue;
                 };
                 let Some(g) = re.captures(&u) else { continue };
-                if text.as_ref().is_some_and(|t| !t.is_match(&l.text))
-                    || cands.iter().any(|c| c.2.url == u)
-                {
+                if text.as_ref().is_some_and(|t| !t.is_match(&l.text)) || !seen.insert(u.clone()) {
                     continue;
                 }
                 if !self.allowed(s, &u) {
@@ -132,6 +134,16 @@ impl Resolver<'_> {
                     },
                 ));
             }
+            // A page whose only matches are off `hosts` is upstream moving the files: falling
+            // back to an older `dirs` page would leave the result quietly stale.
+            if cands.is_empty() && !refused.is_empty() {
+                bail!(
+                    "{page}: the links matching {} point outside hosts {:?}: {}",
+                    s.pattern,
+                    s.hosts,
+                    refused.join(" ")
+                );
+            }
             if cands.is_empty() {
                 continue;
             }
@@ -147,16 +159,7 @@ impl Resolver<'_> {
             }
             return Ok(items);
         }
-        if refused.is_empty() {
-            bail!("{}: no link matches {}", pages.join(", "), s.pattern);
-        }
-        bail!(
-            "{}: the links matching {} point outside hosts {:?}: {}",
-            pages.join(", "),
-            s.pattern,
-            s.hosts,
-            refused.join(" ")
-        )
+        bail!("{}: no link matches {}", pages.join(", "), s.pattern)
     }
 
     fn allowed(&self, s: &Source, url: &str) -> bool {
@@ -167,7 +170,9 @@ impl Resolver<'_> {
     /// up to `depth` hops from `url` are read for links (anchors, images, stylesheets), and
     /// every other file there is taken as it is. Links with a query, into a subdirectory or out
     /// of the directory are not followed. Passing `max_pages` files or `max_bytes` of HTML
-    /// fails the resolve: a cut-off tree must not become a version.
+    /// fails the resolve: a cut-off tree must not become a version. A linked file that answers
+    /// 404 or 410 is a dead link, left out with a warning: the catalog has no way to exclude
+    /// it, so failing would stop the source until upstream fixes the page.
     pub(super) fn crawl(&self, s: &Source) -> Result<Vec<Item>> {
         let prefix = dir_url(&s.url).to_string();
         let mut seen: HashSet<String> = HashSet::from([s.url.clone()]);
@@ -181,6 +186,14 @@ impl Resolver<'_> {
             let page = std::path::Path::new(&name)
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+            let dead = |e: &anyhow::Error| {
+                let gone = hops > 0
+                    && matches!(e.downcast_ref::<HttpStatus>(), Some(HttpStatus(404 | 410)));
+                if gone {
+                    tracing::warn!("{}: dead link left out: {e:#}", s.name);
+                }
+                gone
+            };
             if !page {
                 let mut it = Item {
                     name,
@@ -188,21 +201,30 @@ impl Resolver<'_> {
                     version: "static".into(),
                     ..Item::default()
                 };
-                self.head_version(&mut it);
+                // Any other failed HEAD leaves the label; the download reports the error.
+                if self.head_version(&mut it).as_ref().is_err_and(dead) {
+                    continue;
+                }
                 items.push(it);
                 continue;
             }
-            let (links, body) = self.page_links(&url)?;
+            let (links, body) = match self.page_links(&url) {
+                Err(e) if dead(&e) => continue,
+                r => r?,
+            };
             read = read.saturating_add(u64::try_from(body.len()).unwrap_or(u64::MAX));
             if read > s.max_bytes {
                 bail!("{}: crawl read more than {} bytes", s.url, s.max_bytes);
             }
             // A page's version is its content: the resolver read it anyway, and an HTML page
-            // often has no validator. Not a hash for `verify`, which would vouch for itself.
+            // often has no validator. Not a hash for `verify`, which would vouch for itself;
+            // and since a page changes whenever upstream edits it, it is taken as served
+            // rather than held to the first hash seen at its URL.
             items.push(Item {
                 name,
                 version: hex(&Sha256::digest(&body)[..8]),
                 url: url.clone(),
+                as_served: true,
                 ..Item::default()
             });
             if hops >= s.depth {
@@ -230,14 +252,16 @@ impl Resolver<'_> {
 
 /// Each family's newest `top` versions, in page order.
 fn keep_newest(cands: Vec<(String, String, Item)>, top: usize) -> Vec<Item> {
+    let mut families: HashMap<&str, Vec<&str>> = HashMap::new();
+    for c in &cands {
+        families.entry(&c.0).or_default().push(&c.1);
+    }
     let mut keep: HashSet<(String, String)> = HashSet::new();
-    let families: HashSet<&String> = cands.iter().map(|c| &c.0).collect();
-    for fam in families {
-        let mut vers: Vec<&String> = cands.iter().filter(|c| &c.0 == fam).map(|c| &c.1).collect();
+    for (fam, mut vers) in families {
         vers.sort_by(|a, b| newer(a, b));
         vers.dedup();
         for v in vers.into_iter().take(top) {
-            keep.insert((fam.clone(), v.clone()));
+            keep.insert((fam.to_string(), v.to_string()));
         }
     }
     cands
@@ -366,6 +390,34 @@ mod tests {
     }
 
     #[test]
+    fn a_newest_draft_on_another_host_is_an_error_not_a_fallback() {
+        let index = br#"<a href="2025/">2025</a> <a href="2026/">2026</a>"#;
+        let moved = br#"<tr><td><a href="https://elsewhere.example/papers/2026/n5100.pdf">N5100</a>
+            <td>Working Draft, Programming Languages C++</tr>"#;
+        let srv = serve(&[
+            ("papers/", index),
+            ("papers/2026/", moved),
+            ("papers/2025/", PAPERS),
+        ]);
+        let dl = downloader();
+        let r = resolver(&dl, "");
+        let mut s = scrape(
+            srv.url("papers/"),
+            &host(&srv),
+            r"/papers/\d{4}/n(\d+)\.pdf$",
+        );
+        s.dirs = r"/papers/(\d{4})/$".into();
+        s.text = "Working Draft, Programming".into();
+        let err = format!("{:#}", r.resolve(&s).unwrap_err());
+        assert!(
+            err.contains("outside hosts") && err.contains("elsewhere.example"),
+            "{err}"
+        );
+        let paths: Vec<_> = srv.hits().into_iter().map(|h| h.path).collect();
+        assert_eq!(paths, ["papers/", "papers/2026/"]);
+    }
+
+    #[test]
     fn families_and_a_named_single_result() {
         let page =
             br#"<a href="/res/UEFI_Spec_2_9.pdf">a</a> <a href="/res/UEFI_Spec_2.11.pdf">b</a>
@@ -396,14 +448,20 @@ mod tests {
     #[test]
     fn a_page_over_the_link_cap_or_the_size_cap_fails() {
         let many = "<a href=x.pdf>x</a>".repeat(MAX_LINKS + 1);
-        let big = vec![b' '; usize::try_from(PAGE_LIMIT).unwrap() + 1];
-        let srv = serve(&[("many", many.as_bytes()), ("big", &big)]);
+        // A link that would match, so only the size cap can fail the page.
+        let mut big = b"<a href=x.pdf>x</a>".to_vec();
+        big.resize(usize::try_from(PAGE_LIMIT).unwrap() + 1, b' ');
+        let fits = &big[..usize::try_from(PAGE_LIMIT).unwrap()];
+        let srv = serve(&[("many", many.as_bytes()), ("big", &big), ("fits", fits)]);
         let dl = downloader();
         let r = resolver(&dl, "");
-        for page in ["many", "big"] {
+        for (page, want) in [("many", "more than 50000 links"), ("big", "larger than")] {
             let s = scrape(srv.url(page), &host(&srv), r"(x)\.pdf");
-            assert!(r.resolve(&s).is_err(), "{page}");
+            let err = format!("{:#}", r.resolve(&s).unwrap_err());
+            assert!(err.contains(want), "{page}: {err}");
         }
+        let s = scrape(srv.url("fits"), &host(&srv), r"(x)\.pdf");
+        assert_eq!(r.resolve(&s).unwrap()[0].name, "x.pdf");
     }
 
     fn crawl(url: String) -> Source {
@@ -426,7 +484,8 @@ mod tests {
             <a href="sub/page.html">sub</a> <a href="search.html?q=elf">q</a>
             <a href="https://evil.example/latest/x.html">off</a> <a href="mailto:a@b">m</a>
             <a href="javascript:go()">js</a> <a href="%2e%2e">dots</a> <a href="..%2Fx.html">enc</a>
-            <img src="fig.gif"> <link rel=stylesheet href="style.css">"#;
+            <img src="fig.gif"> <link rel=stylesheet href="style.css">
+            <a href="gone.html">dead page</a> <a href="gone.pdf">dead file</a>"#;
         let srv = serve(&[
             ("gabi/latest/contents.html", contents),
             (
@@ -466,6 +525,11 @@ mod tests {
             items.iter().all(|i| i.sha256.is_empty()),
             "never self-vouched"
         );
+        // Pages change whenever upstream edits them; the other files stay trust on first use.
+        for it in &items {
+            let file = ["fig.gif", "style.css"].contains(&it.name.as_str());
+            assert_eq!(it.as_served, !file, "{}", it.name);
+        }
         let paths: Vec<_> = srv.hits().into_iter().map(|h| h.path).collect();
         assert!(
             paths
@@ -481,6 +545,12 @@ mod tests {
         s.max_bytes = 100;
         let err = format!("{:#}", r.resolve(&s).unwrap_err());
         assert!(err.contains("more than 100 bytes"), "{err}");
+
+        // Only a dead link is left out; a missing start page is no tree at all.
+        s.max_bytes = 1 << 20;
+        s.url = srv.url("gabi/latest/gone.html");
+        let err = format!("{:#}", r.resolve(&s).unwrap_err());
+        assert!(err.contains("404"), "{err}");
     }
 
     #[test]

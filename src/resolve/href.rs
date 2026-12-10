@@ -12,8 +12,9 @@ pub(super) struct Link {
     pub href: String,
     /// `<a href>`; otherwise an `<img src>` or `<link href>` a page needs to display.
     pub anchor: bool,
-    /// An anchor's visible text up to the next anchor or the end of its table row: the link's
-    /// own text plus the cells after it. Tags stripped, entities decoded, whitespace collapsed.
+    /// An anchor's visible text up to the next anchor or the end of its table row (`</tr>` or the
+    /// next `<tr>`): the link's own text plus the cells after it. Tags stripped, entities
+    /// decoded, whitespace collapsed.
     pub text: String,
 }
 
@@ -43,8 +44,9 @@ pub(super) fn links(body: &str, max: usize) -> Result<Vec<Link>> {
             continue;
         };
         i = end;
+        // A row ends at `</tr>` or, in hand-written HTML that leaves it out, at the next `<tr>`.
         if let Some(o) = open
-            && ((name == "a" && !close) || (name == "tr" && close))
+            && ((name == "a" && !close) || name == "tr")
         {
             out[o].text = collapse(&out[o].text);
             open = None;
@@ -139,13 +141,19 @@ fn tag(body: &str, lt: usize) -> Option<(String, bool, &str, usize)> {
         return None;
     }
     let name = body[start..name_end].to_ascii_lowercase();
+    // Only a quote right after `=` (whitespace allowed between) opens a value; anywhere else,
+    // as in `<a title=it's href=x>`, it is an ordinary character, as `attribute` reads it.
     let mut quote: Option<u8> = None;
+    let mut after_eq = false;
     for (pos, &byte) in b.iter().enumerate().skip(name_end) {
         match (quote, byte) {
             (None, b'>') => return Some((name, close, &body[name_end..pos], pos + 1)),
-            (None, open @ (b'"' | b'\'')) => quote = Some(open),
+            (None, open @ (b'"' | b'\'')) if after_eq => quote = Some(open),
             (Some(open), _) if byte == open => quote = None,
             _ => {}
+        }
+        if quote.is_none() && !byte.is_ascii_whitespace() {
+            after_eq = byte == b'=';
         }
     }
     Some((name, close, &body[name_end..], b.len()))
@@ -285,6 +293,13 @@ mod tests {
     }
 
     #[test]
+    fn a_quote_outside_a_value_is_text() {
+        let page = r#"<a title=it's href="a.pdf">a</a> <img alt=x' src=b.png>
+            <a data-o'k href=c.pdf>c</a> <a href = 'd.pdf'>d</a> <a href="e.pdf">e</a>"#;
+        assert_eq!(hrefs(page), ["a.pdf", "b.png", "c.pdf", "d.pdf", "e.pdf"]);
+    }
+
+    #[test]
     fn skips_comments_scripts_and_rewritten_values() {
         let page = r#"<!-- <a href="c.pdf">x</a> --> <script>var s = '<a href="s.pdf">';</script>
             <style>a[href="y.pdf"]{}</style><SCRIPT type="x">"<a href='t.pdf'>"</SCRIPT>
@@ -303,6 +318,14 @@ mod tests {
             "N5008 Working Draft, Programming Languages \u{2014} C++ Thomas"
         );
         assert_eq!(l[1].text, "N5009 Editors' Report");
+        // Rows left without `</tr>`: the next `<tr>` ends the context.
+        let page = "<table><tr><td><a href=n1.pdf>N1</a><td>Editors' Report\
+            <tr><td>N2<td>Working Draft (no link)<tr><td><a href=n3.pdf>N3</a><td>Draft</table>";
+        let l = links(page, 10).unwrap();
+        assert_eq!(
+            (l[0].text.as_str(), l[1].text.as_str()),
+            ("N1 Editors' Report", "N3 Draft")
+        );
         let long = format!("<a href=x>{}</a>", "\u{e9}".repeat(CONTEXT));
         let l = links(&long, 1).unwrap();
         assert!(l[0].text.len() <= CONTEXT && l[0].text.starts_with('\u{e9}'));

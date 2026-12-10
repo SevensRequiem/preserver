@@ -1398,6 +1398,11 @@ mod tests {
         assert!(
             !uefi.is_match("https://uefi.org/sites/default/files/resources/UEFI_PI_Spec_1_9.pdf")
         );
+        // The URL keys carrying and TOFU, so a per-load token must not become part of it.
+        let arm = pat("arm-arm");
+        let pdf = "https://documentation-service.arm.com/static/0123456789abcdef01234567";
+        assert_eq!(&arm.captures(pdf).unwrap()["v"], "0123456789abcdef01234567");
+        assert!(!arm.is_match(&format!("{pdf}?token=a1B2")));
     }
 
     fn one_set(name: &str, prio: u32) -> String {
