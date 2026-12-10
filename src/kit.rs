@@ -5,9 +5,10 @@
 //! The build's `SHA256SUMS` goes in first and `KIT.toml` last, so a build holds only names its
 //! sums list and a tree with `KIT.toml` is complete. Under the kit lock, which the copy lane
 //! takes too, the old tree is renamed to `.state/kit-old/` and the new one into place. The old
-//! tree is deleted name by name only while it holds nothing but what its own sums list;
-//! anything else is renamed whole to `kit-extra/kit-kept-<time>/`, the one thing assembly
-//! adds there, so every copy carries it before it replaces a target's `kit/`.
+//! tree is deleted name by name only while it holds nothing but what its own sums list (and OS
+//! litter such as `.DS_Store`); otherwise what an assembly cannot write again is renamed to
+//! `kit-extra/kit-kept-<time>/`, the one thing assembly adds there, so every copy carries it
+//! before it replaces a target's `kit/`.
 
 use crate::catalog::Set;
 use crate::copy::exec::{ensure_dir, plain_file};
@@ -345,12 +346,70 @@ struct Listed {
     /// The inputs hash of a `KIT.toml` the assembler wrote; empty when there is none.
     inputs: String,
     files: BTreeMap<String, String>,
+    /// The directories on the disk that lead to listed names.
+    dirs: Vec<String>,
+    /// OS litter found in the tree (`litter`), to be deleted with it.
+    litter: Vec<String>,
+}
+
+/// Names a desktop writes into any folder it shows: Finder's `.DS_Store` and `._*` (`AppleDouble`)
+/// files, Spotlight and Trash folders, Explorer's thumbnails and folder settings. They are no
+/// one's files, and no listed name can be one of them: `valid_path` refuses a leading dot, and
+/// a listed name wins over this check.
+fn litter(name: &str) -> bool {
+    name.starts_with("._")
+        || [
+            ".DS_Store",
+            ".Spotlight-V100",
+            ".Trashes",
+            ".fseventsd",
+            ".TemporaryItems",
+            "Thumbs.db",
+            "desktop.ini",
+            "System Volume Information",
+        ]
+        .iter()
+        .any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// Parses `<sha256>  <path>` lines; any malformed line refuses the whole file. Every line the
+/// assembler writes ends in '\n'. A crash while a build wrote its sums leaves the last one
+/// torn, and no file it could name, since the sums go in first; read as a person's line it
+/// would keep the whole build in `kit-extra/`, so it is left out.
+fn parse_sums(sums: &str) -> Option<BTreeMap<String, String>> {
+    let whole = sums.rfind('\n').map_or("", |i| &sums[..=i]);
+    let mut files = BTreeMap::new();
+    for line in whole.lines() {
+        let (h, rel) = line.split_once("  ")?;
+        // valid_path caps a name's length and depth, so nothing below grows with the square of
+        // a line.
+        if !is_sha256(h) || !valid_path(rel) || rel == "SHA256SUMS" {
+            return None;
+        }
+        files.insert(rel.to_string(), h.to_string());
+    }
+    Some(files)
+}
+
+/// The `KIT.toml` in `tree` as the assembler wrote it for the sums `files`: its inputs hash,
+/// or empty. Format 2 kits predate `listed`; their own sums are all there is to go by.
+fn own_inputs(tree: &Path, files: &BTreeMap<String, String>) -> String {
+    let built = sums_digest(files.iter().filter(|(r, _)| *r != "KIT.toml"));
+    read_meta(&tree.join("KIT.toml"))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| toml::from_str::<KitFile>(&t).ok())
+        .filter(|k| k.format > 0 && !k.inputs.is_empty())
+        .filter(|k| k.format < 3 || k.listed == built)
+        .map(|k| k.inputs)
+        .unwrap_or_default()
 }
 
 /// Reads `tree` as the assembler leaves it: a `SHA256SUMS` of `<sha256>  <path>` lines and,
-/// besides it, only regular files it lists (`KIT.toml` among them) and the directories leading
-/// to them. Anything else (an unlisted file, another directory, a link, a FIFO, a name that is
-/// not UTF-8, an unreadable entry) is None: the tree holds something a person put there.
+/// besides it, only regular files it lists (`KIT.toml` among them), the directories leading
+/// to them and OS litter. Anything else (an unlisted file, another directory, a link, a FIFO,
+/// a name that is not UTF-8, an unreadable entry) is None: the tree holds something a person
+/// put there.
 fn listed(tree: &Path) -> Option<Listed> {
     if !std::fs::symlink_metadata(tree).ok()?.is_dir() {
         return None;
@@ -360,30 +419,31 @@ fn listed(tree: &Path) -> Option<Listed> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
         Err(_) => return None,
     };
-    // Every line the assembler writes ends in '\n'. A crash while a build wrote its sums leaves
-    // the last one torn, and no file it could name, since the sums go in first; read as a
-    // person's line it would keep the whole build in `kit-extra/`.
-    let whole = sums.rfind('\n').map_or("", |i| &sums[..=i]);
-    let mut files = BTreeMap::new();
-    for line in whole.lines() {
-        let (h, rel) = line.split_once("  ")?;
-        if !is_sha256(h) || !valid_path(rel) || rel == "SHA256SUMS" {
-            return None;
-        }
-        files.insert(rel.to_string(), h.to_string());
-    }
-    only_listed(tree, "", &files, &parents(&files))?;
-    // Format 2 kits predate `listed`; their own sums are all there is to go by.
-    let built = sums_digest(files.iter().filter(|(r, _)| *r != "KIT.toml"));
-    let inputs = read_meta(&tree.join("KIT.toml"))
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|t| toml::from_str::<KitFile>(&t).ok())
-        .filter(|k| k.format > 0 && !k.inputs.is_empty())
-        .filter(|k| k.format < 3 || k.listed == built)
-        .map(|k| k.inputs)
-        .unwrap_or_default();
-    Some(Listed { inputs, files })
+    let files = parse_sums(&sums)?;
+    let mut l = Listed {
+        inputs: own_inputs(tree, &files),
+        files,
+        dirs: Vec::new(),
+        litter: Vec::new(),
+    };
+    only_listed(tree, "", &mut l)?;
+    Some(l)
+}
+
+/// Whether `dir` leads to a listed name. Keys with the prefix `dir/` sort together, and any
+/// key at or past `dir/` without it sorts after all of them, so the first such key decides.
+fn holds(files: &BTreeMap<String, String>, dir: &str) -> bool {
+    let p = format!("{dir}/");
+    files
+        .range(p.clone()..)
+        .next()
+        .is_some_and(|(k, _)| k.starts_with(&p))
+}
+
+/// Gives back the listed names of a `kit/` `listed` accepts, for a copy to hold the primary's
+/// kit to.
+pub(crate) fn sums(kit: &Path) -> Option<BTreeMap<String, String>> {
+    listed(kit).map(|l| l.files)
 }
 
 /// Whether `kit` holds only what an assembly wrote, or is not there. A copy deletes a target's
@@ -402,59 +462,69 @@ fn sums_digest<'a>(files: impl Iterator<Item = (&'a String, &'a String)>) -> Str
     hex(&h.finalize())
 }
 
-/// Every directory a listed name sits in.
-fn parents(files: &BTreeMap<String, String>) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for rel in files.keys() {
-        let mut r = rel.as_str();
-        while let Some((d, _)) = r.rsplit_once('/') {
-            out.insert(d.to_string());
-            r = d;
-        }
+fn join(rel: &str, name: &str) -> String {
+    if rel.is_empty() {
+        name.to_string()
+    } else {
+        format!("{rel}/{name}")
     }
-    out
 }
 
-fn only_listed(
-    tree: &Path,
-    rel: &str,
-    files: &BTreeMap<String, String>,
-    dirs: &BTreeSet<String>,
-) -> Option<()> {
+/// Walks only directories that lead to listed names, so its depth is `valid_path`'s cap.
+fn only_listed(tree: &Path, rel: &str, l: &mut Listed) -> Option<()> {
     for e in std::fs::read_dir(tree.join(rel)).ok()? {
         let e = e.ok()?;
         let name = e.file_name().into_string().ok()?;
-        let r = if rel.is_empty() {
-            name
-        } else {
-            format!("{rel}/{name}")
-        };
+        let r = join(rel, &name);
         let t = e.file_type().ok()?;
-        if t.is_dir() && dirs.contains(&r) {
-            only_listed(tree, &r, files, dirs)?;
-        } else if !(t.is_file() && (files.contains_key(&r) || r == "SHA256SUMS" || r == "KIT.toml"))
-        {
+        if t.is_file() && (l.files.contains_key(&r) || r == "SHA256SUMS" || r == "KIT.toml") {
+            continue;
+        }
+        if t.is_dir() && holds(&l.files, &r) {
+            only_listed(tree, &r, l)?;
+            l.dirs.push(r);
+        } else if litter(&name) {
+            l.litter.push(r);
+        } else {
             return None;
         }
     }
     Some(())
 }
 
-/// Deletes a tree `listed` accepted: each listed file, the directories they leave empty
-/// (deepest first), then `SHA256SUMS`, `KIT.toml` and the tree itself, never through a link.
-/// Only names the tree lists are unlinked, so anything put there since `listed` read it keeps
-/// its directory, and the error leaves what is left to `dispose`.
+/// Deletes `rel` under `tree` and, for a directory, everything in it, one name at a time
+/// through `remove_beneath`, which never follows a link on the way.
+fn remove_all_beneath(tree: &Path, rel: &str) -> io::Result<()> {
+    if !std::fs::symlink_metadata(tree.join(rel))?.is_dir() {
+        return platform::remove_beneath(tree, rel, false);
+    }
+    for e in std::fs::read_dir(tree.join(rel))? {
+        let name = e?
+            .file_name()
+            .into_string()
+            .map_err(|_| io::Error::other(format!("{rel}: a name that is not UTF-8")))?;
+        remove_all_beneath(tree, &join(rel, &name))?;
+    }
+    platform::remove_beneath(tree, rel, true)
+}
+
+/// Deletes a tree `listed` accepted: its OS litter, each listed file, the directories they
+/// leave empty (deepest first), then `SHA256SUMS`, `KIT.toml` and the tree itself, never
+/// through a link. Only names the tree lists are unlinked, so anything put there since
+/// `listed` read it keeps its directory, and the error leaves what is left to `dispose`.
 fn remove_listed(tree: &Path, l: &Listed) -> io::Result<()> {
     let gone = |r: io::Result<()>| match r {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         r => r,
     };
+    for rel in &l.litter {
+        gone(remove_all_beneath(tree, rel))?;
+    }
     for rel in l.files.keys().filter(|r| *r != "KIT.toml") {
         gone(platform::remove_beneath(tree, rel, false))?;
     }
-    let mut dirs: Vec<String> = parents(&l.files).into_iter().collect();
-    dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
-    for d in &dirs {
+    // `only_listed` pushes a directory after everything in it.
+    for d in &l.dirs {
         gone(platform::remove_beneath(tree, d, true))?;
     }
     gone(platform::remove_beneath(tree, "SHA256SUMS", false))?;
@@ -462,9 +532,79 @@ fn remove_listed(tree: &Path, l: &Listed) -> io::Result<()> {
     std::fs::remove_dir(tree)
 }
 
+/// Thins a tree `dispose` keeps down to what no assembly can write again. OS litter goes.
+/// Listed files go only while the sums are provably the assembler's (its `KIT.toml` matches
+/// its line and records the digest of the rest), since a line a person added names their own
+/// file: then each listed file whose bytes match its line goes, and so do the directories
+/// leading to listed names that this leaves empty. `SHA256SUMS` and `KIT.toml` stay as the
+/// record of which kit this was, unless nothing else is left. Only ever deletes beneath
+/// `tree`, through `remove_beneath`, reading through `open_beneath`; a failure only keeps
+/// more. True when nothing is left and `tree` is gone.
+fn prune(tree: &Path) -> bool {
+    let files = read_meta(&tree.join("SHA256SUMS"))
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| parse_sums(&s))
+        .unwrap_or_default();
+    let proven = files.get("KIT.toml").is_some_and(|h| {
+        read_meta(&tree.join("KIT.toml")).is_ok_and(|b| sha256_hex(&b) == *h)
+            && !own_inputs(tree, &files).is_empty()
+    });
+    let files = if proven { files } else { BTreeMap::new() };
+    prune_dir(tree, "", &files);
+    let Ok(rest) = std::fs::read_dir(tree).and_then(|d| {
+        d.map(|e| e.map(|e| e.file_name()))
+            .collect::<io::Result<Vec<_>>>()
+    }) else {
+        return false;
+    };
+    let record = |n: &std::ffi::OsString| n == "SHA256SUMS" || n == "KIT.toml";
+    let nothing_else = rest.is_empty() || (proven && rest.iter().all(record));
+    if !nothing_else {
+        return false;
+    }
+    for n in &rest {
+        if let Some(n) = n.to_str()
+            && platform::remove_beneath(tree, n, false).is_err()
+        {
+            return false;
+        }
+    }
+    std::fs::remove_dir(tree).is_ok()
+}
+
+fn prune_dir(tree: &Path, rel: &str, files: &BTreeMap<String, String>) {
+    let Ok(entries) = std::fs::read_dir(tree.join(rel)) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let (Ok(name), Ok(t)) = (e.file_name().into_string(), e.file_type()) else {
+            continue;
+        };
+        let r = join(rel, &name);
+        if let Some(h) = files.get(&r) {
+            let same = t.is_file()
+                && r != "KIT.toml"
+                && platform::open_beneath(tree, &r)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|f| hash_into(f, io::sink()))
+                    .is_ok_and(|got| got == *h);
+            if same {
+                let _ = platform::remove_beneath(tree, &r, false);
+            }
+        } else if t.is_dir() && holds(files, &r) {
+            prune_dir(tree, &r, files);
+            let _ = platform::remove_beneath(tree, &r, true);
+        } else if litter(&name) {
+            let _ = remove_all_beneath(tree, &r);
+        }
+    }
+}
+
 /// Removes a tree that holds only what the assembler wrote, and for a tree that was `kit/`
 /// (`ours`) a `KIT.toml` it wrote too; an empty one too, which is what `remove_listed` cut
-/// short before its `remove_dir` leaves. Anything else is renamed whole, one rename, to
+/// short before its `remove_dir` leaves. Anything else is first thinned by `prune` where it
+/// lies, in `.state/` where no copy reads, then what is left is renamed, one rename, to
 /// `kit-extra/kit-kept-<UTC time>`, and that path comes back. In `kit-extra/` the copy lane
 /// carries it under the personal rules before it replaces a target's `kit/`, so a person's
 /// file that a copy put in a target's old `kit/` is never left on the primary alone.
@@ -477,6 +617,9 @@ fn dispose(archive: &Path, tree: &Path, ours: bool) -> Result<Option<PathBuf>> {
             Ok(()) => return Ok(None),
             Err(e) => tracing::warn!("kit: deleting {}: {e}; keeping the rest", tree.display()),
         }
+    }
+    if prune(tree) {
+        return Ok(None);
     }
     let extra = ensure_dir(archive, "kit-extra")?;
     let stamp = Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string();
@@ -494,7 +637,7 @@ fn dispose(archive: &Path, tree: &Path, ours: bool) -> Result<Option<PathBuf>> {
         platform::sync_dir(from)?;
     }
     tracing::warn!(
-        "kit: {} held files the assembler did not write; kept whole as {}",
+        "kit: {} held files the assembler did not write; kept them as {}",
         tree.display(),
         to.display()
     );
@@ -505,7 +648,7 @@ fn dispose(archive: &Path, tree: &Path, ours: bool) -> Result<Option<PathBuf>> {
 pub(crate) fn kept_note(kept: &[PathBuf]) -> String {
     let names: Vec<String> = kept.iter().map(|p| p.display().to_string()).collect();
     format!(
-        "kept {} whole: kit/ is generated, keep your own files in kit-extra/",
+        "kept what assembly did not write in {}: kit/ is generated, keep your own files in kit-extra/",
         names.join(", ")
     )
 }
@@ -534,7 +677,7 @@ fn recover(archive: &Path, kit: &Path, new: &Path, old: &Path) -> Result<Vec<Pat
 pub(crate) struct Done {
     /// A new tree went in.
     pub changed: bool,
-    /// Trees that held a person's files, renamed whole beside `kit/`.
+    /// Trees that held a person's files, moved to `kit-extra/` without what assembly writes.
     pub kept: Vec<PathBuf>,
 }
 

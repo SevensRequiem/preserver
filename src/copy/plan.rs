@@ -200,7 +200,7 @@ pub(crate) struct Plan {
     pub held: Option<String>,
 }
 
-/// A file of an old kit assembly kept whole in `kit-extra/`: it goes on the target before the
+/// A file of an old kit assembly kept in `kit-extra/`: it goes on the target before the
 /// target's kit is deleted or replaced, since that kit may hold the person's file it was kept for.
 pub(crate) fn kept_rel(rel: &str) -> bool {
     rel.split('/')

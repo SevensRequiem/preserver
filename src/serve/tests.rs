@@ -365,6 +365,86 @@ fn a_kept_alive_connection_gives_its_thread_up_when_all_are_busy() {
     assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
 }
 
+/// Sends a keep-alive GET on `s` and reads its whole 404 answer: the head comes back.
+fn ask(s: &mut TcpStream) -> String {
+    s.write_all(b"GET / HTTP/1.1\r\nHost: t\r\n\r\n").unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut buf = Vec::new();
+    let mut b = [0u8; 256];
+    let end = loop {
+        let n = s.read(&mut b).unwrap();
+        assert_ne!(n, 0, "closed early: {:?}", String::from_utf8_lossy(&buf));
+        buf.extend_from_slice(&b[..n]);
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+    let len: usize = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Content-Length: "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut body = buf.len() - end - 4;
+    while body < len {
+        body += s.read(&mut b).unwrap();
+    }
+    head
+}
+
+#[test]
+fn a_connection_that_keeps_asking_ends_once_its_peer_has_one_waiting() {
+    let d = drive();
+    let addr = start(
+        d.path(),
+        Limits {
+            conns: 4,
+            per_peer: 1,
+            ..Limits::DEFAULT
+        },
+    );
+    let mut s = TcpStream::connect(addr).unwrap();
+    assert!(!ask(&mut s).contains("Connection: close"));
+    let mut parked = TcpStream::connect(addr).unwrap();
+    parked.write_all(NOT_FOUND).unwrap();
+    unanswered(&mut parked, Duration::from_millis(300));
+    // Asked again at once, well inside the head timeout: answered, and told it is the last.
+    assert!(ask(&mut s).contains("Connection: close"));
+    assert_eq!(answered(&mut parked), 404);
+}
+
+#[test]
+fn a_connection_ends_after_its_share_of_requests() {
+    let d = drive();
+    let addr = start(
+        d.path(),
+        Limits {
+            requests: 3,
+            ..Limits::DEFAULT
+        },
+    );
+    let mut s = TcpStream::connect(addr).unwrap();
+    for _ in 0..2 {
+        assert!(!ask(&mut s).contains("Connection: close"));
+    }
+    assert!(ask(&mut s).contains("Connection: close"));
+    let mut rest = Vec::new();
+    s.read_to_end(&mut rest).unwrap();
+    assert_eq!(rest, b"", "closed after the last answer");
+}
+
+#[test]
+fn ipv6_peers_share_by_their_64() {
+    let k = |s: &str| peer_key(s.parse().unwrap());
+    assert_eq!(k("2001:db8:1:2::1"), k("2001:db8:1:2:ffff:eeee:dddd:cccc"));
+    assert_eq!(k("2001:db8:1:2:3:4:5:6"), k("2001:db8:1:2::"));
+    assert_ne!(k("2001:db8:1:2::1"), k("2001:db8:1:3::1"));
+    assert_eq!(k("::ffff:192.168.1.7"), k("192.168.1.7"));
+    assert_ne!(k("192.168.1.7"), k("192.168.1.8"));
+    assert_eq!(k("fe80::1"), k("fe80::2"));
+}
+
 #[test]
 fn a_reader_slower_than_the_minimum_rate_is_cut_off() {
     let d = drive();

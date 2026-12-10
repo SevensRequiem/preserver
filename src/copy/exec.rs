@@ -10,7 +10,7 @@ use crate::public::versioned::{clear_other_stages, plain_dirs, read_set_file, ve
 use crate::resolve::hex;
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -508,6 +508,53 @@ fn as_read(read: Option<&Sums>, src: &Path, rel: &str, got: &str) -> Result<()> 
     }
 }
 
+/// The primary kit's own `SHA256SUMS`, when `kit::sums` accepted it.
+pub(crate) type Listed = BTreeMap<String, String>;
+
+const DAMAGED: &str = "the primary's kit is damaged; run 'preserver kit'";
+
+/// Holds a hash the copy computed to the primary kit's own line for the file: a truncated,
+/// rotted or edited file still changes the scan's mark, and must not replace the target's
+/// good kit with a broken one.
+fn as_listed(listed: Option<&Listed>, rel: &str, got: &str) -> Result<()> {
+    match listed.and_then(|l| l.get(rel)) {
+        Some(h) if h != got => bail!("kit/{rel} does not match its SHA256SUMS: {DAMAGED}"),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses before anything is written when a file the primary's sums list is not in the scan.
+fn all_listed(listed: Option<&Listed>, entries: &[(String, KitKind)]) -> Result<()> {
+    let files: HashSet<&str> = entries
+        .iter()
+        .filter(|(_, k)| matches!(k, KitKind::File(_)))
+        .map(|(r, _)| r.as_str())
+        .collect();
+    match listed
+        .into_iter()
+        .flat_map(BTreeMap::keys)
+        .find(|r| !files.contains(r.as_str()))
+    {
+        Some(rel) => bail!("kit/{rel} is listed in its SHA256SUMS but missing: {DAMAGED}"),
+        None => Ok(()),
+    }
+}
+
+/// `read_whole`, each hash held to the primary's sums before an in-place copy deletes the
+/// target's kit.
+fn read_listed(
+    ctx: &Ctx,
+    src: &Path,
+    entries: &[(String, KitKind)],
+    listed: Option<&Listed>,
+) -> Result<Sums> {
+    let r = read_whole(ctx, src, entries)?;
+    for (rel, got) in &r {
+        as_listed(listed, rel, got)?;
+    }
+    Ok(r)
+}
+
 /// The kit lock keeps assembly out while the lane copies the kit, so a file that went missing
 /// is no torn copy to plan again but an error.
 fn kit_error(e: anyhow::Error) -> anyhow::Error {
@@ -548,12 +595,14 @@ fn append_exact<W: Write, R: Read>(
 }
 
 /// The kit as one `kit.tar`, hashed while it is written and read back against that hash.
+/// With `listed` every file is held to the primary's own sums before the target's kit goes.
 pub(crate) fn copy_kit_tar(
     ctx: &Ctx,
     src: &Path,
     archive: &Path,
     entries: &[(String, KitKind)],
     in_place: bool,
+    listed: Option<&Listed>,
 ) -> Result<()> {
     struct Hashing<'a> {
         f: File,
@@ -572,8 +621,9 @@ pub(crate) fn copy_kit_tar(
         }
     }
     let dst = archive.join("kit.tar");
+    all_listed(listed, entries)?;
     let read = if in_place {
-        let r = read_whole(ctx, src, entries)?;
+        let r = read_listed(ctx, src, entries, listed)?;
         remove_if_there(&dst)?;
         Some(r)
     } else {
@@ -624,7 +674,9 @@ pub(crate) fn copy_kit_tar(
                     {
                         bail!("{} changed size while it was copied", path.display());
                     }
-                    as_read(read.as_ref(), src, rel, &hex(&r.h.finalize()))?;
+                    let got = hex(&r.h.finalize());
+                    as_read(read.as_ref(), src, rel, &got)?;
+                    as_listed(listed, rel, &got)?;
                 }
             }
             ctx.prog.files.fetch_add(1, Ordering::Relaxed);
@@ -648,18 +700,21 @@ pub(crate) fn copy_kit_tar(
 }
 
 /// The kit as a tree, for filesystems that keep links and names: staged, read back, swapped in.
+/// With `listed` every file is held to the primary's own sums before the target's kit goes.
 pub(crate) fn copy_kit_tree(
     ctx: &Ctx,
     src: &Path,
     archive: &Path,
     entries: &[(String, KitKind)],
     in_place: bool,
+    listed: Option<&Listed>,
 ) -> Result<()> {
     let stage = archive.join(".kit-staging");
     let live = archive.join("kit");
     plain_dirs(&[&stage, &live])?;
+    all_listed(listed, entries)?;
     let read = if in_place {
-        let r = read_whole(ctx, src, entries)?;
+        let r = read_listed(ctx, src, entries, listed)?;
         retire(&live, &archive.join(".kit-old"))?;
         Some(r)
     } else {
@@ -680,6 +735,7 @@ pub(crate) fn copy_kit_tree(
                 let dst = ensure_dir(&stage, parent)?.join(leaf);
                 let h = copy_file(ctx, &src.join(rel), &dst, "").map_err(kit_error)?;
                 as_read(read.as_ref(), src, rel, &h)?;
+                as_listed(listed, rel, &h)?;
                 check.push((dst, h));
             }
         }
@@ -777,12 +833,100 @@ mod tests {
         entries: &[(String, KitKind)],
         in_place: bool,
     ) -> Result<()> {
+        copy_listed(tmp, tar, src, archive, entries, in_place, None)
+    }
+
+    fn copy_listed(
+        tmp: &Path,
+        tar: bool,
+        src: &Path,
+        archive: &Path,
+        entries: &[(String, KitKind)],
+        in_place: bool,
+        listed: Option<&Listed>,
+    ) -> Result<()> {
         let prog = Prog::default();
         let c = ctx(&prog, &|| false, tmp);
         if tar {
-            copy_kit_tar(&c, src, archive, entries, in_place)
+            copy_kit_tar(&c, src, archive, entries, in_place, listed)
         } else {
-            copy_kit_tree(&c, src, archive, entries, in_place)
+            copy_kit_tree(&c, src, archive, entries, in_place, listed)
+        }
+    }
+
+    #[test]
+    fn a_primary_kit_that_disagrees_with_its_sums_never_replaces_the_targets() {
+        let good: &[(&str, &[u8])] = &[("README.txt", b"read me"), ("bin/tool", b"tool")];
+        let entries = [
+            ("README.txt".to_string(), KitKind::File(0)),
+            ("bin".to_string(), KitKind::Dir),
+            ("bin/tool".to_string(), KitKind::File(0)),
+        ];
+        let listed: Listed = good
+            .iter()
+            .map(|(r, d)| ((*r).to_string(), hex(&Sha256::digest(d))))
+            .collect();
+        for (tar, in_place) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("tar {tar} in place {in_place}");
+            let tmp = TempDir::new();
+            let (src, archive) = (tmp.path().join("kit"), tmp.path().join("target"));
+            std::fs::create_dir_all(src.join("bin")).unwrap();
+            std::fs::create_dir_all(&archive).unwrap();
+            for (r, d) in good {
+                std::fs::write(src.join(r), d).unwrap();
+            }
+            copy_listed(
+                tmp.path(),
+                tar,
+                &src,
+                &archive,
+                &entries,
+                false,
+                Some(&listed),
+            )
+            .unwrap();
+            let kept = archive.join(if tar { "kit.tar" } else { "kit/bin/tool" });
+            let before = std::fs::read(&kept).unwrap();
+
+            // Truncated on the primary: the last file copied, so a check only at the end is
+            // too late for an in-place copy.
+            std::fs::write(src.join("bin/tool"), b"to").unwrap();
+            let e = copy_listed(
+                tmp.path(),
+                tar,
+                &src,
+                &archive,
+                &entries,
+                in_place,
+                Some(&listed),
+            )
+            .unwrap_err();
+            assert!(
+                format!("{e:#}").contains("the primary's kit is damaged"),
+                "{case}: {e:#}"
+            );
+            assert_eq!(std::fs::read(&kept).unwrap(), before, "{case}");
+            assert!(!archive.join("kit.tar.copying").exists(), "{case}");
+
+            // A listed file gone from the primary is refused before anything is touched.
+            std::fs::remove_file(src.join("bin/tool")).unwrap();
+            let short = &entries[..2];
+            let e = copy_listed(
+                tmp.path(),
+                tar,
+                &src,
+                &archive,
+                short,
+                in_place,
+                Some(&listed),
+            )
+            .unwrap_err();
+            assert!(format!("{e:#}").contains("missing"), "{case}: {e:#}");
+            assert_eq!(std::fs::read(&kept).unwrap(), before, "{case}");
+
+            // Without sums (a kit holding a person's file) nothing is held to them.
+            std::fs::write(src.join("bin/tool"), b"to").unwrap();
+            copy_listed(tmp.path(), tar, &src, &archive, &entries, in_place, None).unwrap();
         }
     }
 
