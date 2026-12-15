@@ -2,7 +2,7 @@ use super::notify::{Reminder, notify};
 use crate::actions;
 use crate::config::{self, Transport};
 use crate::paths::Paths;
-use crate::tray_model::{Command, JobItem, Model, gui_path, model};
+use crate::tray_model::{Command, CommandItem, JobItem, Model, gui_path, model, tray_layout};
 use anyhow::{Context, Result};
 use ksni::blocking::TrayMethods;
 use ksni::menu::{MenuItem, RadioGroup, RadioItem, StandardItem, SubMenu};
@@ -118,21 +118,15 @@ impl ksni::Tray for Tray {
             .into()
         };
         let m = &self.model;
-        let mut items: Vec<MenuItem<Self>> = m
-            .commands
+        let lay = tray_layout(m);
+        let mut items: Vec<MenuItem<Self>> = lay
+            .actions
             .iter()
-            .map(|c| {
-                let cmd = c.cmd.clone();
-                StandardItem {
-                    label: c.label.clone(),
-                    icon_name: "folder-download".into(),
-                    enabled: c.enabled,
-                    activate: Box::new(move |tray: &mut Self| tray.send(Cmd::Run(cmd.clone()))),
-                    ..Default::default()
-                }
-                .into()
-            })
+            .map(|c| run_item(c, c.label.clone()))
             .collect();
+        if !lay.copy.is_empty() {
+            items.push(copy_menu(&lay.copy));
+        }
         items.push(MenuItem::Separator);
         items.push(info(&m.last_label));
         items.extend(m.public_label.as_deref().map(info));
@@ -155,7 +149,12 @@ impl ksni::Tray for Tray {
                 .into(),
             );
         }
-        items.extend(m.jobs.iter().map(job_menu));
+        items.extend(lay.shown.iter().map(job_menu));
+        items.extend(
+            lay.groups
+                .iter()
+                .map(|(label, jobs)| job_group(label, jobs)),
+        );
         items.push(MenuItem::Separator);
         if let Some(current) = m.transport {
             let group = RadioGroup {
@@ -368,6 +367,47 @@ fn queue_cmd(paths: &Paths, cmd: Cmd) {
         }
         _ => {}
     }
+}
+
+fn run_item(c: &CommandItem, label: String) -> MenuItem<Tray> {
+    let cmd = c.cmd.clone();
+    StandardItem {
+        label,
+        icon_name: "folder-download".into(),
+        enabled: c.enabled,
+        activate: Box::new(move |tray: &mut Tray| tray.send(Cmd::Run(cmd.clone()))),
+        ..Default::default()
+    }
+    .into()
+}
+
+/// Copy rules, named by the target. The "Copy now: " prefix is the root label.
+fn copy_menu(rules: &[CommandItem]) -> MenuItem<Tray> {
+    SubMenu {
+        label: "Copy now".into(),
+        submenu: rules
+            .iter()
+            .map(|c| {
+                let label = c
+                    .label
+                    .strip_prefix("Copy now: ")
+                    .unwrap_or(&c.label)
+                    .to_string();
+                run_item(c, label)
+            })
+            .collect(),
+        ..Default::default()
+    }
+    .into()
+}
+
+fn job_group(label: &str, jobs: &[JobItem]) -> MenuItem<Tray> {
+    SubMenu {
+        label: label.into(),
+        submenu: jobs.iter().map(job_menu).collect(),
+        ..Default::default()
+    }
+    .into()
 }
 
 /// A job's entry: its line, and cancel and retry under it.

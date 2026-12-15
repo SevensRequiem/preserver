@@ -128,12 +128,38 @@ pub(crate) struct Model {
     pub poll: Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JobTone {
+    Running,
+    Touch,
+    Failed,
+    Paused,
+    Drive,
+    Queued,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JobItem {
     pub id: String,
     pub label: String,
     pub retry: bool,
+    pub tone: JobTone,
 }
+
+/// How the tray lays the model out. The GUI keeps the flat lists; the menu nests a batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TrayLayout {
+    pub actions: Vec<CommandItem>,
+    /// Three or more copy rules, under one "Copy now".
+    pub copy: Vec<CommandItem>,
+    /// Jobs that stay on the root menu.
+    pub shown: Vec<JobItem>,
+    /// `(submenu label, jobs)` for a batch of the same kind.
+    pub groups: Vec<(String, Vec<JobItem>)>,
+}
+
+/// A couple of jobs stay one click away. A public batch does not fill the menu.
+const NEST_AT: usize = 3;
 
 impl Model {
     /// The daily reminder is for a backup nobody is running, even when the last try failed.
@@ -259,8 +285,74 @@ fn job_items(jobs: &[queue::Job]) -> Vec<JobItem> {
                 j.state,
                 JobState::Failed | JobState::Blocked(_) | JobState::Paused
             ),
+            tone: tone(j.state),
         })
         .collect()
+}
+
+fn tone(state: JobState) -> JobTone {
+    match state {
+        JobState::Running { .. } => JobTone::Running,
+        JobState::Blocked(BlockReason::NeedsTouch) => JobTone::Touch,
+        JobState::Failed => JobTone::Failed,
+        JobState::Paused => JobTone::Paused,
+        JobState::Blocked(_) => JobTone::Drive,
+        JobState::Queued | JobState::Done | JobState::Canceled => JobTone::Queued,
+    }
+}
+
+/// Root actions, a Copy now submenu once three rules would crowd it, and job submenus.
+/// Running jobs and a job waiting for the key stay on the root. Three or more failed, paused,
+/// waiting, or waiting for the drive share one submenu.
+pub(crate) fn tray_layout(m: &Model) -> TrayLayout {
+    let copy_rules = m
+        .commands
+        .iter()
+        .filter(|c| matches!(c.cmd, Command::CopyRule(_)))
+        .count();
+    let (actions, copy) = if copy_rules >= NEST_AT {
+        let keep = |c: &CommandItem| !matches!(c.cmd, Command::CopyRule(_));
+        (
+            m.commands.iter().filter(|c| keep(c)).cloned().collect(),
+            m.commands.iter().filter(|c| !keep(c)).cloned().collect(),
+        )
+    } else {
+        (m.commands.clone(), Vec::new())
+    };
+    let nest = |tone: JobTone| {
+        matches!(
+            tone,
+            JobTone::Failed | JobTone::Paused | JobTone::Drive | JobTone::Queued
+        ) && m.jobs.iter().filter(|j| j.tone == tone).count() >= NEST_AT
+    };
+    let shown = m.jobs.iter().filter(|j| !nest(j.tone)).cloned().collect();
+    let mut groups = Vec::new();
+    for tone in [
+        JobTone::Failed,
+        JobTone::Drive,
+        JobTone::Paused,
+        JobTone::Queued,
+    ] {
+        if !nest(tone) {
+            continue;
+        }
+        let jobs: Vec<_> = m.jobs.iter().filter(|j| j.tone == tone).cloned().collect();
+        let n = jobs.len();
+        let title = match tone {
+            JobTone::Failed => format!("{n} failed"),
+            JobTone::Drive => format!("{n} waiting for the drive"),
+            JobTone::Paused => format!("{n} paused"),
+            JobTone::Queued => format!("{n} waiting"),
+            JobTone::Running | JobTone::Touch => unreachable!("those stay on the root"),
+        };
+        groups.push((title, jobs));
+    }
+    TrayLayout {
+        actions,
+        copy,
+        shown,
+        groups,
+    }
 }
 
 fn commands(i: &Inputs) -> Vec<CommandItem> {
@@ -1068,6 +1160,90 @@ mod tests {
         let en: Vec<_> = m.commands.iter().map(|c| c.enabled).collect();
         assert_eq!(en, [true, true, false, true]);
         assert_eq!(m.jobs[0].label, "Recovery kit: running");
+    }
+
+    #[test]
+    fn a_batch_nests_and_a_couple_of_jobs_stay_on_the_menu() {
+        let set = |name: &str, state: &str| {
+            kind_job(&format!(r#"{{"set":{{"set":"{name}"}}}}"#), state, "{}")
+        };
+        let mut i = inputs(Job::default());
+        i.rules = vec![("a".into(), "stick".into()), ("b".into(), "disk".into())];
+        i.jobs = vec![
+            set("kernel", r#"{"running":{"pid":1}}"#),
+            set("one", r#""queued""#),
+            set("two", r#""failed""#),
+            kind_job(r#"{"github":{}}"#, r#"{"blocked":"needs_touch"}"#, "{}"),
+        ];
+        let lay = tray_layout(&model(&i));
+        assert_eq!(lay.copy, []);
+        assert_eq!(lay.actions.len(), 5);
+        assert_eq!(lay.groups, []);
+        assert_eq!(
+            lay.shown
+                .iter()
+                .map(|j| j.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "GitHub: waiting for your security key",
+                "Public kernel: running",
+                "Public one: queued",
+                "Public two: failed"
+            ]
+        );
+
+        i.rules.push(("c".into(), "card".into()));
+        for (name, state) in [
+            ("q2", r#""queued""#),
+            ("q3", r#""queued""#),
+            ("f2", r#""failed""#),
+            ("f3", r#""failed""#),
+            ("d1", r#"{"blocked":"unmounted"}"#),
+            ("d2", r#"{"blocked":"drive_absent"}"#),
+            ("d3", r#"{"blocked":"drive_absent"}"#),
+        ] {
+            i.jobs.push(set(name, state));
+        }
+        let lay = tray_layout(&model(&i));
+        assert_eq!(
+            lay.actions
+                .iter()
+                .map(|c| c.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "Back up personal now",
+                "Back up local folders now",
+                "Mirror public sets now"
+            ]
+        );
+        assert_eq!(
+            lay.copy
+                .iter()
+                .map(|c| c.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Copy now: stick", "Copy now: disk", "Copy now: card"]
+        );
+        assert_eq!(
+            lay.shown
+                .iter()
+                .map(|j| j.label.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "GitHub: waiting for your security key",
+                "Public kernel: running"
+            ]
+        );
+        assert_eq!(
+            lay.groups
+                .iter()
+                .map(|(label, jobs)| (label.as_str(), jobs.len()))
+                .collect::<Vec<_>>(),
+            [
+                ("3 failed", 3),
+                ("3 waiting for the drive", 3),
+                ("3 waiting", 3)
+            ]
+        );
     }
 
     #[test]
