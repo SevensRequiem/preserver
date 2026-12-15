@@ -1,5 +1,6 @@
 pub(crate) mod bad;
 mod job;
+pub(crate) mod log;
 mod sched;
 mod store;
 
@@ -76,6 +77,21 @@ pub(crate) fn cli(paths: &Paths, action: QueueAction) -> Result<()> {
         },
         QueueAction::Show { id } => {
             println!("{}", serde_json::to_string_pretty(&store.job(&id)?)?);
+            let text = log::read(&store.log_dir(), &id)?;
+            if !text.is_empty() {
+                println!("\n{text}");
+            }
+            Ok(())
+        }
+        QueueAction::Log { id } => {
+            let text = log::read(&store.log_dir(), &id)?;
+            if text.is_empty() {
+                bail!("no log for {id}");
+            }
+            print!("{text}");
+            if !text.ends_with('\n') {
+                println!();
+            }
             Ok(())
         }
         QueueAction::Pause { id, all } => {

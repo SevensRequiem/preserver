@@ -170,6 +170,10 @@ pub enum QueueAction {
     Show {
         id: String,
     },
+    /// Print the complete log of a job's last run
+    Log {
+        id: String,
+    },
     Pause {
         id: Option<String>,
         #[arg(long)]

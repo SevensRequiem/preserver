@@ -16,6 +16,14 @@ impl Store {
         Self { dir }
     }
 
+    /// `logs/` beside the queue directory: one `<id>.log` per job, replaced each run.
+    pub(crate) fn log_dir(&self) -> PathBuf {
+        match self.dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join("logs"),
+            _ => self.dir.join("logs"),
+        }
+    }
+
     fn file(&self, id: &str, ext: &str) -> Result<PathBuf> {
         if !valid_id(id) {
             bail!("bad job id {id:?}");

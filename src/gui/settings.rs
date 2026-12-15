@@ -68,6 +68,7 @@ pub(super) struct WinRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Draft {
     pub owners: Vec<String>,
+    pub repos: Vec<String>,
     pub primary: String,
     pub transport: Transport,
     pub bandwidth: u32,
@@ -81,6 +82,7 @@ impl Draft {
     pub(super) fn of(c: &Config) -> Self {
         Self {
             owners: c.owners.clone(),
+            repos: c.repos.clone(),
             primary: c.primary_uuid.to_string(),
             transport: c.transport,
             bandwidth: c.bandwidth_mbit,
@@ -128,6 +130,10 @@ pub(super) fn edits(old: &Draft, new: &Draft) -> Result<Vec<Edit>, String> {
     if old.owners != new.owners {
         let owners = new.owners.iter().map(|o| s(o)).collect();
         out.push(Edit::Set(Place::Top("owners"), Value::Array(owners)));
+    }
+    if old.repos != new.repos {
+        let repos = new.repos.iter().map(|o| s(o)).collect();
+        out.push(Edit::Set(Place::Top("repos"), Value::Array(repos)));
     }
     if old.primary != new.primary {
         out.push(Edit::Set(Place::Top("primary_uuid"), s(&new.primary)));
@@ -353,6 +359,26 @@ fn fields(ui: &mut egui::Ui, d: &mut Draft, old: &Draft, drives: &[(String, Stri
         });
         ui.end_row();
 
+        ui.label("Extra GitHub repos");
+        ui.vertical(|ui| {
+            let mut drop = None;
+            for (i, o) in d.repos.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.text_edit_singleline(o);
+                    if ui.small_button("Remove").clicked() {
+                        drop = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = drop {
+                d.repos.remove(i);
+            }
+            if ui.small_button("Add repo").clicked() {
+                d.repos.push(String::new());
+            }
+        });
+        ui.end_row();
+
         ui.label("GitHub transport");
         ui.horizontal(|ui| {
             for t in [Transport::Ssh, Transport::Https] {
@@ -526,6 +552,7 @@ personal = \"24:00:00\"
         let old = Draft::of(&Config::parse(TEXT).unwrap());
         let mut new = old.clone();
         new.owners = vec!["a".into(), "c-d".into()];
+        new.repos = vec!["a/notes".into()];
         new.primary = "ABCD-1234".into();
         new.transport = Transport::Https;
         new.bandwidth = 0;

@@ -1,5 +1,10 @@
 //! The worker: one job at a time, its files over `STREAMS` threads with at most `PER_HOST` per
 //! host, per-file retries with backoff, and the controls applied while it runs.
+//!
+//! File order is not a single FIFO. Each host's queue is plan order, a file waiting on backoff
+//! or `Retry-After` is not in that queue, and the earliest ready file across hosts starts next.
+//! One transfer's bytes stay in order. A failed batch does not cancel the next batch of files
+//! that have not already failed in this run.
 
 use super::bad::{self, Bad, Held};
 use super::job::{BlockReason, Job, JobState, Lane, Progress};
@@ -8,7 +13,7 @@ use crate::config::DriveId;
 use crate::net::download::{Downloader, Fail, Fetch, STREAMS, Seen};
 use crate::platform::DriveAt;
 use anyhow::{Result, anyhow};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -43,7 +48,6 @@ struct State {
     queues: HashMap<String, BTreeSet<usize>>,
     delayed: Vec<(Instant, usize)>,
     active: HashMap<String, usize>,
-    host_until: HashMap<String, Instant>,
     tries: Vec<u32>,
     running: usize,
     current: BTreeSet<usize>,
@@ -115,7 +119,10 @@ impl<'a> Pool<'a> {
         self.cv.notify_all();
     }
 
-    /// The earliest waiting file whose host has a free slot, blocking until one is ready.
+    /// The next file a free host slot can take. Plan order within a host. A file waiting on
+    /// backoff or `Retry-After` is in `delayed`, not the queue, so a later file bypasses it.
+    /// Across hosts the earliest ready index wins, which is not a global FIFO. One transfer's
+    /// bytes stay in order; this only chooses which transfer starts.
     /// `None` once stopped, or when nothing waits and nothing runs that could come back.
     fn next(&self) -> Option<usize> {
         let mut st = self.lock();
@@ -136,10 +143,7 @@ impl<'a> Pool<'a> {
             let pick = st
                 .queues
                 .iter()
-                .filter(|(h, _)| {
-                    st.active.get(*h).copied().unwrap_or(0) < PER_HOST
-                        && st.host_until.get(*h).is_none_or(|t| *t <= now)
-                })
+                .filter(|(h, _)| st.active.get(*h).copied().unwrap_or(0) < PER_HOST)
                 .filter_map(|(_, q)| q.first().copied())
                 .min();
             if let Some(i) = pick {
@@ -158,7 +162,6 @@ impl<'a> Pool<'a> {
                 .delayed
                 .iter()
                 .map(|(t, _)| *t)
-                .chain(st.host_until.values().copied().filter(|t| *t > now))
                 .min()
                 .map_or(Duration::from_secs(1), |t| t - now);
             st = self
@@ -209,11 +212,13 @@ impl<'a> Pool<'a> {
                     st.failed.push(format!("{e} ({TRIES} tries)"));
                 } else {
                     let now = Instant::now();
-                    if let Fail::Retry { after: Some(a), .. } = &e {
-                        st.host_until.insert(h.clone(), now + *a);
-                    }
                     tracing::info!("{e}; retrying");
-                    let at = now + backoff(st.tries[i].saturating_sub(1), jitter());
+                    // The host asked this file to wait. Other files on the host are not held;
+                    // the per-host cap still limits how many run.
+                    let mut at = now + backoff(st.tries[i].saturating_sub(1), jitter());
+                    if let Fail::Retry { after: Some(a), .. } = &e {
+                        at = at.max(now + *a);
+                    }
                     st.delayed.push((at, i));
                 }
             }
@@ -509,32 +514,45 @@ impl<'a> Worker<'a> {
     fn run_job(&self, mut job: Job) -> Result<()> {
         // Set again by this run only; an early failure must not inherit the last run's mark.
         job.known_bad = false;
+        let mut log = super::log::RunLog::start(&self.store.log_dir(), &job.id);
+        log.line("start");
         let root = match (self.drive)(&job.drive) {
             DriveAt::Mounted(root) => root,
             DriveAt::Unmounted => {
+                log.line("blocked: drive not mounted");
                 job.state = JobState::Blocked(BlockReason::Unmounted);
+                log.line(&format!("end {}", job.state));
                 return self.store.save(&mut job);
             }
             DriveAt::Absent => {
+                log.line("blocked: drive absent");
                 job.state = JobState::Blocked(BlockReason::DriveAbsent);
+                log.line(&format!("end {}", job.state));
                 return self.store.save(&mut job);
             }
         };
         let mut work = match (self.plan)(&job, &root, &[], &|| self.should_stop(&job)) {
             Ok(w) => w,
             Err(e) if e.is::<Stopped>() => {
+                log.line("stopped while planning");
                 job.state = self.halted(&job);
                 (self.settle)(&mut job, &root, &[]);
+                log.line(&format!("end {}", job.state));
                 return self.store.save(&mut job);
             }
             Err(_) if !self.drive_ok(&job) => {
+                log.line("blocked: drive absent");
                 job.state = JobState::Blocked(BlockReason::DriveAbsent);
+                log.line(&format!("end {}", job.state));
                 return self.store.save(&mut job);
             }
             Err(e) => {
+                let msg = format!("{e:#}");
+                log.line(&msg);
                 job.state = JobState::Failed;
-                job.error = Some(format!("{e:#}"));
+                job.error = Some(msg);
                 (self.settle)(&mut job, &root, &[]);
+                log.line(&format!("end {}", job.state));
                 return self.store.save(&mut job);
             }
         };
@@ -550,12 +568,15 @@ impl<'a> Worker<'a> {
         // Files and bytes finished in earlier batches, when the planner gives no total.
         let mut seen = (0, 0);
         let mut ok = Vec::new();
-        let state = loop {
+        // Short errors from batches that failed and were passed over, so a later batch still runs.
+        let mut earlier = Vec::new();
+        let mut failed_urls = HashSet::new();
+        let mut state = loop {
             let planned = match work {
                 Work::Run(f) => {
                     job.progress = Progress::default();
                     self.store.save(&mut job)?;
-                    break self.run_closure(&mut job, f);
+                    break self.run_closure(&mut job, f, &mut log);
                 }
                 Work::Fetch(p) => p,
             };
@@ -566,8 +587,16 @@ impl<'a> Worker<'a> {
                 bad,
             } = planned;
             if more && fetches.is_empty() {
+                log.line("planner returned an empty batch");
                 job.error = Some("planner returned an empty batch".into());
                 reached_end = false;
+                break JobState::Failed;
+            }
+            // A planner that puts the same failures back (a mirror's missing-file pass) would
+            // spin. One pass of each URL is enough; the job stays Failed.
+            if !fetches.is_empty() && fetches.iter().all(|f| failed_urls.contains(&f.url)) {
+                log.line("stopping: the next batch is files that already failed this run");
+                reached_end = true;
                 break JobState::Failed;
             }
             let base = whole
@@ -596,8 +625,31 @@ impl<'a> Worker<'a> {
             seen = (seen.0 + st.files_done, seen.1 + bytes);
             ok.clone_from(&st.ok);
             ok.sort_unstable();
-            let state = stopped(&mut job, st, halt, &fetches);
-            if state != JobState::Done || !more {
+            let state = stopped(&mut job, st, halt, &fetches, &mut log);
+            // A fast batch returns before the one-second poll, so a pause or a job that
+            // outranks this one is visible only here. Yielding keeps the files still to come;
+            // Failed would wait for the next retry.
+            if state == JobState::Failed && more && halt.is_none() && self.should_stop(&job) {
+                if let Some(e) = job.error.take() {
+                    earlier.push(e);
+                }
+                let halted_state = self.halted(&job);
+                if halted_state == JobState::Queued {
+                    job.attempts -= 1;
+                }
+                break halted_state;
+            }
+            let go_on = state == JobState::Failed && more && halt.is_none();
+            if go_on {
+                for (i, f) in fetches.iter().enumerate() {
+                    if !ok.contains(&i) {
+                        failed_urls.insert(f.url.clone());
+                    }
+                }
+                if let Some(e) = job.error.take() {
+                    earlier.push(e);
+                }
+            } else if state != JobState::Done || !more {
                 break state;
             }
             match halt_requested(self.store, &job.id) {
@@ -619,12 +671,30 @@ impl<'a> Worker<'a> {
                     break JobState::Blocked(BlockReason::DriveAbsent);
                 }
                 Err(e) => {
-                    job.error = Some(format!("{e:#}"));
+                    let msg = format!("{e:#}");
+                    log.line(&msg);
+                    job.error = Some(msg);
                     reached_end = false;
                     break JobState::Failed;
                 }
             }
         };
+        // A later batch can succeed after an earlier one failed. Done or Failed becomes
+        // Failed: what verified stays on disk, and a versioned set is not published. A pause,
+        // cancel or yield keeps its own state and still shows the failures so far.
+        if !earlier.is_empty() {
+            if let Some(e) = job.error.take() {
+                earlier.push(e);
+            }
+            let msg = super::log::join_brief(&job.id, &earlier);
+            if earlier.len() > 1 {
+                log.line(&msg);
+            }
+            job.error = Some(msg);
+            if matches!(state, JobState::Done | JobState::Failed) {
+                state = JobState::Failed;
+            }
+        }
         // A yielded, paused or blocked run has not downloaded everything yet: a recheck asked
         // for stays pending until a run gets to the end.
         if reached_end
@@ -637,6 +707,7 @@ impl<'a> Worker<'a> {
         }
         job.state = state;
         (self.settle)(&mut job, &root, &ok);
+        log.line(&format!("end {}", job.state));
         self.store.save(&mut job)
     }
 
@@ -692,7 +763,7 @@ impl<'a> Worker<'a> {
 
     /// Runs a `Work::Run` job on a scoped thread, saving progress and applying the controls
     /// every second.
-    fn run_closure(&self, job: &mut Job, f: Run<'a>) -> JobState {
+    fn run_closure(&self, job: &mut Job, f: Run<'a>, log: &mut super::log::RunLog) -> JobState {
         let stop = AtomicBool::new(false);
         let done = Arc::new(AtomicU64::new(0));
         let (tx, rx) = channel();
@@ -731,7 +802,9 @@ impl<'a> Worker<'a> {
             Err(_) if halt == Some(Halt::Cancel) => JobState::Canceled,
             Err(_) if halt == Some(Halt::Pause) => JobState::Paused,
             Err(e) => {
-                job.error = Some(format!("{e:#}"));
+                let msg = format!("{e:#}");
+                log.line(&msg);
+                job.error = Some(msg);
                 JobState::Failed
             }
         }
@@ -766,7 +839,13 @@ impl<'a> Worker<'a> {
 }
 
 /// The state a job's run ends in, from what its downloads did and what stopped them.
-fn stopped(job: &mut Job, st: State, halt: Option<Halt>, fetches: &[Fetch]) -> JobState {
+fn stopped(
+    job: &mut Job,
+    st: State,
+    halt: Option<Halt>,
+    fetches: &[Fetch],
+    log: &mut super::log::RunLog,
+) -> JobState {
     if st.drive_gone {
         // Unplugging is not the job's fault.
         job.attempts -= 1;
@@ -799,9 +878,12 @@ fn stopped(job: &mut Job, st: State, halt: Option<Halt>, fetches: &[Fetch]) -> J
             .chain(st.mismatched.iter().map(|(i, _)| i))
             .map(url)
             .collect();
+        for line in &st.failed {
+            log.line(line);
+        }
         let mut msg = st.failed.into_iter().take(3).collect::<Vec<_>>().join("; ");
         if n > 3 {
-            msg = format!("{msg} (and {} more)", n - 3);
+            msg = format!("{msg} (and {} more; preserver queue log {})", n - 3, job.id);
         }
         if held > 0 {
             msg.push_str(" (Retry or 'preserver public --recheck' downloads it again)");
@@ -868,6 +950,45 @@ mod tests {
         assert_eq!(p.lock().failed, Vec::<String>::new());
         fail(false);
         assert_eq!(p.lock().failed.len(), 1);
+    }
+
+    #[test]
+    fn a_retry_after_lets_the_next_file_past() {
+        let fetches = [
+            Fetch {
+                url: "https://example.org/a".into(),
+                dest: PathBuf::new(),
+                size: None,
+                limit: u64::MAX,
+                expect: Expect::None,
+                reuse: None,
+            },
+            Fetch {
+                url: "https://example.org/b".into(),
+                dest: PathBuf::new(),
+                size: None,
+                limit: u64::MAX,
+                expect: Expect::None,
+                reuse: None,
+            },
+        ];
+        let p = Pool::new(&fetches, &[]);
+        assert_eq!(p.next(), Some(0));
+        p.finish(
+            0,
+            Err(Fail::Retry {
+                msg: "429".into(),
+                after: Some(Duration::from_secs(7)),
+                progressed: false,
+            }),
+            &|| true,
+        );
+        let started = Instant::now();
+        assert_eq!(p.next(), Some(1));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the next file waited on the host"
+        );
     }
 
     #[test]
@@ -1636,7 +1757,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_batch_stops_the_job_before_the_next_plan() {
+    fn a_failed_batch_does_not_fetch_the_same_file_again() {
         let r = Rig::new(1000, 0);
         let job = r.job();
         r.srv.set(|b| b.status = Some(404));
@@ -1650,8 +1771,52 @@ mod tests {
                 bad: None,
             }))
         });
-        assert_eq!(r.store.job(&job.id).unwrap().state, JobState::Failed);
-        assert_eq!(*calls.lock().unwrap(), 1);
+        let j = r.store.job(&job.id).unwrap();
+        assert_eq!(j.state, JobState::Failed);
+        // Once to fetch it, once to see the planner hand the same URL back.
+        assert_eq!(*calls.lock().unwrap(), 2);
+        let text =
+            std::fs::read_to_string(r.store.log_dir().join(format!("{}.log", job.id))).unwrap();
+        assert!(text.contains("end failed"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_file_does_not_stop_the_next_batch() {
+        let r = Rig::new(1000, 0);
+        let job = r.job();
+        r.srv.set(|b| {
+            b.replies.insert("bad".into(), (404, String::new()));
+        });
+        let calls = Mutex::new(0u32);
+        run_plan(&r, &|_, root, _, _| {
+            let n = {
+                let mut c = calls.lock().unwrap();
+                *c += 1;
+                *c
+            };
+            let fetch = if n == 1 {
+                Fetch {
+                    url: r.srv.url("bad"),
+                    dest: root.join("staging/bad"),
+                    expect: Expect::None,
+                    ..r.fetch(root)
+                }
+            } else {
+                Fetch {
+                    dest: root.join("staging/ok"),
+                    ..r.fetch(root)
+                }
+            };
+            Ok(Work::Fetch(Planned {
+                fetches: vec![fetch],
+                more: n == 1,
+                ..Planned::default()
+            }))
+        });
+        let j = r.store.job(&job.id).unwrap();
+        assert_eq!(j.state, JobState::Failed, "{:?}", j.error);
+        assert_eq!(*calls.lock().unwrap(), 2);
+        assert!(r.mnt().join("staging/ok").is_file());
     }
 
     #[test]

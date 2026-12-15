@@ -136,18 +136,29 @@ fn blocked(at: &DriveAt) -> Option<BlockReason> {
 
 /// Runs one job on a thread while this one applies pause and cancel and saves progress. A
 /// missing drive or an unanswered key prompt blocks the job without counting an attempt.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one personal job: config, drive, prompt, the backup thread, its log"
+)]
 fn run_job(paths: &Paths, store: &Store, env: &Env, mut job: Job) -> Result<()> {
+    let mut log = crate::queue::log::RunLog::start(&store.log_dir(), &job.id);
+    log.line("start");
     let cfg = match Config::load(&paths.cfg) {
         Ok(c) => c,
         Err(e) => {
+            let msg = format!("{e:#}");
+            log.line(&msg);
             job.state = JobState::Failed;
-            job.error = Some(format!("{e:#}"));
+            job.error = Some(msg);
+            log.line(&format!("end {}", job.state));
             return store.save(&mut job);
         }
     };
     let at = (env.drive)(&job.drive);
     if let Some(r) = blocked(&at) {
+        log.line(&JobState::Blocked(r).to_string());
         job.state = JobState::Blocked(r);
+        log.line(&format!("end {}", job.state));
         return store.save(&mut job);
     }
     let mut paths = paths.clone();
@@ -168,8 +179,10 @@ fn run_job(paths: &Paths, store: &Store, env: &Env, mut job: Job) -> Result<()> 
             .iter()
             .any(|(k, _)| k == "DISPLAY" || k == "WAYLAND_DISPLAY");
     if transport == Some(Transport::Ssh) && !can_prompt {
+        log.line("blocked: no graphical session to ask for the security key");
         job.state = JobState::Blocked(BlockReason::NeedsTouch);
         job.error = Some("no graphical session to ask for the security key".into());
+        log.line(&format!("end {}", job.state));
         return store.save(&mut job);
     }
 
@@ -231,11 +244,23 @@ fn run_job(paths: &Paths, store: &Store, env: &Env, mut job: Job) -> Result<()> 
         worker.join()
     });
     let result = result.unwrap_or_else(|_| Err(anyhow!("the backup thread panicked")));
+    if let Err(e) = &result {
+        if let Some(f) = e.downcast_ref::<github::RepoFailures>() {
+            for line in &f.lines {
+                log.line(line);
+            }
+        } else {
+            for line in format!("{e:#}").lines() {
+                log.line(line);
+            }
+        }
+    }
     job.progress = progress
         .into_inner()
         .unwrap_or_else(PoisonError::into_inner);
     job.progress.current.clear();
     job.state = outcome(&mut job, result, halt, env);
+    log.line(&format!("end {}", job.state));
     store.save(&mut job)
 }
 

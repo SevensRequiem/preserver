@@ -94,6 +94,9 @@ pub(crate) struct LocalFolder {
 #[derive(Debug, Deserialize)]
 pub(crate) struct Config {
     pub owners: Vec<String>,
+    /// Extra `owner/name` repositories, backed up even when `gh repo list` does not return them.
+    #[serde(default)]
+    pub repos: Vec<String>,
     pub primary_uuid: DriveId,
     #[serde(default)]
     pub transport: Transport,
@@ -217,6 +220,14 @@ fn valid_owner(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+/// `owner/name`, one path segment each. The name is what `backup_repo` will accept.
+fn valid_repo(s: &str) -> bool {
+    let Some((owner, name)) = s.split_once('/') else {
+        return false;
+    };
+    valid_owner(owner) && valid_folder_name(name) && !name.contains('/')
+}
+
 fn valid_origin(s: &str) -> bool {
     (1..=32).contains(&s.len())
         && s.bytes()
@@ -258,6 +269,12 @@ impl Config {
         }
         if let Some(o) = c.owners.iter().find(|o| !valid_owner(o)) {
             bail!("bad owner {o:?}");
+        }
+        let mut seen_repos = HashSet::new();
+        for r in &c.repos {
+            if !valid_repo(r) || !seen_repos.insert(r) {
+                bail!("bad or duplicate repo {r:?}");
+            }
         }
         let mut seen = HashSet::new();
         for f in &c.local {
@@ -377,10 +394,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.owners, ["a-b", "X9"]);
+        assert_eq!(c.repos, Vec::<String>::new());
         assert_eq!(c.transport, Transport::Https);
         assert_eq!(c.reserve_percent, 90);
         assert_eq!(c.local[0].name, "docs.v2_x-1");
         assert_eq!(c.local[0].origin.as_deref(), Some("google"));
+    }
+
+    #[test]
+    fn repos_are_owner_slash_name() {
+        let ok = Config::parse(&format!(
+            "owners = [\"a\"]\nrepos = [\"a/notes\", \"b-c/x.y\"]\n{UUID}"
+        ))
+        .unwrap();
+        assert_eq!(ok.repos, ["a/notes", "b-c/x.y"]);
+        for bad in ["notes", "a/b/c", "a/../x", "-a/b", "a/", "a/b a", "a/n"] {
+            let text = format!("owners = [\"a\"]\nrepos = [{bad:?}, \"a/n\"]\n{UUID}");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]

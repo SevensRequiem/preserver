@@ -13,6 +13,7 @@ use crate::platform;
 use age::x25519;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -62,13 +63,41 @@ fn list(owner: &str, transport: Transport) -> Result<Vec<Repo>> {
         .into_iter()
         .map(|r| Repo {
             // Built from the name, which is validated before use, not taken from the listing.
-            url: match transport {
-                Transport::Ssh => format!("git@github.com:{}.git", r.name),
-                Transport::Https => format!("https://github.com/{}.git", r.name),
-            },
+            url: remote_url(&r.name, transport),
             name: r.name,
         })
         .collect())
+}
+
+fn remote_url(name: &str, transport: Transport) -> String {
+    match transport {
+        Transport::Ssh => format!("git@github.com:{name}.git"),
+        Transport::Https => format!("https://github.com/{name}.git"),
+    }
+}
+
+/// Owner listings first, then `repos` from the config that were not already listed.
+fn collect(
+    listed: impl IntoIterator<Item = Repo>,
+    extra: &[String],
+    transport: Transport,
+) -> Vec<Repo> {
+    let mut seen = HashSet::new();
+    let mut repos = Vec::new();
+    for r in listed {
+        if seen.insert(r.name.clone()) {
+            repos.push(r);
+        }
+    }
+    for name in extra {
+        if seen.insert(name.clone()) {
+            repos.push(Repo {
+                url: remote_url(name, transport),
+                name: name.clone(),
+            });
+        }
+    }
+    repos
 }
 
 fn git(mirror: &Path) -> Command {
@@ -252,6 +281,21 @@ fn backup_repo(
     Ok(true)
 }
 
+/// Every repo that failed, with the short line the job stores and one full line per repo for the log.
+#[derive(Debug)]
+pub(crate) struct RepoFailures {
+    summary: String,
+    pub(crate) lines: Vec<String>,
+}
+
+impl std::fmt::Display for RepoFailures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.summary)
+    }
+}
+
+impl std::error::Error for RepoFailures {}
+
 /// Backs up every repo and returns how many bundles were written. One failing repo does not
 /// stop the rest; a stop does, and it also ends the fetch in progress.
 pub(crate) fn backup_all(
@@ -283,8 +327,9 @@ pub(crate) fn backup_all(
                 break;
             }
             Err(e) => {
-                tracing::error!(repo = repo.name, "repo backup: {e:#}");
-                failed.push(repo.name.as_str());
+                let detail = format!("{e:#}").replace(['\n', '\r'], " ");
+                tracing::error!(repo = repo.name, "repo backup: {detail}");
+                failed.push((repo.name.as_str(), detail));
             }
         }
     }
@@ -299,12 +344,20 @@ pub(crate) fn backup_all(
         return Err(Stopped.into());
     }
     if !failed.is_empty() {
-        bail!(
+        let summary = format!(
             "{} of {} repos failed: {}",
             failed.len(),
             repos.len(),
-            failed.join(" ")
+            failed.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(" ")
         );
+        return Err(RepoFailures {
+            lines: failed
+                .into_iter()
+                .map(|(n, d)| format!("{n}: {d}"))
+                .collect(),
+            summary,
+        }
+        .into());
     }
     Ok(bundled.len())
 }
@@ -365,10 +418,11 @@ pub(crate) fn run(
 ) -> Result<()> {
     // The recipient comes from home, not the drive, so tampering with the drive can't redirect new backups.
     let recipients = crypt::read_recipients(&paths.personal.join("recipient.txt"))?;
-    let mut repos = Vec::new();
+    let mut listed = Vec::new();
     for owner in &cfg.owners {
-        repos.extend(list(owner, transport).with_context(|| format!("list repos of {owner}"))?);
+        listed.extend(list(owner, transport).with_context(|| format!("list repos of {owner}"))?);
     }
+    let repos = collect(listed, &cfg.repos, transport);
     let ssh = Path::new(platform::SSH);
     let _master;
     let link = match transport {
@@ -409,6 +463,21 @@ mod tests {
     use crate::personal::restore::restore_bundle;
     use crate::testutil::{TempDir, git as tgit, paths};
     use jiff::civil::date;
+
+    #[test]
+    fn extra_repos_follow_the_listing_and_duplicates_drop() {
+        let listed = [Repo {
+            name: "a/one".into(),
+            url: "ssh://listed".into(),
+        }];
+        let got = collect(listed, &["a/one".into(), "b/two".into()], Transport::Https);
+        assert_eq!(
+            got.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["a/one", "b/two"]
+        );
+        assert_eq!(got[0].url, "ssh://listed");
+        assert_eq!(got[1].url, "https://github.com/b/two.git");
+    }
 
     #[test]
     fn ref_state_compare() {
@@ -624,6 +693,14 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.to_string(), "2 of 3 repos failed: ../escape o/gone");
+        let lines = err.downcast_ref::<RepoFailures>().unwrap();
+        assert_eq!(lines.lines.len(), 2);
+        assert!(
+            lines.lines[0].starts_with("../escape: "),
+            "{:?}",
+            lines.lines
+        );
+        assert!(lines.lines[1].starts_with("o/gone: "), "{:?}", lines.lines);
         assert_eq!(
             bundles(&p.gh_dest().join("o/ok")),
             ["2026-11-13.bundle.age"]
