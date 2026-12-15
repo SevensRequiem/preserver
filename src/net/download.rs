@@ -341,6 +341,18 @@ fn retry_after(h: &HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(secs.min(600)))
 }
 
+/// huggingface.co and `*.huggingface.co` over https. A redirect anywhere else, including
+/// `cas-bridge.xethub.hf.co`, is not this.
+pub(crate) fn hf_host(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    let host = host.to_ascii_lowercase();
+    host == "huggingface.co" || host.ends_with(".huggingface.co")
+}
+
 pub(crate) struct Downloader {
     agent: Agent,
     throttle: Arc<Throttle>,
@@ -348,6 +360,8 @@ pub(crate) struct Downloader {
     checkpoint: u64,
     /// Time between checkpoints when fewer than `checkpoint` bytes arrived.
     interval: Duration,
+    /// Sent as `Authorization: Bearer` only to huggingface.co and its subdomains.
+    hf_token: Option<String>,
 }
 
 impl Downloader {
@@ -362,6 +376,21 @@ impl Downloader {
             throttle,
             checkpoint,
             interval: CHECKPOINT_EVERY,
+            hf_token: None,
+        }
+    }
+
+    pub(crate) fn with_hf_token(mut self, token: Option<String>) -> Self {
+        self.hf_token = token.filter(|t| crate::config::valid_hf_token(t));
+        self
+    }
+
+    /// The bearer, only when this hop is Hugging Face. A redirect to any other host goes out
+    /// without it, and the value is never written to a log.
+    fn bearer<B>(&self, url: &str, req: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        match (&self.hf_token, hf_host(url)) {
+            (Some(token), true) => req.header("Authorization", format!("Bearer {token}")),
+            _ => req,
         }
     }
 
@@ -400,9 +429,10 @@ impl Downloader {
             }
         }
         let (resp, hop) = Self::call(&f.url, self.timeout(want), |hop| {
-            headers
+            let req = headers
                 .iter()
-                .fold(self.agent.get(hop), |r, (k, v)| r.header(*k, v))
+                .fold(self.agent.get(hop), |r, (k, v)| r.header(*k, v));
+            self.bearer(hop, req)
         })
         .map_err(|(again, msg)| {
             if again {
@@ -862,7 +892,7 @@ impl Downloader {
     /// unread: `None` for any failure or status other than 200 and 206. Not throttled.
     pub(crate) fn probe(&self, url: &str) -> Option<Seen> {
         let (resp, hop) = Self::call(url, Duration::from_secs(30), |hop| {
-            self.agent.get(hop).header("Range", "bytes=0-0")
+            self.bearer(hop, self.agent.get(hop).header("Range", "bytes=0-0"))
         })
         .ok()?;
         let head = resp.headers();
@@ -894,11 +924,12 @@ impl Downloader {
             } else {
                 self.agent.get(hop)
             };
-            if github {
+            let req = if github {
                 req.header("Accept", "application/vnd.github+json")
             } else {
                 req
-            }
+            };
+            self.bearer(hop, req)
         });
         let (resp, at) = called.map_err(|(again, msg)| (again, anyhow::anyhow!(msg)))?;
         match resp.status().as_u16() {
@@ -1043,6 +1074,20 @@ mod tests {
     use ureq::tls::RootCerts;
 
     const CP: u64 = 1 << 20;
+
+    #[test]
+    fn the_token_stays_on_huggingface() {
+        assert!(hf_host("https://huggingface.co/org/m/resolve/main/a.gguf"));
+        assert!(hf_host("https://cdn-lfs.huggingface.co/repos/a/b"));
+        assert!(hf_host("https://HuggingFace.co/org/m"));
+        assert!(!hf_host("http://huggingface.co/org/m"));
+        assert!(!hf_host("https://cas-bridge.xethub.hf.co/x"));
+        assert!(!hf_host("https://evil.example/huggingface.co"));
+        assert!(!hf_host("https://nothuggingface.co/a"));
+        let d = dl(0).with_hf_token(Some("hf_abcdefghijklmnopqr".into()));
+        assert!(d.hf_token.is_some());
+        assert!(dl(0).with_hf_token(Some("nope".into())).hf_token.is_none());
+    }
 
     fn dl(rate: u64) -> Downloader {
         Downloader::new(

@@ -1,3 +1,4 @@
+use crate::catalog::{Kind, Set, Source};
 use crate::paths::Paths;
 use crate::platform;
 use crate::schedule::{Schedule, parse_clock};
@@ -5,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use jiff::civil::{DateTime, Time, Weekday};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -97,6 +99,9 @@ pub(crate) struct Config {
     /// Extra `owner/name` repositories, backed up even when `gh repo list` does not return them.
     #[serde(default)]
     pub repos: Vec<String>,
+    /// Hugging Face models (`org/name`) the public run downloads into `public/user-models/`.
+    #[serde(default)]
+    pub models: Vec<HfModel>,
     pub primary_uuid: DriveId,
     #[serde(default)]
     pub transport: Transport,
@@ -220,8 +225,41 @@ fn valid_owner(s: &str) -> bool {
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
+/// The public set the models in `config.toml` become. Not a catalog set.
+pub(crate) const USER_MODELS: &str = "user-models";
+
+/// The owner-only file next to `config.toml`. Never the config file itself.
+pub(crate) const HF_TOKEN_FILE: &str = "hf-token";
+
+/// One model the Settings page adds. `assets` empty means `*.gguf`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HfModel {
+    pub repo: String,
+    #[serde(default)]
+    pub assets: Vec<String>,
+}
+
+impl HfModel {
+    /// The catalog source name: `org/name` has one slash, so this is one-to-one.
+    pub(crate) fn source_name(&self) -> String {
+        self.repo.replace('/', "__")
+    }
+
+    pub(crate) fn source(&self) -> Source {
+        Source {
+            name: self.source_name(),
+            kind: Some(Kind::Hf),
+            repo: self.repo.clone(),
+            assets: self.assets.clone(),
+            enabled: Some(true),
+            ..Source::default()
+        }
+    }
+}
+
 /// `owner/name`, one path segment each. The name is what `backup_repo` will accept.
-fn valid_repo(s: &str) -> bool {
+pub(crate) fn valid_repo(s: &str) -> bool {
     let Some((owner, name)) = s.split_once('/') else {
         return false;
     };
@@ -234,6 +272,28 @@ fn valid_origin(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// A glob matched against a Hugging Face path. No traversal and no controls.
+pub(crate) fn valid_asset(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 256
+        && !s.contains("..")
+        && !s.contains('\\')
+        && s.bytes().all(|b| (32..=126).contains(&b))
+}
+
+/// What Hugging Face shows as an access token: `hf_` plus the rest, nothing that could break a header.
+pub(crate) fn valid_hf_token(s: &str) -> bool {
+    let n = s.len();
+    (20..=200).contains(&n)
+        && s.starts_with("hf_")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn valid_model_repo(s: &str) -> bool {
+    s.len() <= 200 && valid_repo(s)
+}
+
 fn valid_folder_name(s: &str) -> bool {
     !s.is_empty()
         && s != "."
@@ -243,6 +303,21 @@ fn valid_folder_name(s: &str) -> bool {
 }
 
 impl Config {
+    /// The versioned set the Settings models become. Its size is unknown until Hugging Face
+    /// lists the files, so the estimate is 0 and a full drive fails the download itself.
+    pub(crate) fn models_set(&self) -> Set {
+        Set {
+            name: USER_MODELS.into(),
+            title: "Models you added".into(),
+            usage: String::new(),
+            priority: u32::MAX,
+            estimate: 0.0,
+            keep: 2,
+            sources: self.models.iter().map(HfModel::source).collect(),
+            variants: Vec::new(),
+        }
+    }
+
     /// The limit in Mbit/s at a local time, 0 for none.
     pub(crate) fn mbit_at(&self, at: DateTime) -> u32 {
         self.bandwidth_windows
@@ -263,7 +338,7 @@ impl Config {
     }
 
     pub(crate) fn parse(text: &str) -> Result<Self> {
-        let c: Self = toml::from_str(text)?;
+        let mut c: Self = toml::from_str(text)?;
         if c.reserve_percent > 90 {
             bail!("reserve_percent must be 0 to 90");
         }
@@ -274,6 +349,18 @@ impl Config {
         for r in &c.repos {
             if !valid_repo(r) || !seen_repos.insert(r) {
                 bail!("bad or duplicate repo {r:?}");
+            }
+        }
+        let mut seen_models = HashSet::new();
+        for m in &mut c.models {
+            if !valid_model_repo(&m.repo) || !seen_models.insert(m.repo.clone()) {
+                bail!("bad or duplicate model {:?}", m.repo);
+            }
+            if m.assets.is_empty() {
+                m.assets.push("*.gguf".into());
+            }
+            if let Some(a) = m.assets.iter().find(|a| !valid_asset(a)) {
+                bail!("bad file pattern {a:?} for model {}", m.repo);
             }
         }
         let mut seen = HashSet::new();
@@ -293,6 +380,55 @@ impl Config {
         }
         Ok(c)
     }
+}
+
+/// The token in `hf-token`, or nothing when the file is absent. A symlink or anything that is
+/// not a short `hf_` token is an error, and the error never includes the file's bytes.
+pub(crate) fn hf_token(dir: &Path) -> Result<Option<String>> {
+    let path = dir.join(HF_TOKEN_FILE);
+    let f = match platform::open_regular(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).context("Hugging Face token file"),
+    };
+    let mut buf = Vec::new();
+    f.take(513).read_to_end(&mut buf)?;
+    if buf.len() > 512 {
+        bail!("Hugging Face token file is too long");
+    }
+    let text = std::str::from_utf8(&buf).context("Hugging Face token file is not text")?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !valid_hf_token(text) {
+        bail!("Hugging Face token file does not hold an hf_ token");
+    }
+    Ok(Some(text.to_string()))
+}
+
+/// Writes the token, or removes the file when `token` is `None`. The file is owner-only.
+#[cfg_attr(
+    not(feature = "gui"),
+    allow(dead_code, reason = "the Settings page writes the token")
+)]
+pub(crate) fn save_hf_token(dir: &Path, token: Option<&str>) -> Result<()> {
+    let path = dir.join(HF_TOKEN_FILE);
+    let Some(token) = token else {
+        match std::fs::remove_file(&path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).context("remove the Hugging Face token"),
+        }
+    };
+    if !valid_hf_token(token) {
+        bail!("a Hugging Face token starts with hf_ and is 20 to 200 letters, digits, _ or -");
+    }
+    let mut f = platform::private_file(&path).context("write the Hugging Face token")?;
+    f.write_all(token.as_bytes())?;
+    f.write_all(b"\n")?;
+    f.sync_all()?;
+    Ok(())
 }
 
 /// Returns the config text with the top-level `transport` set and every other byte as it was.
@@ -412,6 +548,45 @@ mod tests {
             let text = format!("owners = [\"a\"]\nrepos = [{bad:?}, \"a/n\"]\n{UUID}");
             assert!(Config::parse(&text).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn models_are_org_slash_name_and_default_to_gguf() {
+        let ok = Config::parse(&format!(
+            "owners = [\"a\"]\nmodels = [{{repo=\"org/Model-1\"}}, {{repo=\"org/m\", assets=[\"*.bin\"]}}]\n{UUID}"
+        ))
+        .unwrap();
+        assert_eq!(ok.models[0].assets, ["*.gguf"]);
+        assert_eq!(ok.models[1].assets, ["*.bin"]);
+        assert_eq!(ok.models[0].source_name(), "org__Model-1");
+        assert_eq!(ok.models[0].source().kind, Some(Kind::Hf));
+        assert_eq!(ok.models_set().name, USER_MODELS);
+        let cat = crate::catalog::Catalog::embedded().unwrap();
+        assert!(cat.sets.iter().all(|s| s.name != USER_MODELS));
+        for bad in [
+            "{repo=\"notes\"}",
+            "{repo=\"a/b\", assets=[\"../x\"]}",
+            "{repo=\"a/b\", assets=[\"*\n\"]}",
+            "{repo=\"a/b\"}",
+        ] {
+            let text = format!("owners = [\"a\"]\nmodels = [{bad}, {{repo=\"a/b\"}}]\n{UUID}");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hf_token_round_trips_and_a_bad_one_is_refused() {
+        let tmp = TempDir::new();
+        let dir = tmp.path();
+        assert_eq!(hf_token(dir).unwrap(), None);
+        let token = "hf_abcdefghijklmnopqr";
+        save_hf_token(dir, Some(token)).unwrap();
+        assert_eq!(hf_token(dir).unwrap().as_deref(), Some(token));
+        save_hf_token(dir, None).unwrap();
+        assert_eq!(hf_token(dir).unwrap(), None);
+        assert!(save_hf_token(dir, Some("not-a-token")).is_err());
+        std::fs::write(dir.join(HF_TOKEN_FILE), "hello\n").unwrap();
+        assert!(hf_token(dir).unwrap_err().to_string().contains("hf_"));
     }
 
     #[test]

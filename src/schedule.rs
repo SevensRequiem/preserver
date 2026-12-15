@@ -208,6 +208,7 @@ fn try_tick(paths: &Paths, now: &Zoned, public_queued: &mut Option<Timestamp>) -
     if !paused.contains(&&JobKind::Kit) {
         public::enqueue_kit(&store, &cfg.primary_uuid, false)?;
     }
+    public::enqueue_user_models(&store, &cfg, false)?;
     *public_queued = Some(now.timestamp());
     tracing::info!("schedule: queued {} public sets and the kit", ids.len());
     Ok(())

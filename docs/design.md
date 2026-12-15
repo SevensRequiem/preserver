@@ -275,6 +275,8 @@ A scrape with `product_data = true` takes its links from the `PRODUCT,VERSION,RE
 | Bundle | exec `git -C mirror bundle create -q - --all`, stdout into the in-process age Encryptor, then `.tmp` and rename | needs Git for Windows |
 | Restore | Phase 1: in-process age decrypt, then exec `git clone`, `git fetch` of every head and tag from the bundle into local refs (a clone makes only the default branch local), then `remote remove origin`. Phase 4: native. Parse the v2/v3 header, `gix_pack::Bundle::write_to_directory` (index-pack), init, write refs + HEAD, check out with gix worktree-mutation. The kit and Windows then need no git | same |
 
+Repos and Hugging Face models are added on the Settings page, which writes `repos` and `models`. The models are a versioned set `user-models` on the next public run (an empty `assets` list means `*.gguf`). A token is optional: public models need none, a gated model needs one. It stays in the owner-only file `hf-token` next to `config.toml` and is sent only to `huggingface.co` and its subdomains, including on a redirect hop; a hop to any other host goes out without it.
+
 ### 3.6 Copy to other drives (`preserver copy`)
 
 | Aspect | Design |

@@ -4,10 +4,17 @@
 # GitHub owners (users or orgs) whose repositories are backed up. Required.
 owners = ["your-github-user", "your-org"]
 
-# Extra repositories, owner/name. Backed up with the personal job even when `gh repo list`
-# does not return them (past its 1000-repo cap, or outside owners). One that fails does not
-# stop the others. A name already listed under owners is kept once.
+# Extra repositories, owner/name. Add them on the Settings page (it writes this line).
+# Backed up with the personal job even when `gh repo list` does not return them (past its
+# 1000-repo cap, or outside owners). One that fails does not stop the others. A name already
+# listed under owners is kept once.
 # repos = ["your-github-user/notes"]
+
+# Hugging Face models. Add them on the Settings page; it writes this list on one line, and
+# comments inside the list do not survive that save. `assets` defaults to ["*.gguf"].
+# A token, if you set one in Settings, is the owner-only file hf-token beside this file,
+# never a line here. Public models need no token.
+# models = [{ repo = "org/name", assets = ["*.gguf"] }]
 
 # Filesystem id of the primary backup drive (ext4 UUID, FAT "XXXX-XXXX" or NTFS serial). Required.
 primary_uuid = "00000000-0000-0000-0000-000000000000"

@@ -87,16 +87,19 @@ pub(crate) fn enqueue_public(
     tidy: bool,
 ) -> Result<Vec<String>> {
     mount(&cfg.primary_uuid);
+    let all = sets.is_empty();
     let cat = Catalog::embedded()?;
     let sets = cat.select(sets, false)?;
-    let jobs = public::enqueue_all(
-        &Store::new(paths.queue.clone()),
-        &sets,
-        &cfg.primary_uuid,
-        tidy,
-        &|_| false,
-    )?;
-    Ok(jobs.into_iter().map(|(_, id)| id).collect())
+    let store = Store::new(paths.queue.clone());
+    let mut jobs: Vec<String> =
+        public::enqueue_all(&store, &sets, &cfg.primary_uuid, tidy, &|_| false)?
+            .into_iter()
+            .map(|(_, id)| id)
+            .collect();
+    if all && let Some(id) = public::enqueue_user_models(&store, cfg, tidy)? {
+        jobs.push(id);
+    }
+    Ok(jobs)
 }
 
 /// Queues one run of a saved copy rule, ahead of its schedule.

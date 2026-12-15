@@ -246,6 +246,9 @@ fn job_label(j: &queue::Job) -> String {
                 "starting".to_string()
             },
         ),
+        JobKind::Set { set } if set == crate::config::USER_MODELS => {
+            ("Models you added".to_string(), public())
+        }
         JobKind::Set { set } => (format!("Public {set}"), public()),
         JobKind::Mirror { set, source } => (format!("Public {set}/{source}"), public()),
         JobKind::Kit => ("Recovery kit".to_string(), public()),

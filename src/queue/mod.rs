@@ -33,6 +33,9 @@ fn print(jobs: &[Job]) {
     for j in jobs {
         let p = &j.progress;
         let what = match &j.kind {
+            JobKind::Set { set } if set == crate::config::USER_MODELS => {
+                "models you added".to_string()
+            }
             JobKind::Set { set } => format!("set {set}"),
             JobKind::Mirror { set, source } => format!("mirror {set}/{source}"),
             JobKind::Copy { target, .. } => format!("copy -> {}", target.name()),

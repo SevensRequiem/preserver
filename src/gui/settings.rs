@@ -3,7 +3,7 @@
 //! anything they cannot prove; the file is written once, or not at all.
 
 use super::{App, Done};
-use crate::config::{Config, Days, Transport};
+use crate::config::{self, Config, Days, Transport};
 use crate::config_edit::{self, Edit, Place};
 use crate::schedule::{Schedule, parse_clock, show_interval};
 use eframe::egui;
@@ -65,10 +65,21 @@ pub(super) struct WinRow {
     pub days: String,
 }
 
+/// One Hugging Face model as the form shows it. An empty `files` means `*.gguf`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ModelRow {
+    pub repo: String,
+    pub files: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Draft {
     pub owners: Vec<String>,
     pub repos: Vec<String>,
+    pub models: Vec<ModelRow>,
+    /// Typed this visit. Never loaded back out of the token file.
+    pub hf_token: String,
+    pub clear_hf_token: bool,
     pub primary: String,
     pub transport: Transport,
     pub bandwidth: u32,
@@ -83,6 +94,16 @@ impl Draft {
         Self {
             owners: c.owners.clone(),
             repos: c.repos.clone(),
+            models: c
+                .models
+                .iter()
+                .map(|m| ModelRow {
+                    repo: m.repo.clone(),
+                    files: m.assets.join(", "),
+                })
+                .collect(),
+            hf_token: String::new(),
+            clear_hf_token: false,
             primary: c.primary_uuid.to_string(),
             transport: c.transport,
             bandwidth: c.bandwidth_mbit,
@@ -134,6 +155,9 @@ pub(super) fn edits(old: &Draft, new: &Draft) -> Result<Vec<Edit>, String> {
     if old.repos != new.repos {
         let repos = new.repos.iter().map(|o| s(o)).collect();
         out.push(Edit::Set(Place::Top("repos"), Value::Array(repos)));
+    }
+    if let Some(edit) = models(&old.models, &new.models)? {
+        out.push(edit);
     }
     if old.primary != new.primary {
         out.push(Edit::Set(Place::Top("primary_uuid"), s(&new.primary)));
@@ -218,6 +242,62 @@ pub(super) fn edits(old: &Draft, new: &Draft) -> Result<Vec<Edit>, String> {
     Ok(out)
 }
 
+/// The models list, or nothing when the form still says what the file says. A blank row is
+/// not a model. Empty `files` is `*.gguf`.
+fn models(old: &[ModelRow], new: &[ModelRow]) -> Result<Option<Edit>, String> {
+    let norm = |rows: &[ModelRow]| -> Result<Vec<(String, Vec<String>)>, String> {
+        let mut out = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for r in rows {
+            let repo = r.repo.trim();
+            if repo.is_empty() {
+                continue;
+            }
+            if !config::valid_repo(repo) || repo.len() > 200 || !seen.insert(repo.to_string()) {
+                return Err(format!("bad or duplicate model {repo}"));
+            }
+            let files = asset_list(&r.files).map_err(|e| format!("{repo}: {e}"))?;
+            out.push((repo.to_string(), files));
+        }
+        Ok(out)
+    };
+    let before = norm(old)?;
+    let after = norm(new)?;
+    if before == after {
+        return Ok(None);
+    }
+    if after.is_empty() {
+        return Ok(Some(Edit::Unset(Place::Top("models"))));
+    }
+    let mut list = Vec::new();
+    for (repo, files) in after {
+        let mut t = Table::new();
+        t.insert("repo".into(), Value::String(repo));
+        t.insert(
+            "assets".into(),
+            Value::Array(files.into_iter().map(Value::String).collect()),
+        );
+        list.push(Value::Table(t));
+    }
+    Ok(Some(Edit::Set(Place::Top("models"), Value::Array(list))))
+}
+
+fn asset_list(files: &str) -> Result<Vec<String>, String> {
+    let mut parts: Vec<String> = files
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if parts.is_empty() {
+        parts.push("*.gguf".into());
+    }
+    if let Some(a) = parts.iter().find(|a| !config::valid_asset(a)) {
+        return Err(format!("bad file pattern {a}"));
+    }
+    Ok(parts)
+}
+
 fn windows(rows: &[WinRow]) -> Result<Edit, String> {
     if rows.is_empty() {
         return Ok(Edit::Unset(Place::Top("bandwidth_windows")));
@@ -259,6 +339,9 @@ pub(super) struct Form {
     pub loaded: Option<Result<(Draft, Draft), String>>,
     /// The person saw that a new primary leaves the old archive where it is.
     confirm_primary: bool,
+    /// `hf-token` next to config.toml holds a token. The form never shows it.
+    token_saved: bool,
+    token_error: Option<String>,
 }
 
 pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
@@ -266,13 +349,10 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
         return;
     };
     if app.settings.loaded.is_none() {
-        app.settings.loaded = Some(
-            Config::load(&paths.cfg)
-                .map(|c| (Draft::of(&c), Draft::of(&c)))
-                .map_err(|e| format!("{e:#}")),
-        );
-        app.settings.confirm_primary = false;
+        reload(&mut app.settings, &paths.cfg);
     }
+    let token_saved = app.settings.token_saved;
+    let token_error = app.settings.token_error.clone();
     let drives = app.drives.clone();
     let mut save = None;
     let form = &mut app.settings;
@@ -288,7 +368,7 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
         None => return,
     };
 
-    let find = fields(ui, d, old, &drives);
+    let find = fields(ui, d, old, &drives, token_saved, token_error.as_deref());
     bandwidth_windows(ui, d);
     folders(ui, d);
 
@@ -299,15 +379,32 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
             "Backups go to the new drive from now on; the old archive stays where it is",
         );
     }
+    let mut edit_err = None;
     let changes = edits(old, d).unwrap_or_else(|e| {
-        ui.colored_label(ui.visuals().error_fg_color, e);
+        edit_err = Some(e);
         Vec::new()
     });
-    let ready = !changes.is_empty() && (d.primary == old.primary || form.confirm_primary);
+    if let Some(e) = &edit_err {
+        ui.colored_label(ui.visuals().error_fg_color, e);
+    }
+    let typed = d.hf_token.trim().to_string();
+    let token_bad = !typed.is_empty() && !config::valid_hf_token(&typed);
+    if token_bad {
+        ui.colored_label(
+            ui.visuals().error_fg_color,
+            "A Hugging Face token starts with hf_ and is 20 to 200 letters, digits, _ or -.",
+        );
+    }
+    let token_change = !typed.is_empty() || (token_saved && d.clear_hf_token);
+    let ready = edit_err.is_none()
+        && !token_bad
+        && (!changes.is_empty() || token_change)
+        && (d.primary == old.primary || form.confirm_primary);
     let old = old.clone();
+    let clear_token = typed.is_empty() && d.clear_hf_token;
     ui.horizontal(|ui| {
         if ui.add_enabled(ready, egui::Button::new("Save")).clicked() {
-            save = Some((changes, old));
+            save = Some((changes, old, typed, clear_token));
         }
         if ui.button("Revert").clicked() {
             form.loaded = None;
@@ -316,29 +413,180 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
     if find {
         app.find_drives();
     }
-    if let Some((changes, old)) = save {
-        app.spawn(move |paths| {
-            // Another writer (the tray's transport menu, an editor) may have changed the file
-            // since this page loaded it; saving over that would revert their change.
-            let loaded = |now: &Config| {
-                anyhow::ensure!(
-                    Draft::of(now) == old,
-                    "config.toml changed since this page was loaded; press Revert"
-                );
-                Ok(())
-            };
-            Done::Saved(
-                config_edit::save(&paths, &changes, loaded)
-                    .map(|()| "saved config.toml".to_string())
-                    .map_err(|e| format!("{e:#}")),
-            )
-        });
+    if let Some((changes, old, token, clear_token)) = save {
+        app.spawn(move |paths| Done::Saved(persist(&paths, &changes, &old, &token, clear_token)));
     }
 }
 
-fn fields(ui: &mut egui::Ui, d: &mut Draft, old: &Draft, drives: &[(String, String)]) -> bool {
+fn reload(form: &mut Form, dir: &std::path::Path) {
+    match config::hf_token(dir) {
+        Ok(t) => {
+            form.token_saved = t.is_some();
+            form.token_error = None;
+        }
+        Err(e) => {
+            form.token_saved = false;
+            form.token_error = Some(format!("{e:#}"));
+        }
+    }
+    form.loaded = Some(
+        Config::load(dir)
+            .map(|c| (Draft::of(&c), Draft::of(&c)))
+            .map_err(|e| format!("{e:#}")),
+    );
+    form.confirm_primary = false;
+}
+
+/// Writes the token first, then the edits, so a failed config write can be retried without
+/// asking for the token again. A token-only save leaves config.toml alone. The check that
+/// the file still matches the form runs only when config.toml is rewritten.
+fn persist(
+    paths: &crate::paths::Paths,
+    changes: &[Edit],
+    old: &Draft,
+    token: &str,
+    clear_token: bool,
+) -> Result<String, String> {
+    if !token.is_empty() {
+        config::save_hf_token(&paths.cfg, Some(token)).map_err(|e| format!("{e:#}"))?;
+    } else if clear_token {
+        config::save_hf_token(&paths.cfg, None).map_err(|e| format!("{e:#}"))?;
+    }
+    if !changes.is_empty() {
+        let old = old.clone();
+        config_edit::save(paths, changes, |now| {
+            anyhow::ensure!(
+                Draft::of(now) == old,
+                "config.toml changed since this page was loaded; press Revert"
+            );
+            Ok(())
+        })
+        .map_err(|e| format!("{e:#}"))?;
+    }
+    Ok(match (changes.is_empty(), token.is_empty(), clear_token) {
+        (true, false, _) => "saved the Hugging Face token".to_string(),
+        (true, true, true) => "removed the Hugging Face token".to_string(),
+        (false, false, _) => "saved settings and the Hugging Face token".to_string(),
+        (false, true, true) => "saved settings and removed the Hugging Face token".to_string(),
+        _ => "saved config.toml".to_string(),
+    })
+}
+
+/// The rows a person uses to add something: repos, models, and the optional token.
+fn added(ui: &mut egui::Ui, d: &mut Draft, token_saved: bool, token_error: Option<&str>) {
+    ui.label("GitHub repos");
+    repo_rows(ui, d);
+    ui.end_row();
+    ui.label("Hugging Face models");
+    model_rows(ui, d);
+    ui.end_row();
+    ui.label("Hugging Face token");
+    token_row(ui, d, token_saved, token_error);
+    ui.end_row();
+}
+
+fn repo_rows(ui: &mut egui::Ui, d: &mut Draft) {
+    ui.vertical(|ui| {
+        let mut drop = None;
+        for (i, o) in d.repos.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.text_edit_singleline(o);
+                if ui.small_button("Remove").clicked() {
+                    drop = Some(i);
+                }
+            });
+        }
+        if let Some(i) = drop {
+            d.repos.remove(i);
+        }
+        if ui.small_button("Add repo").clicked() {
+            d.repos.push(String::new());
+        }
+        ui.label(
+            egui::RichText::new("owner/name, backed up with the owners below.")
+                .small()
+                .weak(),
+        );
+    });
+}
+
+fn model_rows(ui: &mut egui::Ui, d: &mut Draft) {
+    ui.vertical(|ui| {
+        let mut drop = None;
+        for (i, m) in d.models.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut m.repo)
+                        .hint_text("org/name")
+                        .desired_width(200.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut m.files)
+                        .hint_text("*.gguf")
+                        .desired_width(140.0),
+                );
+                if ui.small_button("Remove").clicked() {
+                    drop = Some(i);
+                }
+            });
+        }
+        if let Some(i) = drop {
+            d.models.remove(i);
+        }
+        if ui.small_button("Add model").clicked() {
+            d.models.push(ModelRow {
+                repo: String::new(),
+                files: String::new(),
+            });
+        }
+        ui.label(
+            egui::RichText::new(
+                "org/name. The files box defaults to *.gguf. The next public run downloads them.",
+            )
+            .small()
+            .weak(),
+        );
+    });
+}
+
+fn token_row(ui: &mut egui::Ui, d: &mut Draft, token_saved: bool, token_error: Option<&str>) {
+    ui.vertical(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut d.hf_token)
+                .password(true)
+                .hint_text(if token_saved {
+                    "replace the saved token"
+                } else {
+                    "optional"
+                }),
+        );
+        if token_saved {
+            ui.checkbox(&mut d.clear_hf_token, "Remove the saved token");
+        }
+        if let Some(e) = token_error {
+            ui.colored_label(ui.visuals().error_fg_color, e);
+        }
+        ui.label(
+            egui::RichText::new(
+                "Optional. A public model needs none. A gated model needs one. It is stored in a private file on this machine, not in config.toml, and sent only to Hugging Face.",
+            )
+            .small()
+            .weak(),
+        );
+    });
+}
+
+fn fields(
+    ui: &mut egui::Ui,
+    d: &mut Draft,
+    old: &Draft,
+    drives: &[(String, String)],
+    token_saved: bool,
+    token_error: Option<&str>,
+) -> bool {
     let mut find = false;
     egui::Grid::new("settings").num_columns(2).show(ui, |ui| {
+        added(ui, d, token_saved, token_error);
         ui.label("GitHub owners");
         ui.vertical(|ui| {
             let mut drop = None;
@@ -355,26 +603,6 @@ fn fields(ui: &mut egui::Ui, d: &mut Draft, old: &Draft, drives: &[(String, Stri
             }
             if ui.small_button("Add owner").clicked() {
                 d.owners.push(String::new());
-            }
-        });
-        ui.end_row();
-
-        ui.label("Extra GitHub repos");
-        ui.vertical(|ui| {
-            let mut drop = None;
-            for (i, o) in d.repos.iter_mut().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.text_edit_singleline(o);
-                    if ui.small_button("Remove").clicked() {
-                        drop = Some(i);
-                    }
-                });
-            }
-            if let Some(i) = drop {
-                d.repos.remove(i);
-            }
-            if ui.small_button("Add repo").clicked() {
-                d.repos.push(String::new());
             }
         });
         ui.end_row();
@@ -553,6 +781,10 @@ personal = \"24:00:00\"
         let mut new = old.clone();
         new.owners = vec!["a".into(), "c-d".into()];
         new.repos = vec!["a/notes".into()];
+        new.models = vec![ModelRow {
+            repo: "org/Model".into(),
+            files: "*.gguf, *.bin".into(),
+        }];
         new.primary = "ABCD-1234".into();
         new.transport = Transport::Https;
         new.bandwidth = 0;
@@ -647,6 +879,36 @@ personal = \"24:00:00\"
             };
             assert!(edits(&old, &new).is_err(), "{when:?} {text}");
         }
+    }
+
+    #[test]
+    fn models_round_trip_and_a_blank_row_is_not_a_change() {
+        let old = Draft::of(&Config::parse(TEXT).unwrap());
+        let mut blank = old.clone();
+        blank.models.push(ModelRow {
+            repo: String::new(),
+            files: String::new(),
+        });
+        assert_eq!(edits(&old, &blank), Ok(Vec::new()));
+
+        let mut added = old.clone();
+        added.models.push(ModelRow {
+            repo: "org/m".into(),
+            files: String::new(),
+        });
+        let text = apply_all(TEXT, &edits(&old, &added).unwrap());
+        let got = Draft::of(&Config::parse(&text).unwrap());
+        assert_eq!(got.models[0].files, "*.gguf");
+        assert_eq!(
+            edits(&got, &old),
+            Ok(vec![Edit::Unset(Place::Top("models"))])
+        );
+        let mut bad = old.clone();
+        bad.models.push(ModelRow {
+            repo: "not a repo".into(),
+            files: String::new(),
+        });
+        assert!(edits(&old, &bad).is_err());
     }
 
     #[test]

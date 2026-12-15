@@ -6,7 +6,7 @@ pub(crate) mod index;
 pub(crate) mod versioned;
 
 use crate::catalog::{Catalog, Kind, Set, Source};
-use crate::config::{Config, DriveId};
+use crate::config::{Config, DriveId, USER_MODELS};
 use crate::git::http::Remote;
 use crate::git::mirror::{Trust, Via, refs_state, update};
 use crate::keys;
@@ -345,7 +345,14 @@ impl Public<'_> {
             }
             kind => Self::versioned_dir(kind, root).context("not a public job")?,
         };
-        let set = if job.kind == JobKind::Kit {
+        // Models added on the Settings page are not a catalog set. The owned set has to
+        // live for the rest of this plan.
+        let added = (name == USER_MODELS)
+            .then(|| Config::load(&self.paths.cfg).map(|c| c.models_set()))
+            .transpose()?;
+        let set = if let Some(set) = added.as_ref() {
+            set
+        } else if job.kind == JobKind::Kit {
             self.cat.kit.as_ref().context("the catalog has no [kit]")?
         } else {
             self.cat
@@ -1076,12 +1083,43 @@ fn report(failed: &[(String, String, bool)]) -> Result<()> {
     bail!(text(&failed.iter().collect::<Vec<_>>()))
 }
 
-fn downloader(cfg: &Config) -> Downloader {
+fn downloader(cfg: &Config, cfg_dir: &Path) -> Downloader {
+    let token = crate::config::hf_token(cfg_dir).unwrap_or_else(|e| {
+        tracing::warn!("Hugging Face token: {e:#}");
+        None
+    });
     Downloader::new(
         client::agent(client::os_roots()),
         Arc::new(Throttle::from_mbit(cfg.bandwidth_mbit)),
         CHECKPOINT,
     )
+    .with_hf_token(token)
+}
+
+/// Queues the models added in Settings, after the catalog sets. A paused job stays paused.
+/// Nothing is queued when no model is configured.
+pub(crate) fn enqueue_user_models(
+    store: &Store,
+    cfg: &Config,
+    tidy: bool,
+) -> Result<Option<String>> {
+    if cfg.models.is_empty() {
+        return Ok(None);
+    }
+    let paused = store.jobs()?.iter().any(|j| {
+        j.state == JobState::Paused && matches!(&j.kind, JobKind::Set { set } if set == USER_MODELS)
+    });
+    if paused {
+        return Ok(None);
+    }
+    Ok(Some(store.enqueue(
+        &JobKind::Set {
+            set: USER_MODELS.to_string(),
+        },
+        &cfg.primary_uuid,
+        u32::MAX,
+        tidy,
+    )?))
 }
 
 /// Keeps the shared bucket at the rate `config.toml` gives for the time of day. The file is
@@ -1183,7 +1221,7 @@ pub(crate) fn queue_run(paths: &Paths, cfg: &Config) -> Result<()> {
         return Ok(());
     };
     let cat = Catalog::embedded()?;
-    let dl = downloader(cfg);
+    let dl = downloader(cfg, &paths.cfg);
     work(
         &public(&cat, paths, cfg, &dl),
         &Store::new(paths.queue.clone()),
@@ -1205,7 +1243,7 @@ pub(crate) fn daemon_pass(paths: &Paths, pass: Pass) -> Result<()> {
     }
     let cfg = Config::load(&paths.cfg)?;
     let cat = Catalog::embedded()?;
-    let dl = downloader(&cfg);
+    let dl = downloader(&cfg, &paths.cfg);
     let start = Timestamp::now();
     // Same lock order as run(): queue, then public.
     status::job(&mut paths.clone(), "public", |paths| {
@@ -1335,12 +1373,18 @@ pub(crate) fn run(
         if let Err(e) = &mounted {
             println!("note: {e:#}, so budgets are unchecked");
         }
-        let dl = downloader(cfg);
+        let dl = downloader(cfg, &paths.cfg);
         let p = public(&cat, paths, cfg, &dl);
         let root = mounted.is_ok().then_some(paths.mnt.as_path());
         let mut out = std::io::stdout().lock();
         for set in sets {
             p.dry_run(set, root, &mut out)?;
+        }
+        if names.is_empty() {
+            let added = cfg.models_set();
+            if !added.sources.is_empty() {
+                p.dry_run(&added, root, &mut out)?;
+            }
         }
         return Ok(());
     }
@@ -1353,6 +1397,9 @@ pub(crate) fn run(
             .collect();
         if names.is_empty() {
             ids.push(enqueue_kit(&store, &cfg.primary_uuid, tidy)?);
+            if let Some(id) = enqueue_user_models(&store, cfg, tidy)? {
+                ids.push(id);
+            }
         }
         if recheck {
             // A retry too, so a job running now runs again when it stops, rechecking.
@@ -1379,7 +1426,7 @@ fn foreground_work(
     store: &Store,
     ids: &[String],
 ) -> Result<()> {
-    let dl = downloader(cfg);
+    let dl = downloader(cfg, &paths.cfg);
     status::job(paths, "public", |paths| {
         work(&public(cat, paths, cfg, &dl), store, &dl, Pass::FRESH)?;
         let mut failed = Vec::new();
@@ -1410,7 +1457,7 @@ pub(crate) fn run_kit(paths: &mut Paths, cfg: &Config, dry: bool, foreground: bo
         if let Err(e) = &mounted {
             println!("note: {e:#}, so the budget is unchecked");
         }
-        let dl = downloader(cfg);
+        let dl = downloader(cfg, &paths.cfg);
         let p = public(&cat, paths, cfg, &dl);
         let root = mounted.is_ok().then_some(paths.mnt.as_path());
         let mut out = std::io::stdout().lock();
