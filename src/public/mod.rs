@@ -175,7 +175,13 @@ impl Public<'_> {
         if stage.is_dir() {
             versioned::regular_files(&stage, "", &mut staged)?;
         }
-        let held: u64 = staged.iter().map(|(_, len)| len).sum();
+        // A pruned version is no part of the set to come, and deleting it may free nothing:
+        // the kept versions link its files.
+        let held: u64 = staged
+            .iter()
+            .filter(|(rel, _)| !rel.starts_with(versioned::PRUNED))
+            .map(|(_, len)| len)
+            .sum();
         let need = estimate.saturating_sub(held);
         if need > left {
             bail!(
@@ -369,6 +375,9 @@ impl Public<'_> {
         // staging cleanup and the downloads out of the set.
         let dir = base.join(name);
         versioned::plain_dirs(&[&root.join("preserver"), &base, &dir, &dir.join(".staging")])?;
+        // Before the budget: where files are copies, what a crash left of a prune takes room
+        // that could refuse the set run after run.
+        versioned::clear_pruned(&dir);
         let allowed = match self.budget(set, &dir, root) {
             Ok(n) => n,
             Err(e) => {

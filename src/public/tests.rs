@@ -1165,6 +1165,32 @@ fn the_set_budget_leaves_out_in_place_estimates() {
 }
 
 #[test]
+fn a_pruned_version_left_behind_does_not_count_as_staged() {
+    let env = Env::new();
+    env.routes(&[("d/a.bin", b"x")]);
+    let mut cat = catalog(2, vec![env.fixed("src", "d/a.bin")]);
+    // 50 kB over what is free above the reserve; the leftover holds 100 KiB.
+    cat.sets[0].sources[0].est = 800.000_05;
+    let space = (900 * GB, 1000 * GB);
+    let left = env.set_dir().join(".staging/pruned-2026-01-01");
+    std::fs::create_dir_all(left.join("src")).unwrap();
+    std::fs::write(left.join("src/a.bin"), vec![0; 100 << 10]).unwrap();
+    let mut out = Vec::new();
+    env.with(&cat, space, |p| {
+        p.dry_run(&cat.sets[0], Some(&env.paths.mnt), &mut out)
+            .unwrap();
+    });
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("   would skip: budget: "), "{out}");
+    assert!(left.is_dir(), "a dry run deletes nothing");
+
+    // A refused run still gives its room back, or the set could be refused for good.
+    env.sync_with(&cat, space);
+    assert_eq!(env.status()["state"].as_str(), Some("skipped"));
+    assert!(!left.exists());
+}
+
+#[test]
 fn an_orphan_mirror_job_is_canceled() {
     let env = Env::new();
     let drive: DriveId = "0123-ABCD".parse().unwrap();

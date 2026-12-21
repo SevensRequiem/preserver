@@ -811,29 +811,43 @@ impl Staged {
     }
 }
 
-/// Deletes the versions `old` of the set in `dir`. Each is renamed into `.staging/` first and
-/// the renames are flushed, so a half-deleted version is never visible; what a crash leaves
-/// there goes with the next stage.
+/// What a version on its way out is called in `.staging/`; a stage has a hex name.
+pub(crate) const PRUNED: &str = "pruned-";
+
+/// Deletes the versions `old` of the set in `dir`. Each is renamed into `.staging/` first, so
+/// a half-deleted version is never visible.
 fn prune(dir: &Path, old: &[String]) {
     let staging = dir.join(".staging");
-    let failed = |v: &str, e: io::Error| tracing::warn!("prune {}: {e}", dir.join(v).display());
-    let mut gone = Vec::new();
     for v in old {
-        let to = staging.join(format!("pruned-{v}"));
-        match std::fs::rename(dir.join(v), &to) {
-            Ok(()) => gone.push((v, to)),
-            Err(e) => failed(v, e),
+        if let Err(e) = std::fs::rename(dir.join(v), staging.join(format!("{PRUNED}{v}"))) {
+            tracing::warn!("prune {}: {e}", dir.join(v).display());
         }
     }
+    clear_pruned(dir);
+}
+
+/// Deletes the pruned versions in `.staging/`, those an earlier run left there too, once the
+/// renames that took them out of sight are flushed. `.staging` has been checked to be a plain
+/// directory.
+pub(crate) fn clear_pruned(dir: &Path) {
+    let staging = dir.join(".staging");
+    let gone: Vec<PathBuf> = std::fs::read_dir(&staging)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(PRUNED))
+        .map(|e| e.path())
+        .collect();
     if gone.is_empty() {
         return;
     }
-    if let Err(e) = platform::sync_paths(dir, &[dir.to_path_buf(), staging.clone()]) {
-        return failed("", e);
+    let failed = |p: &Path, e: io::Error| tracing::warn!("prune {}: {e}", p.display());
+    if let Err(e) = platform::sync_paths(dir, &[dir.to_path_buf(), staging]) {
+        return failed(dir, e);
     }
-    for (v, to) in gone {
-        if let Err(e) = std::fs::remove_dir_all(&to) {
-            failed(v, e);
+    for p in gone {
+        if let Err(e) = std::fs::remove_dir_all(&p) {
+            failed(&p, e);
         }
     }
 }
