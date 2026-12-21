@@ -480,6 +480,96 @@ fn keep_prunes_and_unchanged_files_are_hard_links() {
     assert!(env.notes.lock().unwrap().is_empty());
 }
 
+/// The names of `dir`'s files whose bytes are not what its SHA256SUMS says.
+fn off_sums(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("SHA256SUMS"))
+        .unwrap()
+        .lines()
+        .map(|l| l.split_once("  ").unwrap())
+        .filter(|(h, rel)| *h != hex(&Sha256::digest(std::fs::read(dir.join(rel)).unwrap())))
+        .map(|(_, rel)| rel.to_string())
+        .collect()
+}
+
+#[test]
+fn a_rotted_side_file_keeps_its_old_line_in_a_new_version() {
+    let env = Env::new();
+    let cat = catalog(
+        1,
+        vec![
+            env.signed("same", "d/a.bin"),
+            env.fixed("moving", "d/b.bin"),
+        ],
+    );
+    let data = b"payload".to_vec();
+    let sig = env.key.sign(&data);
+    let serve = |b: &[u8]| {
+        env.routes(&[("d/a.bin", &data), ("d/a.bin.sig", &sig), ("d/b.bin", b)]);
+        let _ = std::fs::remove_file(&env.paths.tofu);
+    };
+    serve(b"1");
+    assert_eq!(env.sync(&cat).state, JobState::Done);
+    let newest = || env.set_dir().join(&version_dirs(&env.set_dir())[0]);
+    assert_eq!(off_sums(&newest()), Vec::<String>::new());
+    let mut rotted = sig.clone();
+    rotted[5] ^= 1;
+    std::fs::write(newest().join("same/a.bin.sig"), &rotted).unwrap();
+    // What a crash between the renames and the deletes of a prune leaves.
+    let staging = env.set_dir().join(".staging");
+    std::fs::create_dir_all(staging.join("pruned-2026-01-01/s")).unwrap();
+    std::fs::write(staging.join("pruned-2026-01-01/s/x"), b"old").unwrap();
+
+    serve(b"2");
+    assert_eq!(env.sync(&cat).state, JobState::Done);
+    let new = newest();
+    assert_eq!(std::fs::read(new.join("moving/b.bin")).unwrap(), b"2");
+    assert_eq!(off_sums(&new), ["same/a.bin.sig"]);
+    assert_eq!(version_dirs(&env.set_dir()).len(), 1);
+    assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+}
+
+#[test]
+fn a_side_file_fetched_by_an_earlier_attempt_gets_its_own_line() {
+    let env = Env::new();
+    let cat = catalog(
+        2,
+        vec![env.signed("same", "d/a.bin"), env.signed("bad", "d/b.bin")],
+    );
+    let data = b"payload".to_vec();
+    let sig = env.key.sign(&data);
+    let serve = |b: &[u8], b_sig: &[u8]| {
+        env.routes(&[
+            ("d/a.bin", &data),
+            ("d/a.bin.sig", &sig),
+            ("d/b.bin", b),
+            ("d/b.bin.sig", b_sig),
+        ]);
+        env.sync(&cat).state
+    };
+    assert_eq!(serve(b"1", &env.key.sign(b"1")), JobState::Done);
+    let first = env.set_dir().join(&version_dirs(&env.set_dir())[0]);
+    std::fs::write(first.join("same/a.bin.sig"), b"rot").unwrap();
+    // The new version waits for `bad`, its stage holding the rotted signature.
+    assert_eq!(serve(b"2", &env.key.sign(b"other")), JobState::Failed);
+    let stage = std::fs::read_dir(env.set_dir().join(".staging"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let staged = stage.join("same/a.bin.sig");
+    assert_eq!(std::fs::read(&staged).unwrap(), b"rot");
+    std::fs::remove_file(&staged).unwrap();
+    std::fs::write(&staged, &sig).unwrap();
+
+    assert_eq!(serve(b"2", &env.key.sign(b"2")), JobState::Done);
+    let versions = version_dirs(&env.set_dir());
+    assert_eq!(versions.len(), 2, "{versions:?}");
+    let new = env.set_dir().join(&versions[0]);
+    assert_eq!(off_sums(&new), Vec::<String>::new());
+    assert_eq!(off_sums(&first), ["same/a.bin.sig"]);
+}
+
 #[test]
 fn versions_sort_by_day_then_publish_of_the_day() {
     let tmp = TempDir::new();

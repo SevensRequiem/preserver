@@ -11,7 +11,7 @@ use crate::mirror::generation::valid_path;
 use crate::net::download::{Expect, Fetch, part_expect};
 use crate::platform;
 use crate::queue::bad;
-use crate::resolve::{HF_BASE, Item, hex};
+use crate::resolve::{HF_BASE, Item, hex, url_base};
 use crate::verify::{SIDE_LIMIT, Verifier, side};
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// One file of a set version. The layout of a version's `SET.toml`.
@@ -258,6 +258,8 @@ pub(crate) struct Staged {
     stage: PathBuf,
     plan: String,
     slots: Vec<Slot>,
+    /// The previous version's sha256 of each side file whose bytes came from it.
+    side_sums: HashMap<String, String>,
 }
 
 pub(crate) enum Prepared {
@@ -266,7 +268,8 @@ pub(crate) enum Prepared {
     Staged(Box<Staged>, Vec<Fetch>),
 }
 
-/// Deletes the stages of older plans; `stage_root` has been checked to be a plain directory.
+/// Deletes the stages of older plans and pruned versions a crash left; `stage_root` has been
+/// checked to be a plain directory.
 pub(crate) fn clear_other_stages(stage_root: &Path, keep: &str) {
     for e in std::fs::read_dir(stage_root)
         .into_iter()
@@ -356,6 +359,12 @@ fn old_partials(stage_root: &Path, keep: &str) -> HashMap<String, (PathBuf, Path
     out
 }
 
+/// `verify::side` for a path relative to a version.
+fn side_rel(rel: &str, url: &str) -> String {
+    let dir = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
+    format!("{dir}/{}", url_base(url))
+}
+
 /// Sets up the staging directory for the resolved set: links what the previous version
 /// already has and lists the downloads for the rest, signatures and sums files included.
 /// A file another visible version holds under the same published sha256 becomes the fetch's
@@ -441,9 +450,7 @@ pub(crate) fn prepare(
                 .filter(|_| link_or_copy(&prior_main, &dst))
                 .map(|(p, sum)| (p.verify.clone(), sum.clone()));
             if carried.is_some() {
-                for url in &sides {
-                    side_links.push((side(&prior_main, url), side(&dst, url)));
-                }
+                side_links.extend(sides.iter().map(|url| side_rel(&rel, url)));
             } else {
                 let fetch_main = !dst.exists();
                 if fetch_main {
@@ -491,6 +498,7 @@ pub(crate) fn prepare(
                             _ => {}
                         }
                     } else if beside.exists() {
+                        side_links.push(side_rel(&rel, url));
                         continue;
                     }
                     fetches.push(Fetch {
@@ -513,9 +521,24 @@ pub(crate) fn prepare(
     }
     // A carried file's signature and sums files come along, unless a changed file shares
     // the path: that one needs the current sums file, not the previous version's.
-    for (from, to) in side_links {
-        if !to.exists() && from.is_file() && !fetches.iter().any(|f| f.dest == to) {
-            link_or_copy(&from, &to);
+    // Its line in SHA256SUMS comes along too: hashed again, a side file that rotted in the
+    // previous version would get a matching line in the new one. One an earlier attempt left
+    // in the stage may be a fresh download, so only the previous version's bytes keep its line.
+    side_links.sort();
+    side_links.dedup();
+    let mut side_sums = HashMap::new();
+    for rel in side_links {
+        let (from, to) = (prior_dir.join(&rel), stage.join(&rel));
+        if have.is_empty() || !from.is_file() || fetches.iter().any(|f| f.dest == to) {
+            continue;
+        }
+        let same = if to.exists() {
+            matches!((sha256_file(&from), sha256_file(&to)), (Ok(a), Ok(b)) if a == b)
+        } else {
+            link_or_copy(&from, &to)
+        };
+        if same && let Some(sum) = prior_sums.get(&rel) {
+            side_sums.insert(rel, sum.clone());
         }
     }
     clear_other_stages(&stage_root, &plan[..16]);
@@ -526,6 +549,7 @@ pub(crate) fn prepare(
         stage,
         plan,
         slots,
+        side_sums,
     };
     Ok(Prepared::Staged(Box::new(staged), fetches))
 }
@@ -685,7 +709,7 @@ impl Staged {
         now: Timestamp,
         refused: &mut Vec<bad::Entry>,
     ) -> Result<String> {
-        let mut known = HashMap::new();
+        let mut known = self.side_sums.clone();
         let mut entries = Vec::new();
         let mut errs = Vec::new();
         for slot in &self.slots {
@@ -781,11 +805,35 @@ impl Staged {
         let others = version_dirs(&self.dir)
             .into_iter()
             .filter(|v| *v != version);
-        for old in others.skip(self.set.keep.saturating_sub(1)) {
-            if let Err(e) = std::fs::remove_dir_all(self.dir.join(&old)) {
-                tracing::warn!("prune {} {old}: {e}", self.set.name);
-            }
-        }
+        let old: Vec<String> = others.skip(self.set.keep.saturating_sub(1)).collect();
+        prune(&self.dir, &old);
         Ok(version)
+    }
+}
+
+/// Deletes the versions `old` of the set in `dir`. Each is renamed into `.staging/` first and
+/// the renames are flushed, so a half-deleted version is never visible; what a crash leaves
+/// there goes with the next stage.
+fn prune(dir: &Path, old: &[String]) {
+    let staging = dir.join(".staging");
+    let failed = |v: &str, e: io::Error| tracing::warn!("prune {}: {e}", dir.join(v).display());
+    let mut gone = Vec::new();
+    for v in old {
+        let to = staging.join(format!("pruned-{v}"));
+        match std::fs::rename(dir.join(v), &to) {
+            Ok(()) => gone.push((v, to)),
+            Err(e) => failed(v, e),
+        }
+    }
+    if gone.is_empty() {
+        return;
+    }
+    if let Err(e) = platform::sync_paths(dir, &[dir.to_path_buf(), staging.clone()]) {
+        return failed("", e);
+    }
+    for (v, to) in gone {
+        if let Err(e) = std::fs::remove_dir_all(&to) {
+            failed(v, e);
+        }
     }
 }
