@@ -11,7 +11,8 @@ owners = ["your-github-user", "your-org"]
 # repos = ["your-github-user/notes"]
 
 # Hugging Face models. Add them on the Settings page; it writes this list on one line, and
-# comments inside the list do not survive that save. `assets` defaults to ["*.gguf"].
+# comments inside the list do not survive that save. `assets` defaults to ["*.gguf"];
+# a pattern holds no comma (write * for one in a name).
 # A token, if you set one in Settings, is the owner-only file hf-token beside this file,
 # never a line here. Public models need no token.
 # models = [{ repo = "org/name", assets = ["*.gguf"] }]

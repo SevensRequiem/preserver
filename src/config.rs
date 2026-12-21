@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use jiff::civil::{DateTime, Time, Weekday};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
@@ -228,6 +228,20 @@ fn valid_owner(s: &str) -> bool {
 /// The public set the models in `config.toml` become. Not a catalog set.
 pub(crate) const USER_MODELS: &str = "user-models";
 
+/// The `user-models` set of these sources.
+pub(crate) fn user_models(sources: Vec<Source>) -> Set {
+    Set {
+        name: USER_MODELS.into(),
+        title: "Models you added".into(),
+        usage: String::new(),
+        priority: u32::MAX,
+        estimate: 0.0,
+        keep: 2,
+        sources,
+        variants: Vec::new(),
+    }
+}
+
 /// The owner-only file next to `config.toml`. Never the config file itself.
 pub(crate) const HF_TOKEN_FILE: &str = "hf-token";
 
@@ -272,12 +286,14 @@ fn valid_origin(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// A glob matched against a Hugging Face path. No traversal and no controls.
+/// A glob matched against a Hugging Face path. No traversal and no controls, and nothing the
+/// Settings page's comma-separated list would change: no comma, no space at either end.
 pub(crate) fn valid_asset(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 256
         && !s.contains("..")
-        && !s.contains('\\')
+        && !s.contains(['\\', ','])
+        && s.trim() == s
         && s.bytes().all(|b| (32..=126).contains(&b))
 }
 
@@ -306,16 +322,7 @@ impl Config {
     /// The versioned set the Settings models become. Its size is unknown until Hugging Face
     /// lists the files, so the estimate is 0 and a full drive fails the download itself.
     pub(crate) fn models_set(&self) -> Set {
-        Set {
-            name: USER_MODELS.into(),
-            title: "Models you added".into(),
-            usage: String::new(),
-            priority: u32::MAX,
-            estimate: 0.0,
-            keep: 2,
-            sources: self.models.iter().map(HfModel::source).collect(),
-            variants: Vec::new(),
-        }
+        user_models(self.models.iter().map(HfModel::source).collect())
     }
 
     /// The limit in Mbit/s at a local time, 0 for none.
@@ -360,7 +367,10 @@ impl Config {
                 m.assets.push("*.gguf".into());
             }
             if let Some(a) = m.assets.iter().find(|a| !valid_asset(a)) {
-                bail!("bad file pattern {a:?} for model {}", m.repo);
+                bail!(
+                    "bad file pattern {a:?} for model {} (one pattern per entry, * for a comma in a name)",
+                    m.repo
+                );
             }
         }
         let mut seen = HashSet::new();
@@ -424,11 +434,9 @@ pub(crate) fn save_hf_token(dir: &Path, token: Option<&str>) -> Result<()> {
     if !valid_hf_token(token) {
         bail!("a Hugging Face token starts with hf_ and is 20 to 200 letters, digits, _ or -");
     }
-    let mut f = platform::private_file(&path).context("write the Hugging Face token")?;
-    f.write_all(token.as_bytes())?;
-    f.write_all(b"\n")?;
-    f.sync_all()?;
-    Ok(())
+    // A new file renamed over the old one: an old file's mode never carries over.
+    platform::write_private(&path, format!("{token}\n").as_bytes())
+        .context("write the Hugging Face token")
 }
 
 /// Returns the config text with the top-level `transport` set and every other byte as it was.
@@ -564,6 +572,8 @@ mod tests {
         let cat = crate::catalog::Catalog::embedded().unwrap();
         assert!(cat.sets.iter().all(|s| s.name != USER_MODELS));
         for bad in [
+            "{repo=\"a/c\", assets=[\"a,b.gguf\"]}",
+            "{repo=\"a/c\", assets=[\" a.gguf\"]}",
             "{repo=\"notes\"}",
             "{repo=\"a/b\", assets=[\"../x\"]}",
             "{repo=\"a/b\", assets=[\"*\n\"]}",
@@ -587,6 +597,23 @@ mod tests {
         assert!(save_hf_token(dir, Some("not-a-token")).is_err());
         std::fs::write(dir.join(HF_TOKEN_FILE), "hello\n").unwrap();
         assert!(hf_token(dir).unwrap_err().to_string().contains("hf_"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_saved_token_never_keeps_an_old_files_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new();
+        let file = tmp.path().join(HF_TOKEN_FILE);
+        std::fs::write(&file, "hf_oldoldoldoldoldoldold\n").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_hf_token(tmp.path(), Some("hf_abcdefghijklmnopqr")).unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            hf_token(tmp.path()).unwrap().as_deref(),
+            Some("hf_abcdefghijklmnopqr")
+        );
     }
 
     #[test]
