@@ -704,17 +704,12 @@ mod tests {
             "gnu-latest",
             "geofabrik-na",
             "stage0-posix",
+            "builder-hex0",
             "live-bootstrap",
         ] {
             assert!(find(src).on(), "{src}");
         }
-        for src in [
-            "alpine",
-            "debian",
-            "debian-security",
-            "python",
-            "builder-hex0",
-        ] {
+        for src in ["alpine", "debian", "debian-security", "python"] {
             assert!(!find(src).on(), "{src}");
         }
         for src in c
