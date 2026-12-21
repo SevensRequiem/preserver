@@ -77,7 +77,6 @@ struct Summary {
 
 struct Entry {
     at: Pos,
-    /// Empty when the file only has to be there and readable.
     expect: String,
 }
 
@@ -253,11 +252,13 @@ impl Run<'_> {
         };
         bad.size = Some(data.len() as u64);
         let sha256 = hex(&Sha256::digest(&data));
-        // `parse_sums` leaves out a line cut short; published sums end in a newline.
+        // `parse_sums` leaves out a line cut short; published sums end in a newline. A
+        // version's end in SET.toml's line, so a list without it lost its tail.
         let lines = String::from_utf8(data)
             .ok()
             .filter(|t| t.ends_with('\n'))
-            .and_then(|t| kit::parse_sums(&t));
+            .and_then(|t| kit::parse_sums(&t))
+            .filter(|l| unit == KIT || l.contains_key("SET.toml"));
         // Only a SET.toml these very sums vouch for can say they are from another publish.
         let key = lines
             .as_ref()
@@ -278,7 +279,7 @@ impl Run<'_> {
             return Err(bad);
         }
         lines.map(|l| (l, record)).ok_or_else(|| {
-            bad.found = "not a list of checksums".into();
+            bad.found = "not a whole list of checksums".into();
             bad
         })
     }
@@ -329,7 +330,7 @@ impl Run<'_> {
                 continue;
             }
             let read = self.sums(st, unit, &v).or_else(|_| self.sums(st, unit, &v));
-            let mut lines = match read {
+            let lines = match read {
                 Ok((lines, record)) => {
                     if unit != KIT {
                         l.records.push((format!("{unit}/{v}"), record));
@@ -346,9 +347,6 @@ impl Run<'_> {
                     continue;
                 }
             };
-            if unit != KIT {
-                lines.entry("SET.toml".into()).or_default();
-            }
             entries.extend(lines.into_iter().map(|(rel, expect)| Entry {
                 at: at(unit, &v, &rel),
                 expect,
@@ -435,7 +433,7 @@ impl Run<'_> {
             }
             sum
         };
-        if e.expect.is_empty() || sum == e.expect {
+        if sum == e.expect {
             return Ok(None);
         }
         bad(Kind::Mismatch, Some(len), sum)

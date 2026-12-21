@@ -157,8 +157,8 @@ fn a_missing_file_a_missing_record_and_a_pruned_version() {
     std::fs::remove_file(fx.path("public/demo/2026-12-08-2/SET.toml")).unwrap();
     let set_toml = one("public/demo/2026-12-08-2/SET.toml", Kind::Record);
     assert_eq!(fx.found(), set_toml);
-    // Also when the sums do not list it.
-    fx.tree("public/other/2026-12-01", &[("s/a.bin", &b"a"[..])]);
+    fx.version("public/other", V1, &[("s/a.bin", b"a")]);
+    std::fs::remove_file(fx.path("public/other/2026-12-01/SET.toml")).unwrap();
     let mut both = set_toml;
     both.push(("public/other/2026-12-01/SET.toml".into(), Kind::Record));
     assert_eq!(fx.found(), both);
@@ -251,10 +251,18 @@ fn a_sums_file_cut_short_is_a_finding_at_first_sight() {
     fx.version("public/demo", V1, &[("s/a.bin", b"a")]);
     let sums = "public/demo/2026-12-01/SHA256SUMS";
     let text = std::fs::read(fx.path(sums)).unwrap();
-    for bad in [&text[..text.len() - 4], b"", b"zz  s/a.bin\n"] {
+    // The second loses SET.toml's line whole, which leaves a list that parses.
+    let line = text.iter().position(|b| *b == b'\n').unwrap() + 1;
+    for bad in [
+        &text[..text.len() - 4],
+        &text[..line],
+        b"",
+        b"zz  s/a.bin\n",
+    ] {
         std::fs::write(fx.path(sums), bad).unwrap();
         assert_eq!(fx.found(), one(sums, Kind::Record));
         assert!(accept(&fx.file(), &fx.paths.archive(), sums).is_err());
+        assert!(fx.file().load().unwrap().records.is_empty());
     }
 }
 
