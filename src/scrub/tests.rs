@@ -283,6 +283,40 @@ fn a_set_that_is_gone_is_missing_until_accepted_or_unwanted() {
 }
 
 #[test]
+fn nothing_is_accepted_while_a_run_would_put_it_back() {
+    let fx = Fx::new();
+    for s in ["public/demo", "public/other"] {
+        fx.version(s, V1, &[("s/a.bin", b"a")]);
+    }
+    assert_eq!(fx.found(), []);
+    std::fs::remove_dir_all(fx.path("public/demo")).unwrap();
+    assert_eq!(fx.found(), one("public/demo", Kind::Missing));
+
+    // `stop` is first asked in public/other, after the gone set was looked at again.
+    let accepted = RefCell::new(Vec::new());
+    let mut paths = fx.paths.clone();
+    status::job(&mut paths, "verify", |_| {
+        fx.run_with(&|| true, &|| {
+            let res = accept_between_runs(&fx.paths, &fx.file(), "public/demo");
+            accepted.borrow_mut().push(res.map_err(|e| e.to_string()));
+            false
+        })
+        .map(drop)
+    })
+    .unwrap();
+    let accepted = accepted.into_inner();
+    assert_ne!(accepted, [], "it was tried");
+    for res in accepted {
+        let e = res.unwrap_err();
+        assert!(e.contains("in progress"), "{e}");
+    }
+    assert_eq!(
+        kinds(&fx.file().load().unwrap().bad),
+        one("public/demo", Kind::Missing)
+    );
+}
+
+#[test]
 fn a_version_pruned_or_a_drive_pulled_while_reading_is_no_finding() {
     let fx = Fx::new();
     fx.version("public/demo", V1, &[("s/a.bin", b"a"), ("s/b.bin", b"b")]);

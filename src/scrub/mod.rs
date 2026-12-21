@@ -715,6 +715,15 @@ fn accept(file: &StateFile, archive: &Path, path: &str) -> Result<String> {
     })
 }
 
+/// `accept` under the lock a run holds. A run goes on from what it knew when it read the state,
+/// and would put back what is settled meanwhile.
+fn accept_between_runs(paths: &Paths, file: &StateFile, path: &str) -> Result<String> {
+    let Some(_lock) = status::try_lock(&paths.lock_file("verify"))? else {
+        bail!("a verify run is in progress and would undo this; try again when it has ended");
+    };
+    accept(file, &paths.archive(), path)
+}
+
 const NOT_CHECKED: &str = "not checked: kit-extra/, and for now the repo trees, git mirrors and \
                            personal archives\n";
 
@@ -784,7 +793,7 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, list: bool, path: Option<&str
     }
     if let Some(path) = path {
         paths.mount(&cfg.primary_uuid)?;
-        println!("{}", accept(&file, &paths.archive(), path)?);
+        println!("{}", accept_between_runs(paths, &file, path)?);
         return Ok(());
     }
     let cat = Catalog::embedded()?;
