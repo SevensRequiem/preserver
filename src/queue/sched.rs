@@ -696,7 +696,6 @@ impl<'a> Worker<'a> {
                 // Every later batch would meet the same dead host, dropped link or full disk.
                 if outage {
                     log.line("stopping: the host, the link or the disk failed, not single files");
-                    reached_end = false;
                     break JobState::Failed;
                 }
                 // The planner could only trip over what is missing, and its error would hide
@@ -985,8 +984,10 @@ fn stopped(
         } else {
             tally.news = true;
         }
-        let bad = st.held.iter().chain(st.mismatched.iter().map(|(i, _)| i));
-        tally.urls.extend(bad.map(url));
+        // The ledger holds no more than this, and the job file is rewritten every second.
+        let room = bad::CAP.saturating_sub(tally.urls.len());
+        let known = st.held.iter().chain(st.mismatched.iter().map(|(i, _)| i));
+        tally.urls.extend(known.map(url).take(room));
         let mut msg = st.failed.into_iter().take(3).collect::<Vec<_>>().join("; ");
         if n > 3 {
             msg = format!("{msg} (and {} more; preserver queue log {})", n - 3, job.id);
