@@ -739,8 +739,15 @@ mod tests {
         assert!(pat("musl", "").is_match("releases/musl-1.2.5.tar.gz"));
         assert!(!pat("musl", "").is_match("musl-1.2.5.tar.gz.asc"));
 
-        assert!(pat("geofabrik-na", "").is_match("north-america-261101.osm.pbf"));
-        assert!(!pat("geofabrik-na", "").is_match("north-america-latest.osm.pbf"));
+        let geofabrik = pat("geofabrik-na", "");
+        for base in [
+            "",
+            "north-america/",
+            "https://download.geofabrik.de/north-america/",
+        ] {
+            assert!(geofabrik.is_match(&format!("{base}north-america-261201.osm.pbf")));
+            assert!(!geofabrik.is_match(&format!("{base}north-america-latest.osm.pbf")));
+        }
 
         let rfc = pat("rfcs", "");
         for (name, want) in [
@@ -775,6 +782,8 @@ mod tests {
         let gnu_exclude = Regex::new(&find("gnu-latest").exclude).unwrap();
         assert!(gnu_dirs.is_match("coreutils/") && !gnu_exclude.is_match("coreutils/"));
         assert!(gnu_dirs.is_match("gcc/") && gnu_exclude.is_match("gcc/"));
+        // The mirror serves glibc's directory under both names.
+        assert!(gnu_exclude.is_match("libc/") && !gnu_exclude.is_match("glibc/"));
         assert!(!gnu_dirs.is_match("gnu-keyring.gpg"));
     }
 

@@ -67,7 +67,7 @@ license = "n/a"
 name = "debian-cd-key"
 kind = "http"
 resolve = "static"
-urls = ["https://www.debian.org/CD/key-DF9B9C49EAA9298432589D76DA87E80D6294BE9B.asc"]
+urls = ["https://www.debian.org/CD/key-DA87E80D6294BE9B.txt"]
 assets = ["debian-cd-key.asc"]
 stored = "debian-cd"
 signers = ["DF9B9C49EAA9298432589D76DA87E80D6294BE9B"]
@@ -281,7 +281,7 @@ est = 0.05
 name = "rfcs"
 kind = "http"
 resolve = "listing"
-url = "https://www.ietf.org/rfc/"
+url = "https://www.ietf.org/ietf-ftp/rfc/"
 pattern = '^rfc(\d+)\.(txt|xml)$'
 top = 2
 est = 3
@@ -741,7 +741,7 @@ kind = "http"
 resolve = "listing"
 url = "https://mirrors.kernel.org/gnu/"
 dirs = '^[a-z][a-z0-9+_-]*/$'
-exclude = '^(?:gcc|gnu|old-gnu|non-gnu|third-party|video)/$'
+exclude = '^(?:gcc|gnu|libc|old-gnu|non-gnu|third-party|video)/$'
 pattern = '^([A-Za-z][A-Za-z0-9+_-]*)-(\d[\d.]*\d)\.tar\.xz$'
 sig = ".sig"
 keyring = "gnu-keyring"
@@ -795,14 +795,14 @@ license = "GPL-3.0"
 [[set.source]]
 name = "builder-hex0"
 kind = "git"
-url = "https://github.com/ironmeadow/builder-hex0"
+url = "https://github.com/ironmeld/builder-hex0"
 est = 0.01
-license = "MIT"
+license = "Apache-2.0/BSL-1.0"
 
 [[set.source]]
 name = "mes"
 kind = "git"
-url = "https://git.savannah.gnu.org/git/mes.git"
+url = "https://https.git.savannah.gnu.org/git/mes.git"
 est = 0.05
 license = "GPL-3.0"
 
@@ -1015,7 +1015,7 @@ kind = "http"
 resolve = "gh-tags"
 repo = "ggml-org/llama.cpp"
 pattern = '^b\d+$'
-assets = ["llama-*-bin-ubuntu-x64.*", "llama-*-bin-ubuntu-vulkan-x64.*", "llama-*-bin-ubuntu-rocm-*-x64.*"]
+assets = ["llama-*-bin-ubuntu-x64.*", "llama-*-bin-ubuntu-vulkan-x64.*"]
 license = "MIT"
 est = 0.35
 
@@ -1482,7 +1482,7 @@ name = "geofabrik-na"
 kind = "http"
 resolve = "listing"
 url = "https://download.geofabrik.de/north-america.html"
-pattern = '^north-america-(\d{4}01)\.osm\.pbf$'
+pattern = '^(?:https://download\.geofabrik\.de/)?(?:north-america/)?north-america-(\d{4}01)\.osm\.pbf$'
 license = "ODbL"
 est = 18.2
 

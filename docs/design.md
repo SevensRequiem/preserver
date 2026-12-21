@@ -249,7 +249,7 @@ enum RepoFormat { Fedora, Debian, Alpine }    // enum + match: three walkers in 
 
 **Catalog migrations** (a `chore` job):
 - rsync kinds become `kind = "repo"`.
-- `rfcs` (`rsync.rfc-editor.org::rfcs`) becomes https from `www.ietf.org/rfc/` (`catalog.toml`), txt and xml only.
+- `rfcs` (`rsync.rfc-editor.org::rfcs`) becomes https from `www.ietf.org/ietf-ftp/rfc/` (`catalog.toml`), txt and xml only.
 - `gcc` and `gnu-latest` become https `listing` with a two-level resolver.
 
 **Resolvers over HTML pages** (`resolve/href.rs`, `resolve/scrape.rs`):
