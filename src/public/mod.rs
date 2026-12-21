@@ -141,7 +141,7 @@ impl Public<'_> {
     }
 
     /// A Set or Kit job's status name and the directory its version directory sits in.
-    fn versioned_dir<'k>(kind: &'k JobKind, root: &Path) -> Option<(&'k str, PathBuf)> {
+    pub(crate) fn versioned_dir<'k>(kind: &'k JobKind, root: &Path) -> Option<(&'k str, PathBuf)> {
         match kind {
             JobKind::Set { set } => Some((set, Self::public_dir(root))),
             JobKind::Kit => Some(("kit", Self::state_dir(root))),

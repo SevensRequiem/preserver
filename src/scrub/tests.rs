@@ -1,4 +1,6 @@
 use super::*;
+use crate::public::Public;
+use crate::queue::JobKind;
 use crate::testutil::{TempDir, paths};
 use std::cell::{Cell, RefCell};
 
@@ -100,12 +102,18 @@ fn one(path: &str, kind: Kind) -> Vec<(String, Kind)> {
 #[test]
 fn rot_is_found_in_every_kind_of_file_and_a_healed_one_leaves_the_list() {
     let fx = Fx::new();
-    fx.version(
-        "public/demo",
-        V1,
+    // Where the jobs publish, not where verify thinks they do.
+    let publish = |kind: &JobKind, files: &[(&str, &[u8])]| {
+        let (name, base) = Public::versioned_dir(kind, &fx.paths.mnt).unwrap();
+        let unit = base.join(name);
+        let unit = unit.strip_prefix(fx.paths.archive()).unwrap();
+        fx.version(unit.to_str().unwrap(), V1, files);
+    };
+    publish(
+        &JobKind::Set { set: "demo".into() },
         &[("s/a.bin", b"payload"), ("s/a.bin.sig", b"signature")],
     );
-    fx.version(KIT_INPUTS, V1, &[("age/age.tar.gz", b"age")]);
+    publish(&JobKind::Kit, &[("age/age.tar.gz", b"age")]);
     fx.tree(
         KIT,
         &[("README.txt", b"read me"), ("KIT.toml", b"format = 3\n")],
@@ -118,7 +126,7 @@ fn rot_is_found_in_every_kind_of_file_and_a_healed_one_leaves_the_list() {
     for rel in [
         "public/demo/2026-12-01/s/a.bin",
         "public/demo/2026-12-01/s/a.bin.sig",
-        ".state/kit/kit/2026-12-01/age/age.tar.gz",
+        ".state/kit/2026-12-01/age/age.tar.gz",
         "kit/README.txt",
     ] {
         fx.rot(rel);

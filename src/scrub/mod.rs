@@ -28,7 +28,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const KIT: &str = "kit";
-const KIT_INPUTS: &str = ".state/kit/kit";
+const KIT_INPUTS: &str = ".state/kit";
 const SUMS: &str = "SHA256SUMS";
 /// The key of a run by hand among `State::runs`.
 const BY_HAND: &str = "cli";
@@ -607,7 +607,7 @@ fn run(env: &Env) -> Result<Summary> {
         &archive,
         &archive.join("public"),
         &archive.join(".state"),
-        &archive.join(".state/kit"),
+        &archive.join(KIT_INPUTS),
     ])?;
     let file = StateFile::new(env.paths, env.drive);
     let mut st = file.load()?;
