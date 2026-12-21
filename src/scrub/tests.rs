@@ -451,6 +451,62 @@ fn a_unit_that_cannot_be_listed_does_not_block_the_later_ones() {
 
 #[cfg(unix)]
 #[test]
+fn a_damaged_directory_is_a_finding_and_the_rest_is_still_read() {
+    let set_rot = "public/demo/2026-12-01/s/a.bin";
+    for dir in [".state/kit", ".state", "public"] {
+        for link in [false, true] {
+            // A drive already known, and one seen for the first time.
+            for known in [false, true] {
+                let fx = Fx::new();
+                fx.version("public/demo", V1, &[("s/a.bin", b"a")]);
+                fx.version(KIT_INPUTS, V1, &[("age/age.tar.gz", b"age")]);
+                fx.tree(KIT, &[("README.txt", b"read me")]);
+                if known {
+                    assert_eq!(fx.found(), []);
+                }
+                fx.rot(set_rot);
+                fx.rot("kit/README.txt");
+                let aside = fx.paths.mnt.join("aside");
+                std::fs::rename(fx.path(dir), &aside).unwrap();
+                if link {
+                    std::os::unix::fs::symlink(&aside, fx.path(dir)).unwrap();
+                } else {
+                    std::fs::write(fx.path(dir), b"").unwrap();
+                }
+
+                let mut want = vec![("kit/README.txt".to_string(), Kind::Mismatch)];
+                if dir == "public" {
+                    want.push((dir.into(), Kind::Unreadable));
+                    if known {
+                        want.push(("public/demo".into(), Kind::Unreadable));
+                    }
+                } else {
+                    want.insert(0, (KIT_INPUTS.into(), Kind::Unreadable));
+                    want.push((set_rot.into(), Kind::Mismatch));
+                }
+                let case = format!("{dir}, link {link}, known {known}");
+                assert_eq!(fx.found(), want, "{case}");
+                assert_eq!(fx.found(), want, "again: {case}");
+
+                std::fs::remove_file(fx.path(dir)).unwrap();
+                std::fs::rename(&aside, fx.path(dir)).unwrap();
+                fx.rot(set_rot);
+                fx.rot("kit/README.txt");
+                assert_eq!(fx.found(), [], "healed: {case}");
+            }
+        }
+    }
+
+    // The archive itself is another matter: nothing under it can be believed.
+    let fx = Fx::new();
+    let aside = fx.paths.mnt.join("aside");
+    std::fs::rename(fx.paths.archive(), &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, fx.paths.archive()).unwrap();
+    assert!(fx.run_with(&|| true, &|| false).is_err());
+}
+
+#[cfg(unix)]
+#[test]
 fn a_link_is_never_followed() {
     let fx = Fx::new();
     fx.version("public/demo", V1, &[("s/a.bin", b"a")]);

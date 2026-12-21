@@ -12,7 +12,7 @@ use crate::kit;
 use crate::paths::Paths;
 use crate::platform::{self, DriveAt};
 use crate::public::gb;
-use crate::public::versioned::{SetFile, plain_dirs, read_meta, regular_files};
+use crate::public::versioned::{SetFile, read_meta, regular_files};
 use crate::resolve::hex;
 use crate::status;
 use anyhow::{Context, Result, anyhow, bail};
@@ -126,17 +126,36 @@ fn is_version(name: &str) -> bool {
         && (parts[0].len(), parts[1].len(), parts[2].len()) == (4, 2, 2)
 }
 
+/// Whether `dir` exists. Anything but a plain directory there, a link most of all, is an error.
+fn plain_dir(dir: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(m) if m.is_dir() => Ok(true),
+        Ok(_) => Err(io::Error::other(format!(
+            "{} is not a plain directory",
+            dir.display()
+        ))),
+    }
+}
+
 /// The versions of a unit, or `None` when it is gone: its directory, or every version in it
 /// (a prune always leaves one). A version is known by its name alone: one that lost its
 /// SET.toml, or is no directory any more, is damaged, not absent. The kit is its own one
 /// version, without a name.
-fn versions(dir: &Path, unit: &str) -> io::Result<Option<Vec<String>>> {
-    match std::fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-        Ok(m) if !m.is_dir() => return Err(io::Error::other("not a plain directory")),
-        Ok(_) if unit == KIT => return Ok(Some(vec![String::new()])),
-        Ok(_) => {}
+fn versions(archive: &Path, unit: &str) -> io::Result<Option<Vec<String>>> {
+    let dir = archive.join(unit);
+    // `public` or `.state` first: looking at the unit would follow a link there.
+    if let Some((parent, _)) = unit.rsplit_once('/')
+        && !plain_dir(&archive.join(parent))?
+    {
+        return Ok(None);
+    }
+    if !plain_dir(&dir)? {
+        return Ok(None);
+    }
+    if unit == KIT {
+        return Ok(Some(vec![String::new()]));
     }
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir)? {
@@ -152,14 +171,18 @@ fn versions(dir: &Path, unit: &str) -> io::Result<Option<Vec<String>>> {
 /// The units on the drive. A set without versions (repo trees and git mirrors only) is none.
 /// The error is `public/` not being listable to the end.
 fn present(archive: &Path) -> (BTreeSet<String>, Option<io::Error>) {
-    let there = |unit: &str| !matches!(versions(&archive.join(unit), unit), Ok(None));
+    let there = |unit: &str| !matches!(versions(archive, unit), Ok(None));
     let mut out: BTreeSet<String> = [KIT, KIT_INPUTS]
         .into_iter()
         .filter(|u| there(u))
         .map(String::from)
         .collect();
     let mut sets = || -> io::Result<()> {
-        for e in std::fs::read_dir(archive.join("public"))? {
+        let public = archive.join("public");
+        if !plain_dir(&public)? {
+            return Ok(());
+        }
+        for e in std::fs::read_dir(public)? {
             let e = e?;
             if let Ok(name) = e.file_name().into_string()
                 && !name.starts_with('.')
@@ -297,7 +320,7 @@ impl Run<'_> {
             }],
             ..Listing::default()
         };
-        let versions = match versions(&self.archive.join(unit), unit) {
+        let versions = match versions(&self.archive, unit) {
             Ok(Some(v)) => v,
             Ok(None) => {
                 self.halt_if_gone()?;
@@ -601,12 +624,8 @@ fn run(env: &Env) -> Result<Summary> {
         }
         bail!("there is no {}: nothing to verify", archive.display());
     }
-    plain_dirs(&[
-        &archive,
-        &archive.join("public"),
-        &archive.join(".state"),
-        &archive.join(KIT_INPUTS),
-    ])?;
+    // Only this one ends the run: a bad directory below it is a finding (`versions`, `present`).
+    plain_dir(&archive)?;
     let file = StateFile::new(env.paths, env.drive);
     let mut st = file.load()?;
     let round = st.runs.remove(BY_HAND);
