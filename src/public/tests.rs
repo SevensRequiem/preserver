@@ -571,6 +571,64 @@ fn a_side_file_fetched_by_an_earlier_attempt_gets_its_own_line() {
 }
 
 #[test]
+fn a_rotted_page_in_a_resumed_stage_keeps_its_old_line() {
+    let env = Env::new();
+    let book = Source {
+        name: "book".into(),
+        kind: Some(Kind::Http),
+        resolve: Some(Resolve::Crawl),
+        url: env.srv.url("c/index.html"),
+        depth: 1,
+        max_pages: 50,
+        max_bytes: 1 << 20,
+        license: "free".into(),
+        ..Source::default()
+    };
+    let cat = catalog(2, vec![book, env.signed("bad", "d/b.bin")]);
+    let (index, page): (&[u8], &[u8]) = (b"<a href=ch.html>1</a>", b"chapter one");
+    let serve = |b: &[u8], b_sig: &[u8]| {
+        env.routes(&[
+            ("c/index.html", index),
+            ("c/ch.html", page),
+            ("d/b.bin", b),
+            ("d/b.bin.sig", b_sig),
+        ]);
+        env.sync(&cat).state
+    };
+    assert_eq!(serve(b"1", &env.key.sign(b"1")), JobState::Done);
+    let first = env.set_dir().join(&version_dirs(&env.set_dir())[0]);
+    for name in ["book/index.html", "book/ch.html"] {
+        std::fs::write(first.join(name), b"rot").unwrap();
+    }
+    // The new version waits for `bad`, its stage holding both rotted pages.
+    assert_eq!(serve(b"2", &env.key.sign(b"other")), JobState::Failed);
+    let stage = std::fs::read_dir(env.set_dir().join(".staging"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::read(stage.join("book/index.html")).unwrap(),
+        b"rot"
+    );
+    // One an earlier attempt downloaded is not the previous version's.
+    let staged = stage.join("book/ch.html");
+    std::fs::remove_file(&staged).unwrap();
+    std::fs::write(&staged, page).unwrap();
+
+    assert_eq!(serve(b"2", &env.key.sign(b"2")), JobState::Done);
+    let versions = version_dirs(&env.set_dir());
+    assert_eq!(versions.len(), 2, "{versions:?}");
+    let new = env.set_dir().join(&versions[0]);
+    assert_eq!(off_sums(&new), ["book/index.html"]);
+    let sf = read_set_file(&new.join("SET.toml"));
+    let how = |n: &str| sf.entries.iter().find(|e| e.name == n).unwrap();
+    assert_eq!(how("index.html").verify, "as-served");
+    assert_eq!(*env.notes.lock().unwrap(), Vec::<String>::new());
+}
+
+#[test]
 fn versions_sort_by_day_then_publish_of_the_day() {
     let tmp = TempDir::new();
     for v in [

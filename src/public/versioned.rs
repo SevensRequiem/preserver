@@ -446,8 +446,17 @@ pub(crate) fn prepare(
                 .iter()
                 .find(|p| p.same_file(&entry))
                 .zip(prior_sums.get(&rel))
-                .filter(|_| sides_there && !dst.exists())
-                .filter(|_| link_or_copy(&prior_main, &dst))
+                .filter(|_| sides_there)
+                .filter(|_| {
+                    if dst.exists() {
+                        // Linked by an earlier attempt. Any bytes pass for a page taken as
+                        // served, so rot in the previous version's would get a fresh line in
+                        // SHA256SUMS. Every other file is verified, and rot is refused.
+                        it.as_served && same_bytes(&prior_main, &dst)
+                    } else {
+                        link_or_copy(&prior_main, &dst)
+                    }
+                })
                 .map(|(p, sum)| (p.verify.clone(), sum.clone()));
             if carried.is_some() {
                 side_links.extend(sides.iter().map(|url| side_rel(&rel, url)));
@@ -533,7 +542,7 @@ pub(crate) fn prepare(
             continue;
         }
         let same = if to.exists() {
-            matches!((sha256_file(&from), sha256_file(&to)), (Ok(a), Ok(b)) if a == b)
+            same_bytes(&from, &to)
         } else {
             link_or_copy(&from, &to)
         };
@@ -584,6 +593,10 @@ pub(crate) fn sha256_file(path: &Path) -> Result<String> {
         }
         h.update(&buf[..n]);
     }
+}
+
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    matches!((sha256_file(a), sha256_file(b)), (Ok(a), Ok(b)) if a == b)
 }
 
 pub(crate) fn write_synced(path: &Path, data: &[u8]) -> Result<()> {
