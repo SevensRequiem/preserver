@@ -434,12 +434,14 @@ pub(crate) struct Whole {
     pub bytes_done: u64,
 }
 
-/// One batch of downloads; `more` asks the worker to plan again once they verified, or failed
-/// one by one (`State::outage` ends the run instead).
+/// One batch of downloads; `more` asks the worker to plan again once they verified.
 #[derive(Default)]
 pub(crate) struct Planned {
     pub fetches: Vec<Fetch>,
     pub more: bool,
+    /// With `more`: plan again although files of this batch failed. False when the next step
+    /// needs every one of them (a mirror's metadata); the run then ends at this batch.
+    pub past_failures: bool,
     pub whole: Option<Whole>,
     /// The ledger of files that never verify: consulted before the batch, updated after it.
     pub bad: Option<Bad>,
@@ -610,8 +612,9 @@ impl<'a> Worker<'a> {
         let mut earlier = Vec::new();
         let mut failed_urls = HashSet::new();
         let mut tally = Tally::default();
-        // An outage ended the last batch before every file in it had a fair try.
-        let mut outage = false;
+        // The run ended at a failed batch, so files after it (or in it, on a full disk) had no
+        // try.
+        let mut cut = false;
         let mut state = loop {
             let planned = match work {
                 Work::Run(f) => {
@@ -626,6 +629,7 @@ impl<'a> Worker<'a> {
             let Planned {
                 fetches,
                 more,
+                past_failures,
                 whole,
                 bad,
             } = planned;
@@ -668,7 +672,12 @@ impl<'a> Worker<'a> {
             seen = (seen.0 + st.files_done, seen.1 + bytes);
             ok.clone_from(&st.ok);
             ok.sort_unstable();
-            outage = st.outage();
+            let outage = st.outage();
+            cut = outage;
+            if st.disk {
+                // A full disk stops the batch, so what a recheck asked for may not have run.
+                reached_end = false;
+            }
             let state = stopped(&mut job, st, halt, &fetches, &mut tally, &mut log);
             // A fast batch returns before the one-second poll, so a pause or a job that
             // outranks this one is visible only here. Yielding keeps the files still to come;
@@ -688,6 +697,13 @@ impl<'a> Worker<'a> {
                 if outage {
                     log.line("stopping: the host, the link or the disk failed, not single files");
                     reached_end = false;
+                    break JobState::Failed;
+                }
+                // The planner could only trip over what is missing, and its error would hide
+                // that these files are known bad.
+                if !past_failures {
+                    log.line("stopping: the next step needs every file of this batch");
+                    cut = true;
                     break JobState::Failed;
                 }
                 for (i, f) in fetches.iter().enumerate() {
@@ -763,7 +779,7 @@ impl<'a> Worker<'a> {
         // Only a Failed run is reported, so only it changes what counts as reported.
         if state == JobState::Failed {
             job.known_bad = tally.quiet && !tally.news;
-            if outage || !reached_end {
+            if cut || !reached_end {
                 // Files this run never got to are still ones the person was told about.
                 for u in &job.reported {
                     if tally.urls.len() < bad::CAP && !tally.urls.contains(u) {
@@ -1749,6 +1765,27 @@ mod tests {
     }
 
     #[test]
+    fn a_full_disk_keeps_a_pending_recheck() {
+        let r = Rig::new(1000, 0);
+        let mut job = r.job();
+        job.reported = vec!["https://a.org/later".into()];
+        r.store.save(&mut job).unwrap();
+        r.store
+            .edit_control(Some(&job.id), |c| c.recheck = 1)
+            .unwrap();
+        r.dl.disk_full.store(true, Ordering::Relaxed);
+        r.run();
+        let j = r.store.job(&job.id).unwrap();
+        assert_eq!((j.state, j.recheck_seen), (JobState::Failed, 0));
+        assert_eq!(j.reported, ["https://a.org/later"]);
+
+        r.dl.disk_full.store(false, Ordering::Relaxed);
+        r.run();
+        let j = r.store.job(&job.id).unwrap();
+        assert_eq!((j.state, j.recheck_seen), (JobState::Done, 1));
+    }
+
+    #[test]
     fn a_plan_error_after_a_batch_keeps_a_pending_recheck() {
         let r = Rig::new(1000, 0);
         let job = r.job();
@@ -1816,7 +1853,7 @@ mod tests {
                     files_done: (n * (n - 1) / 2) as u64,
                     bytes_done: 1000 * (n * (n - 1) / 2) as u64,
                 }),
-                bad: None,
+                ..Planned::default()
             }))
         };
         let settled = Mutex::new(Vec::new());
@@ -1857,8 +1894,8 @@ mod tests {
             Ok(Work::Fetch(Planned {
                 fetches: vec![r.fetch(root)],
                 more: true,
-                whole: None,
-                bad: None,
+                past_failures: true,
+                ..Planned::default()
             }))
         });
         let j = r.store.job(&job.id).unwrap();
@@ -1900,6 +1937,7 @@ mod tests {
             Ok(Work::Fetch(Planned {
                 fetches: vec![fetch],
                 more: n == 1,
+                past_failures: true,
                 ..Planned::default()
             }))
         });
@@ -1941,6 +1979,7 @@ mod tests {
                 Ok(Work::Fetch(Planned {
                     fetches,
                     more: true,
+                    past_failures: true,
                     ..Planned::default()
                 }))
             };
@@ -1978,6 +2017,7 @@ mod tests {
                 Ok(Work::Fetch(Planned {
                     fetches: vec![f],
                     more: *n < batches.len(),
+                    past_failures: true,
                     bad: Some(Bad {
                         set_dir: set_dir.clone(),
                         known: HashSet::new(),
@@ -2094,6 +2134,7 @@ mod tests {
                     ..r.fetch(root)
                 }],
                 more: true,
+                past_failures: true,
                 ..Planned::default()
             }))
         });
@@ -2264,8 +2305,7 @@ mod tests {
                 Ok(Work::Fetch(Planned {
                     fetches: vec![r.fetch(root)],
                     more: true,
-                    whole: None,
-                    bad: None,
+                    ..Planned::default()
                 }))
             };
             run_plan(&r, &plan);
@@ -2295,8 +2335,7 @@ mod tests {
             Ok(Work::Fetch(Planned {
                 fetches: vec![r.fetch(root)],
                 more: true,
-                whole: None,
-                bad: None,
+                ..Planned::default()
             }))
         });
         let j = r.store.job(&job.id).unwrap();

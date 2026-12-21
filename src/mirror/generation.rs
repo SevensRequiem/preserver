@@ -1233,8 +1233,7 @@ impl Gen {
                     return Ok(Next::Batch(Planned {
                         fetches,
                         more: true,
-                        whole: None,
-                        bad: None,
+                        ..Planned::default()
                     }));
                 }
             }
@@ -1529,6 +1528,7 @@ impl Gen {
                 return Ok(Next::Batch(Planned {
                     fetches,
                     more: true,
+                    past_failures: true,
                     whole: Some(self.whole()),
                     bad: None,
                 }));

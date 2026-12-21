@@ -366,6 +366,9 @@ pub(crate) struct Downloader {
     interval: Duration,
     /// Sent as `Authorization: Bearer` only to huggingface.co (`hf_host`).
     hf_token: Option<String>,
+    /// Every fetch fails as on a full disk.
+    #[cfg(test)]
+    pub(crate) disk_full: AtomicBool,
 }
 
 impl Downloader {
@@ -381,6 +384,8 @@ impl Downloader {
             checkpoint,
             interval: CHECKPOINT_EVERY,
             hf_token: None,
+            #[cfg(test)]
+            disk_full: AtomicBool::new(false),
         }
     }
 
@@ -451,6 +456,10 @@ impl Downloader {
     /// Downloads `f` to its `.part`, verifies it and renames it to `dest`. `stop` is checked
     /// between 64 KiB chunks; `done` counts bytes on disk for progress.
     pub(crate) fn fetch(&self, f: &Fetch, stop: &AtomicBool, done: &AtomicU64) -> Result<(), Fail> {
+        #[cfg(test)]
+        if self.disk_full.load(Ordering::Relaxed) {
+            return Err(Fail::Disk(io::ErrorKind::StorageFull.into()));
+        }
         if let Some(from) = &f.reuse
             && Self::adopt(f, from, stop, done)?
         {

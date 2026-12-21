@@ -2097,6 +2097,66 @@ fn a_repo_payload_that_never_matches_is_held() {
     assert_eq!(full_gets(&env, "repo/pool/a"), 0, "{:?}", env.srv.hits());
 }
 
+#[test]
+fn a_repo_metadata_file_that_never_matches_is_held() {
+    let mut env = Env::new();
+    env.walkers = SYNTH;
+    // The payload is bad too, so the ledger and `reported` already name it when the metadata
+    // goes bad.
+    let src = publish_repo(&env, &[("pool/a", b"aaa")]);
+    let extra = format!("repo/{EXTRA}");
+    let put = |path: &str, body: &[u8]| {
+        env.srv.set(|b| {
+            b.routes
+                .as_mut()
+                .unwrap()
+                .insert(path.into(), body.to_vec());
+        });
+    };
+    let good = b"not read by the walk";
+    put("repo/pool/a", b"bbb");
+    let cat = catalog(2, vec![src]);
+    let job = env.sync(&cat);
+    assert_eq!((job.state, job.known_bad), (JobState::Failed, false));
+
+    // Nothing of the first run's stage may stand in for the bad copy.
+    std::fs::remove_dir_all(env.set_dir().join("r/.preserver/staging")).unwrap();
+    put(&extra, &vec![b'x'; good.len()]);
+    env.srv.clear_log();
+    let job = env.sync(&cat);
+    assert_eq!((job.state, job.known_bad), (JobState::Failed, false));
+    assert!(ledger(&env).contains(&env.srv.url(&extra)));
+    assert_eq!(full_gets(&env, &extra), 1);
+    assert!(
+        job.reported.contains(&env.srv.url("repo/pool/a")),
+        "a payload the run never got to stays reported: {:?}",
+        job.reported
+    );
+
+    env.srv.clear_log();
+    let job = env.sync(&cat);
+    assert_eq!((job.state, job.known_bad), (JobState::Failed, true));
+    assert_eq!(full_gets(&env, &extra), 0, "{:?}", env.srv.hits());
+
+    // A recheck downloads it once, then counts as done.
+    env.store
+        .edit_control(Some(&job.id), |c| c.recheck += 1)
+        .unwrap();
+    env.srv.clear_log();
+    let job = env.sync(&cat);
+    assert_eq!((job.state, job.recheck_seen), (JobState::Failed, 1));
+    assert_eq!(full_gets(&env, &extra), 1);
+    env.srv.clear_log();
+    let job = env.sync(&cat);
+    assert_eq!((job.state, job.known_bad), (JobState::Failed, true));
+    assert_eq!(full_gets(&env, &extra), 0, "{:?}", env.srv.hits());
+
+    // With the metadata good again the payload's failure is still no news.
+    put(&extra, good);
+    let job = env.sync(&cat);
+    assert_eq!((job.state, job.known_bad), (JobState::Failed, true));
+}
+
 const TOOL: &[u8] = b"a tool release, proven in a sigsum log\n";
 const APP: &[u8] = b"an app release, listed in its sums file\n";
 
