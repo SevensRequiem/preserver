@@ -118,7 +118,7 @@ pub enum Command {
         /// Keep copying every hh:mm:ss (a rule in copy.toml)
         #[arg(short = 't', value_name = "HH:MM:SS")]
         every: Option<String>,
-        /// Catalog sets, personal and kit; -name leaves one out (personal is in unless -personal)
+        /// Catalog sets, user-models (added in Settings), personal and kit; -name leaves one out (personal is in unless -personal)
         #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         sets: Vec<String>,
         /// Use at most this much of the target, e.g. 32G

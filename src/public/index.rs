@@ -1,6 +1,7 @@
 use super::gb;
 use super::versioned::{plain_dirs, read_meta, read_set_file, version_dirs};
 use crate::catalog::Catalog;
+use crate::config::user_models;
 use crate::platform;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -99,7 +100,9 @@ fn esc(s: &str) -> String {
 
 fn render(cat: &Catalog, public: &Path) -> String {
     let mut out = HEAD.to_string();
-    for set in &cat.sets {
+    // Its sources matter only for in-place mirrors, which it never has.
+    let models = user_models(Vec::new());
+    for set in cat.sets.iter().chain([&models]) {
         let dir = public.join(&set.name);
         if plain_dirs(&[&dir]).is_err() {
             continue;

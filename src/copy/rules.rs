@@ -2,6 +2,7 @@
 //! `preserver copy -t` again for the same target replaces the rule instead of adding one.
 
 use crate::catalog::{Catalog, RESERVED};
+use crate::config::USER_MODELS;
 use crate::platform;
 use crate::queue::{Job, JobKind, JobState, Target};
 use crate::resolve::hex;
@@ -130,17 +131,25 @@ pub(crate) fn parse_size(s: &str) -> Result<u64> {
         })
 }
 
+/// The versioned sets a copy can hold: the catalog's, and the models added in Settings.
+fn set_names(cat: &Catalog) -> impl Iterator<Item = &str> {
+    cat.sets
+        .iter()
+        .map(|s| s.name.as_str())
+        .chain([USER_MODELS])
+}
+
 fn check_sets(cat: &Catalog, sets: &[String]) -> Result<()> {
     if let Some(s) = sets
         .iter()
-        .find(|s| !RESERVED.contains(&s.as_str()) && !cat.sets.iter().any(|c| c.name == **s))
+        .find(|s| !RESERVED.contains(&s.as_str()) && !set_names(cat).any(|n| n == **s))
     {
         bail!("no set {s:?}; 'preserver public --list' shows them, besides personal and kit");
     }
     Ok(())
 }
 
-/// `--sets`: catalog sets, `personal` and `kit`; `-name` leaves one out. Without a positive
+/// `--sets`: catalog sets, `user-models`, `personal` and `kit`; `-name` leaves one out. Without a positive
 /// name every set is wanted; `personal` comes along unless `-personal` says otherwise.
 pub(crate) fn resolve_sets(cat: &Catalog, tokens: &[String]) -> Result<Vec<String>> {
     let (minus, plus): (Vec<&String>, Vec<&String>) = tokens
@@ -150,9 +159,9 @@ pub(crate) fn resolve_sets(cat: &Catalog, tokens: &[String]) -> Result<Vec<Strin
     let minus: Vec<String> = minus.iter().map(|t| t[1..].to_string()).collect();
     let mut out: Vec<String> = if plus.is_empty() {
         RESERVED
-            .iter()
-            .map(ToString::to_string)
-            .chain(cat.sets.iter().map(|s| s.name.clone()))
+            .into_iter()
+            .chain(set_names(cat))
+            .map(str::to_string)
             .collect()
     } else {
         let mut v = vec!["personal".to_string()];
@@ -173,7 +182,7 @@ pub(crate) fn resolve_sets(cat: &Catalog, tokens: &[String]) -> Result<Vec<Strin
 /// The sets of a saved rule. A `-name` the catalog no longer has is ignored, a wanted one
 /// that is gone fails the rule.
 pub(crate) fn rule_sets(cat: &Catalog, r: &Rule) -> Result<Vec<String>> {
-    let known = |n: &str| RESERVED.contains(&n) || cat.sets.iter().any(|c| c.name == n);
+    let known = |n: &str| RESERVED.contains(&n) || set_names(cat).any(|c| c == n);
     let tokens: Vec<String> = r
         .sets
         .iter()
@@ -340,7 +349,9 @@ mod tests {
         let t =
             |v: &[&str]| resolve_sets(&cat, &v.iter().map(ToString::to_string).collect::<Vec<_>>());
         let all = t(&[]).unwrap();
-        assert_eq!(all.len(), cat.sets.len() + 2);
+        assert_eq!(all.len(), cat.sets.len() + 3);
+        assert!(all.contains(&USER_MODELS.to_string()));
+        assert_eq!(t(&[USER_MODELS]).unwrap(), ["personal", USER_MODELS]);
         assert_eq!(all[..2], ["personal", "kit"]);
         assert_eq!(
             t(&["keys", "specs"]).unwrap(),

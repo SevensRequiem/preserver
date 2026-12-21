@@ -975,6 +975,31 @@ fn list_measures_the_newest_version_per_variant() {
     assert!(isos[1].contains("measured 0"), "{text}");
 }
 
+#[test]
+fn list_shows_the_models_added_in_settings() {
+    let tmp = TempDir::new();
+    let base = "owners = [\"a\"]\nprimary_uuid = \"0123-ABCD\"\n";
+    let none = Config::parse(base).unwrap();
+    let one = Config::parse(&format!("{base}models = [{{repo=\"org/m\"}}]\n")).unwrap();
+    assert!(listed_models(&none, Some(tmp.path())).is_none());
+    assert!(listed_models(&one, None).is_some());
+
+    // Published models are listed and measured though the config has dropped them.
+    let v = Public::public_dir(tmp.path()).join("user-models/2026-12-01");
+    std::fs::create_dir_all(v.join("org__m")).unwrap();
+    std::fs::write(v.join("org__m/a.gguf"), vec![0; 2_000_000]).unwrap();
+    std::fs::write(v.join("SET.toml"), "[[source]]\nname = \"org__m\"\n").unwrap();
+    let set = listed_models(&none, Some(tmp.path())).unwrap();
+    let mut out = String::new();
+    list_set(&mut out, &set, Some(tmp.path()), &status::Status::default());
+    assert!(out.starts_with("user-models"), "{out}");
+    assert!(out.contains("newest 2026-12-01"), "{out}");
+    assert!(
+        out.contains(&format!("measured {}", gb(2_000_000))),
+        "{out}"
+    );
+}
+
 pub(super) fn mirror(name: &str, kind: Kind, est: f64) -> Source {
     Source {
         name: name.into(),

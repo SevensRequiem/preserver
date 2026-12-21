@@ -9,7 +9,7 @@ pub(crate) mod rules;
 
 use crate::actions;
 use crate::catalog::Catalog;
-use crate::config::{Config, DriveId};
+use crate::config::{Config, DriveId, USER_MODELS, user_models};
 use crate::paths::Paths;
 use crate::platform::{self, DriveAt, FsInfo};
 use crate::public::versioned::{plain_dirs, read_meta, read_set_file, read_sums, version_dirs};
@@ -400,7 +400,14 @@ fn scan(
         })
     });
 
-    let mut selected: Vec<_> = cat.sets.iter().filter(|s| sets.contains(&s.name)).collect();
+    // The version on the primary says which models it holds, not today's config.toml.
+    let models = user_models(Vec::new());
+    let mut selected: Vec<_> = cat
+        .sets
+        .iter()
+        .chain([&models])
+        .filter(|s| sets.contains(&s.name))
+        .collect();
     selected.sort_by_key(|s| s.priority);
     let mut set_ins = Vec::new();
     let mut haves = HashMap::new();
@@ -472,23 +479,26 @@ fn scan(
             });
         }
         files.sort_by(|a, b| a.rel.cmp(&b.rel));
-        let variants = set
-            .variants()
-            .into_iter()
-            .map(|v| {
-                let picked = files
-                    .iter()
-                    .filter(|f| {
-                        f.rel
-                            .split('/')
-                            .next()
-                            .is_some_and(|s| v.sources.contains(&s.to_string()))
-                    })
-                    .cloned()
-                    .collect();
-                (v.name, picked)
-            })
-            .collect();
+        let variants = if set.name == USER_MODELS {
+            vec![("full".to_string(), files)]
+        } else {
+            set.variants()
+                .into_iter()
+                .map(|v| {
+                    let picked = files
+                        .iter()
+                        .filter(|f| {
+                            f.rel
+                                .split('/')
+                                .next()
+                                .is_some_and(|s| v.sources.contains(&s.to_string()))
+                        })
+                        .cloned()
+                        .collect();
+                    (v.name, picked)
+                })
+                .collect()
+        };
         set_ins.push(SetIn {
             name: set.name.clone(),
             version,

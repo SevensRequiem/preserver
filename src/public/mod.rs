@@ -1283,80 +1283,110 @@ pub(crate) fn list_report(paths: &mut Paths, cfg: &Config) -> Result<String> {
         Err(e) => (format!("note: {e:#}, so sizes are estimates only\n"), None),
     };
     let st = status::Status::read(&paths.status_file("public"));
-    Ok(note + &list_text(&cat, root.as_deref(), &st)?)
+    let mut out = note + &list_text(&cat, root.as_deref(), &st)?;
+    if let Some(set) = listed_models(cfg, root.as_deref()) {
+        list_set(&mut out, &set, root.as_deref(), &st);
+    }
+    Ok(out)
+}
+
+/// The `user-models` set as `--list` shows it: what its newest version on the drive holds, else
+/// the models in the config. `None` when there are neither.
+fn listed_models(cfg: &Config, root: Option<&Path>) -> Option<Set> {
+    let mut set = cfg.models_set();
+    let dir = root.map(|r| Public::public_dir(r).join(USER_MODELS));
+    if let Some(dir) = dir
+        && let Some(v) = versioned::version_dirs(&dir).first()
+    {
+        set.sources = versioned::read_set_file(&dir.join(v).join("SET.toml"))
+            .sources
+            .into_iter()
+            .map(|s| Source {
+                name: s.name,
+                kind: Some(Kind::Hf),
+                ..Source::default()
+            })
+            .collect();
+        return Some(set);
+    }
+    (!set.sources.is_empty()).then_some(set)
 }
 
 fn list_text(cat: &Catalog, root: Option<&Path>, st: &status::Status) -> Result<String> {
-    use std::fmt::Write as _;
     let mut out = String::new();
     for set in cat.select(&[], false)? {
-        let dir = root.map(|r| Public::public_dir(r).join(&set.name));
-        let newest = dir
-            .as_deref()
-            .and_then(|d| versioned::version_dirs(d).into_iter().next());
-        let _ = writeln!(
-            out,
-            "{:<16} priority {:>3}  keep {}  estimate {:>7.1} GB  newest {}",
-            set.name,
-            set.priority,
-            set.keep,
-            set.estimate,
-            newest.as_deref().unwrap_or("-")
-        );
-        // Bytes per source in the newest version: its files sit under `<version>/<source>/`.
-        let mut measured = HashMap::new();
-        if let (Some(dir), Some(v)) = (&dir, &newest) {
-            for src in &set.sources {
-                let mut files = Vec::new();
-                if versioned::regular_files(&dir.join(v).join(&src.name), "", &mut files).is_ok() {
-                    measured.insert(src.name.as_str(), files.iter().map(|(_, n)| n).sum::<u64>());
-                }
-            }
-        }
-        for v in set.variants() {
-            let bytes = newest.is_some().then(|| {
-                v.sources
-                    .iter()
-                    .filter_map(|s| measured.get(s.as_str()))
-                    .sum::<u64>()
-            });
-            let _ = writeln!(
-                out,
-                "    {:<14} estimate {:>7.1} GB  measured {}",
-                v.name,
-                set.estimate_of(&v),
-                bytes.map_or_else(|| "-".to_string(), gb)
-            );
-        }
-        let mirrors = dir.as_deref().map(index::read_mirrors);
-        for src in set.sources.iter().filter(|s| s.on() && s.kind().in_place()) {
-            let line = st
-                .sets
-                .iter()
-                .find(|x| x["name"] == format!("{}/{}", set.name, src.name));
-            let field = |k: &str| line.and_then(|x| x[k].as_str()).unwrap_or("-");
-            let size = match (src.kind(), &dir) {
-                (Kind::Git, _) => mirrors
-                    .as_ref()
-                    .and_then(|m| m.mirror.iter().find(|m| m.name == src.name))
-                    .map(|m| m.bytes),
-                (_, Some(d)) => read_header(&live_path(&d.join(&src.name)))
-                    .ok()
-                    .flatten()
-                    .map(|h| h.bytes),
-                _ => None,
-            };
-            let _ = writeln!(
-                out,
-                "    {:<14} mirror {}  gen {}  {}",
-                src.name,
-                field("state"),
-                field("version"),
-                size.map_or_else(|| "-".to_string(), gb)
-            );
-        }
+        list_set(&mut out, set, root, st);
     }
     Ok(out)
+}
+
+fn list_set(out: &mut String, set: &Set, root: Option<&Path>, st: &status::Status) {
+    use std::fmt::Write as _;
+    let dir = root.map(|r| Public::public_dir(r).join(&set.name));
+    let newest = dir
+        .as_deref()
+        .and_then(|d| versioned::version_dirs(d).into_iter().next());
+    let _ = writeln!(
+        out,
+        "{:<16} priority {:>3}  keep {}  estimate {:>7.1} GB  newest {}",
+        set.name,
+        set.priority,
+        set.keep,
+        set.estimate,
+        newest.as_deref().unwrap_or("-")
+    );
+    // Bytes per source in the newest version: its files sit under `<version>/<source>/`.
+    let mut measured = HashMap::new();
+    if let (Some(dir), Some(v)) = (&dir, &newest) {
+        for src in &set.sources {
+            let mut files = Vec::new();
+            if versioned::regular_files(&dir.join(v).join(&src.name), "", &mut files).is_ok() {
+                measured.insert(src.name.as_str(), files.iter().map(|(_, n)| n).sum::<u64>());
+            }
+        }
+    }
+    for v in set.variants() {
+        let bytes = newest.is_some().then(|| {
+            v.sources
+                .iter()
+                .filter_map(|s| measured.get(s.as_str()))
+                .sum::<u64>()
+        });
+        let _ = writeln!(
+            out,
+            "    {:<14} estimate {:>7.1} GB  measured {}",
+            v.name,
+            set.estimate_of(&v),
+            bytes.map_or_else(|| "-".to_string(), gb)
+        );
+    }
+    let mirrors = dir.as_deref().map(index::read_mirrors);
+    for src in set.sources.iter().filter(|s| s.on() && s.kind().in_place()) {
+        let line = st
+            .sets
+            .iter()
+            .find(|x| x["name"] == format!("{}/{}", set.name, src.name));
+        let field = |k: &str| line.and_then(|x| x[k].as_str()).unwrap_or("-");
+        let size = match (src.kind(), &dir) {
+            (Kind::Git, _) => mirrors
+                .as_ref()
+                .and_then(|m| m.mirror.iter().find(|m| m.name == src.name))
+                .map(|m| m.bytes),
+            (_, Some(d)) => read_header(&live_path(&d.join(&src.name)))
+                .ok()
+                .flatten()
+                .map(|h| h.bytes),
+            _ => None,
+        };
+        let _ = writeln!(
+            out,
+            "    {:<14} mirror {}  gen {}  {}",
+            src.name,
+            field("state"),
+            field("version"),
+            size.map_or_else(|| "-".to_string(), gb)
+        );
+    }
 }
 
 /// `preserver public [SET...] [--dry-run] [--first-pass] [--foreground] [--recheck]`.

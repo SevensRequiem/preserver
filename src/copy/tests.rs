@@ -259,6 +259,28 @@ fn copies_everything_and_a_rerun_writes_nothing() {
     );
 }
 
+/// The models added in Settings are no catalog set, and config.toml may have dropped one since:
+/// the version on the primary goes over whole.
+#[test]
+fn user_models_are_copied_like_a_catalog_set() {
+    let f = Fake::new();
+    f.version(
+        "user-models",
+        "2026-12-01",
+        &[("org__m/a.gguf", b"weights"), ("org__gone/b.gguf", b"more")],
+    );
+    let job = f.copy(&["-kit"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    let v = f.dst().join("public/user-models/2026-12-01");
+    assert_eq!(read(&v.join("org__m/a.gguf")), "weights");
+    assert_eq!(read(&v.join("org__gone/b.gguf")), "more");
+    assert!(read(&f.dst().join("INDEX.html")).contains("public/user-models/2026-12-01/"));
+
+    let again = f.copy(&["user-models"]);
+    assert_eq!(again.state, JobState::Done, "{:?}", again.error);
+    assert_eq!(again.progress.bytes_done, 0);
+}
+
 /// `builds/` holds ISOs the kit's build-live.sh made for this drive: big, rebuilt from the
 /// drive's own repos, so copies leave them out, and a target's own builds stay untouched.
 #[test]
