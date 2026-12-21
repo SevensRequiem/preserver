@@ -22,7 +22,7 @@ put() {
         return
     fi
     install -m644 "$work/$name.gpg" "$here/$name.gpg"
-    echo "$name:"; sed 's/^/  /' <<<"$fprs"
+    printf '%s:\n  %s\n' "$name" "${fprs//$'\n'/$'\n'  }"
 }
 
 get() { curl -fsS --max-time 60 --proto '=https' -o "$work/$2" "$1" && put "$3" "$work/$2"; }
