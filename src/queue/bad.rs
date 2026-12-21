@@ -22,7 +22,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const VERSION: u8 = 1;
-const CAP: usize = 256;
+pub(super) const CAP: usize = 256;
 /// The file and its signature, sums and sums signature.
 const MAX_URLS: usize = 4;
 const MISMATCH: &str = "checksum mismatch";

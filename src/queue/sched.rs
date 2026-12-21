@@ -3,11 +3,13 @@
 //!
 //! File order is not a single FIFO. Each host's queue is plan order, a file waiting on backoff
 //! or `Retry-After` is not in that queue, and the earliest ready file across hosts starts next.
-//! One transfer's bytes stay in order. A failed batch does not cancel the next batch of files
-//! that have not already failed in this run.
+//! One transfer's bytes stay in order. A batch whose failures are about single files does not
+//! cancel the next batch of files that have not already failed in this run; a dead host, a
+//! dropped link or a full disk ends the run.
 
 use super::bad::{self, Bad, Held};
 use super::job::{BlockReason, Job, JobState, Lane, Progress};
+use super::log::RunLog;
 use super::store::Store;
 use crate::config::DriveId;
 use crate::net::download::{Downloader, Fail, Fetch, STREAMS, Seen};
@@ -15,6 +17,7 @@ use crate::platform::DriveAt;
 use anyhow::{Result, anyhow};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::BuildHasher;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
@@ -60,9 +63,27 @@ struct State {
     /// Plan positions whose whole download did not match, with what the server said.
     mismatched: Vec<(usize, Seen)>,
     drive_gone: bool,
+    /// When each file's current run of tries without progress began.
+    since: Vec<Option<Instant>>,
+    /// The host and `since` of each file that ran out of tries on it.
+    spent: Vec<(String, Instant)>,
+    /// When each host last delivered a file that verified.
+    served: HashMap<String, Instant>,
+    /// A write failed for good: out of tries, or the disk is full.
+    disk: bool,
 }
 
 impl State {
+    /// Whether a failure says more than that one file is bad: a write failed, or a file ran
+    /// out of tries on a host that delivered nothing else since that file began to fail.
+    fn outage(&self) -> bool {
+        self.disk
+            || self
+                .spent
+                .iter()
+                .any(|(h, since)| self.served.get(h).is_none_or(|t| t <= since))
+    }
+
     fn idle(&self) -> bool {
         self.queues.values().all(BTreeSet::is_empty) && self.delayed.is_empty()
     }
@@ -84,6 +105,7 @@ impl<'a> Pool<'a> {
         let hosts: Vec<String> = fetches.iter().map(Fetch::host).collect();
         let mut st = State {
             tries: vec![0; fetches.len()],
+            since: vec![None; fetches.len()],
             ..State::default()
         };
         let mut adopt_only = vec![None; fetches.len()];
@@ -183,6 +205,7 @@ impl<'a> Pool<'a> {
             Ok(()) => {
                 st.files_done += 1;
                 st.ok.push(i);
+                st.served.insert(h.clone(), Instant::now());
             }
             Err(Fail::Stopped) => {}
             Err(_) if gone => {
@@ -199,19 +222,36 @@ impl<'a> Pool<'a> {
                 }
                 st.failed.push(msg);
             }
+            // Waiting frees no space, and every other file would spend its tries on it too.
+            Err(Fail::Disk(e))
+                if matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded) =>
+            {
+                st.failed.push(format!("{}: {e}", self.fetches[i].url));
+                st.disk = true;
+                self.halt();
+            }
             Err(e @ (Fail::Retry { .. } | Fail::Disk(_))) => {
                 // Only tries that got nowhere count: a large file over a flaky route may need
                 // many attempts, and each one that saved a checkpoint brought it closer.
-                st.tries[i] = match e {
-                    Fail::Retry {
-                        progressed: true, ..
-                    } => 0,
-                    _ => st.tries[i] + 1,
-                };
+                let now = Instant::now();
+                if let Fail::Retry {
+                    progressed: true, ..
+                } = e
+                {
+                    st.tries[i] = 0;
+                    st.since[i] = Some(now);
+                } else {
+                    st.tries[i] += 1;
+                }
+                let since = *st.since[i].get_or_insert(now);
                 if st.tries[i] >= TRIES {
                     st.failed.push(format!("{e} ({TRIES} tries)"));
+                    if matches!(e, Fail::Disk(_)) {
+                        st.disk = true;
+                    } else {
+                        st.spent.push((h.clone(), since));
+                    }
                 } else {
-                    let now = Instant::now();
                     tracing::info!("{e}; retrying");
                     // The host asked this file to wait. Other files on the host are not held;
                     // the per-host cap still limits how many run.
@@ -394,7 +434,8 @@ pub(crate) struct Whole {
     pub bytes_done: u64,
 }
 
-/// One batch of downloads; `more` asks the worker to plan again once they all verified.
+/// One batch of downloads; `more` asks the worker to plan again once they verified, or failed
+/// one by one (`State::outage` ends the run instead).
 #[derive(Default)]
 pub(crate) struct Planned {
     pub fetches: Vec<Fetch>,
@@ -447,7 +488,8 @@ pub(crate) struct Worker<'a> {
     /// previous batch that finished verified (empty for the first call).
     pub plan: &'a Planner<'a>,
     /// Called with the job's outcome before it is saved, whenever a job stops, and with the
-    /// last batch's verified positions. It finishes what the downloads were for, and may turn
+    /// verified positions of the batch the planner last returned: none once the planner has
+    /// taken them and returned another. It finishes what the downloads were for, and may turn
     /// a Done job into a Failed one.
     pub settle: &'a (dyn Fn(&mut Job, &Path, &[usize]) + Sync),
     /// Where the drive is; the worker never mounts it.
@@ -514,7 +556,7 @@ impl<'a> Worker<'a> {
     fn run_job(&self, mut job: Job) -> Result<()> {
         // Set again by this run only; an early failure must not inherit the last run's mark.
         job.known_bad = false;
-        let mut log = super::log::RunLog::start(&self.store.log_dir(), &job.id);
+        let mut log = RunLog::start(&self.store.log_dir(), &job.id);
         log.line("start");
         let root = match (self.drive)(&job.drive) {
             DriveAt::Mounted(root) => root,
@@ -536,9 +578,7 @@ impl<'a> Worker<'a> {
             Err(e) if e.is::<Stopped>() => {
                 log.line("stopped while planning");
                 job.state = self.halted(&job);
-                (self.settle)(&mut job, &root, &[]);
-                log.line(&format!("end {}", job.state));
-                return self.store.save(&mut job);
+                return self.end(job, &root, &[], &mut log);
             }
             Err(_) if !self.drive_ok(&job) => {
                 log.line("blocked: drive absent");
@@ -551,9 +591,7 @@ impl<'a> Worker<'a> {
                 log.line(&msg);
                 job.state = JobState::Failed;
                 job.error = Some(msg);
-                (self.settle)(&mut job, &root, &[]);
-                log.line(&format!("end {}", job.state));
-                return self.store.save(&mut job);
+                return self.end(job, &root, &[], &mut log);
             }
         };
         job.state = JobState::Running {
@@ -571,12 +609,17 @@ impl<'a> Worker<'a> {
         // Short errors from batches that failed and were passed over, so a later batch still runs.
         let mut earlier = Vec::new();
         let mut failed_urls = HashSet::new();
+        let mut tally = Tally::default();
+        // An outage ended the last batch before every file in it had a fair try.
+        let mut outage = false;
         let mut state = loop {
             let planned = match work {
                 Work::Run(f) => {
                     job.progress = Progress::default();
                     self.store.save(&mut job)?;
-                    break self.run_closure(&mut job, f, &mut log);
+                    let state = self.run_closure(&mut job, f, &mut log);
+                    tally.news |= state == JobState::Failed;
+                    break state;
                 }
                 Work::Fetch(p) => p,
             };
@@ -589,6 +632,7 @@ impl<'a> Worker<'a> {
             if more && fetches.is_empty() {
                 log.line("planner returned an empty batch");
                 job.error = Some("planner returned an empty batch".into());
+                tally.news = true;
                 reached_end = false;
                 break JobState::Failed;
             }
@@ -596,7 +640,6 @@ impl<'a> Worker<'a> {
             // spin. One pass of each URL is enough; the job stays Failed.
             if !fetches.is_empty() && fetches.iter().all(|f| failed_urls.contains(&f.url)) {
                 log.line("stopping: the next batch is files that already failed this run");
-                reached_end = true;
                 break JobState::Failed;
             }
             let base = whole
@@ -625,7 +668,8 @@ impl<'a> Worker<'a> {
             seen = (seen.0 + st.files_done, seen.1 + bytes);
             ok.clone_from(&st.ok);
             ok.sort_unstable();
-            let state = stopped(&mut job, st, halt, &fetches, &mut log);
+            outage = st.outage();
+            let state = stopped(&mut job, st, halt, &fetches, &mut tally, &mut log);
             // A fast batch returns before the one-second poll, so a pause or a job that
             // outranks this one is visible only here. Yielding keeps the files still to come;
             // Failed would wait for the next retry.
@@ -639,8 +683,13 @@ impl<'a> Worker<'a> {
                 }
                 break halted_state;
             }
-            let go_on = state == JobState::Failed && more && halt.is_none();
-            if go_on {
+            if state == JobState::Failed && more {
+                // Every later batch would meet the same dead host, dropped link or full disk.
+                if outage {
+                    log.line("stopping: the host, the link or the disk failed, not single files");
+                    reached_end = false;
+                    break JobState::Failed;
+                }
                 for (i, f) in fetches.iter().enumerate() {
                     if !ok.contains(&i) {
                         failed_urls.insert(f.url.clone());
@@ -658,7 +707,12 @@ impl<'a> Worker<'a> {
                 None => {}
             }
             match (self.plan)(&job, &root, &ok, &|| self.should_stop(&job)) {
-                Ok(w) => work = w,
+                Ok(w) => {
+                    work = w;
+                    // They described the batch before this one: `settle` would take them for
+                    // positions in the new one.
+                    ok.clear();
+                }
                 Err(e) if e.is::<Stopped>() => {
                     let state = self.halted(&job);
                     if state == JobState::Queued {
@@ -674,6 +728,7 @@ impl<'a> Worker<'a> {
                     let msg = format!("{e:#}");
                     log.line(&msg);
                     job.error = Some(msg);
+                    tally.news = true;
                     reached_end = false;
                     break JobState::Failed;
                 }
@@ -705,8 +760,32 @@ impl<'a> Worker<'a> {
         {
             job.recheck_seen = c.recheck;
         }
+        // Only a Failed run is reported, so only it changes what counts as reported.
+        if state == JobState::Failed {
+            job.known_bad = tally.quiet && !tally.news;
+            if outage || !reached_end {
+                // Files this run never got to are still ones the person was told about.
+                for u in &job.reported {
+                    if tally.urls.len() < bad::CAP && !tally.urls.contains(u) {
+                        tally.urls.push(u.clone());
+                    }
+                }
+            }
+            job.reported = tally.urls;
+        }
         job.state = state;
-        (self.settle)(&mut job, &root, &ok);
+        self.end(job, &root, &ok, &mut log)
+    }
+
+    /// Settles a job that stopped, logs what the settle added to its error, and saves it.
+    fn end(&self, mut job: Job, root: &Path, ok: &[usize], log: &mut RunLog) -> Result<()> {
+        let before = job.error.clone().unwrap_or_default();
+        (self.settle)(&mut job, root, ok);
+        let after = job.error.as_deref().unwrap_or_default();
+        let added = after.strip_prefix(before.as_str()).unwrap_or(after);
+        for line in added.trim_start_matches("; ").lines() {
+            log.line(line);
+        }
         log.line(&format!("end {}", job.state));
         self.store.save(&mut job)
     }
@@ -763,7 +842,7 @@ impl<'a> Worker<'a> {
 
     /// Runs a `Work::Run` job on a scoped thread, saving progress and applying the controls
     /// every second.
-    fn run_closure(&self, job: &mut Job, f: Run<'a>, log: &mut super::log::RunLog) -> JobState {
+    fn run_closure(&self, job: &mut Job, f: Run<'a>, log: &mut RunLog) -> JobState {
         let stop = AtomicBool::new(false);
         let done = Arc::new(AtomicU64::new(0));
         let (tx, rx) = channel();
@@ -838,14 +917,29 @@ impl<'a> Worker<'a> {
     }
 }
 
+/// What the failed batches of one run mean for `Job::known_bad` and `Job::reported`.
+#[derive(Default)]
+struct Tally {
+    /// Skipped and mismatched files, from every batch.
+    urls: Vec<String>,
+    /// A batch failed only by files this job had reported before the run.
+    quiet: bool,
+    /// Something else failed.
+    news: bool,
+}
+
 /// The state a job's run ends in, from what its downloads did and what stopped them.
 fn stopped(
     job: &mut Job,
     st: State,
     halt: Option<Halt>,
     fetches: &[Fetch],
-    log: &mut super::log::RunLog,
+    tally: &mut Tally,
+    log: &mut RunLog,
 ) -> JobState {
+    for line in &st.failed {
+        log.line(line);
+    }
     if st.drive_gone {
         // Unplugging is not the job's fault.
         job.attempts -= 1;
@@ -870,17 +964,13 @@ fn stopped(
         let url = |i: &usize| fetches[*i].url.clone();
         // Quiet only for files this job already reported: the ledger is on the drive, and a
         // forged entry must not hide a failure nobody was told about.
-        job.known_bad =
-            held > 0 && held == n && st.held.iter().all(|i| job.reported.contains(&url(i)));
-        job.reported = st
-            .held
-            .iter()
-            .chain(st.mismatched.iter().map(|(i, _)| i))
-            .map(url)
-            .collect();
-        for line in &st.failed {
-            log.line(line);
+        if held > 0 && held == n && st.held.iter().all(|i| job.reported.contains(&url(i))) {
+            tally.quiet = true;
+        } else {
+            tally.news = true;
         }
+        let bad = st.held.iter().chain(st.mismatched.iter().map(|(i, _)| i));
+        tally.urls.extend(bad.map(url));
         let mut msg = st.failed.into_iter().take(3).collect::<Vec<_>>().join("; ");
         if n > 3 {
             msg = format!("{msg} (and {} more; preserver queue log {})", n - 3, job.id);
@@ -1817,6 +1907,229 @@ mod tests {
         assert_eq!(j.state, JobState::Failed, "{:?}", j.error);
         assert_eq!(*calls.lock().unwrap(), 2);
         assert!(r.mnt().join("staging/ok").is_file());
+    }
+
+    fn named(r: &Rig, root: &Path, name: &str) -> Fetch {
+        Fetch {
+            url: r.srv.url(name),
+            dest: root.join("staging").join(name),
+            ..r.fetch(root)
+        }
+    }
+
+    #[test]
+    fn settle_gets_positions_of_the_last_planned_batch_only() {
+        let r = Rig::new(1000, 0);
+        let job = r.job();
+        r.srv.set(|b| {
+            b.replies.insert("bad".into(), (404, String::new()));
+        });
+        // The planner's second answer after a batch where `good` verified and `bad` did not.
+        for second in ["same", "empty", "closure", "error"] {
+            let calls = Mutex::new(Vec::new());
+            let settled = Mutex::new(Vec::new());
+            let plan = |_: &Job, root: &Path, ok: &[usize], _: &Stop<'_>| {
+                let mut calls = calls.lock().unwrap();
+                calls.push(ok.to_vec());
+                let fetches = match (calls.len(), second) {
+                    (1, _) => vec![named(&r, root, "good"), named(&r, root, "bad")],
+                    (_, "same") => vec![named(&r, root, "bad")],
+                    (_, "empty") => Vec::new(),
+                    (_, "closure") => return Ok(Work::Run(Box::new(|_, _| Ok(())))),
+                    _ => return Err(anyhow!("listing gone")),
+                };
+                Ok(Work::Fetch(Planned {
+                    fetches,
+                    more: true,
+                    ..Planned::default()
+                }))
+            };
+            run_settle(&r, &plan, &|_, _, ok| {
+                settled.lock().unwrap().push(ok.to_vec());
+            });
+            assert_eq!(*calls.lock().unwrap(), [vec![], vec![0]], "{second}");
+            // A planner that fails returned no new batch, so the old positions still hold.
+            let want = if second == "error" { vec![0] } else { vec![] };
+            assert_eq!(*settled.lock().unwrap(), [want], "{second}");
+            let j = r.store.job(&job.id).unwrap();
+            assert_eq!(j.state, JobState::Failed, "{second}: {:?}", j.error);
+        }
+    }
+
+    #[test]
+    fn known_bad_counts_every_batch_of_a_run() {
+        let r = Rig::new(1000, 0);
+        let job = r.job();
+        let set_dir = r.mnt().join("set");
+        std::fs::create_dir_all(&set_dir).unwrap();
+        r.srv.set(|b| {
+            b.replies.insert("gone".into(), (404, String::new()));
+        });
+        let run = |batches: &[&str]| {
+            let n = Mutex::new(0);
+            let plan = |_: &Job, root: &Path, _: &[usize], _: &Stop<'_>| {
+                let mut n = n.lock().unwrap();
+                let name = batches[*n];
+                *n += 1;
+                let mut f = named(&r, root, name);
+                if name.starts_with("wrong") {
+                    f.expect = Expect::Sha256([0; 32]);
+                }
+                Ok(Work::Fetch(Planned {
+                    fetches: vec![f],
+                    more: *n < batches.len(),
+                    bad: Some(Bad {
+                        set_dir: set_dir.clone(),
+                        known: HashSet::new(),
+                    }),
+                    ..Planned::default()
+                }))
+            };
+            run_plan(&r, &plan);
+            let j = r.store.job(&job.id).unwrap();
+            assert_eq!(j.state, JobState::Failed, "{batches:?}: {:?}", j.error);
+            let mut names: Vec<String> = j
+                .reported
+                .iter()
+                .map(|u| u.rsplit('/').next().unwrap().to_string())
+                .collect();
+            names.sort();
+            (j.known_bad, names.join(" "))
+        };
+        let both = "wrong1 wrong2".to_string();
+        assert_eq!(run(&["wrong1", "wrong2"]), (false, both.clone()));
+        assert_eq!(run(&["wrong1", "wrong2"]), (true, both.clone()));
+        assert_eq!(run(&["wrong1", "wrong2", "good"]), (true, both.clone()));
+        // The new failure is news wherever it comes in the run.
+        assert_eq!(run(&["gone", "wrong1", "wrong2"]), (false, both.clone()));
+        assert_eq!(run(&["wrong1", "wrong2", "gone"]), (false, both));
+    }
+
+    #[test]
+    fn only_failures_of_single_files_are_no_outage() {
+        let fetches: Vec<Fetch> = ["https://a.org/1", "https://a.org/2", "https://b.org/3"]
+            .into_iter()
+            .map(|url| Fetch {
+                url: url.into(),
+                dest: PathBuf::new(),
+                size: None,
+                limit: u64::MAX,
+                expect: Expect::None,
+                reuse: None,
+            })
+            .collect();
+        let end = |p: &Pool, i: usize, r: Result<(), Fail>| {
+            {
+                let mut st = p.lock();
+                st.running += 1;
+                *st.active.entry(p.hosts[i].clone()).or_default() += 1;
+            }
+            p.finish(i, r, &|| true);
+            // Instants of one test step must not tie.
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let retry = || {
+            Err(Fail::Retry {
+                msg: "HTTP 500".into(),
+                after: None,
+                progressed: false,
+            })
+        };
+        let disk = |k: ErrorKind| Err(Fail::Disk(k.into()));
+        let outage = |steps: &dyn Fn(&Pool)| {
+            let p = Pool::new(&fetches, &[]);
+            steps(&p);
+            p.lock().outage()
+        };
+
+        assert!(!outage(&|p| end(
+            p,
+            0,
+            Err(Fail::Permanent("HTTP 404".into()))
+        )));
+        assert!(!outage(&|p| end(p, 0, retry())), "tries are left");
+        assert!(outage(&|p| (0..TRIES).for_each(|_| end(p, 0, retry()))));
+        assert!(
+            outage(&|p| {
+                end(p, 1, Ok(()));
+                (0..TRIES).for_each(|_| end(p, 0, retry()));
+                end(p, 2, Ok(()));
+            }),
+            "a host that died later, and another that did not"
+        );
+        assert!(
+            !outage(&|p| {
+                end(p, 0, retry());
+                end(p, 1, Ok(()));
+                (1..TRIES).for_each(|_| end(p, 0, retry()));
+            }),
+            "the host served another file meanwhile"
+        );
+        assert!(outage(&|p| {
+            end(p, 0, disk(ErrorKind::PermissionDenied));
+            end(p, 1, Ok(()));
+            (1..TRIES).for_each(|_| end(p, 0, disk(ErrorKind::PermissionDenied)));
+        }));
+        assert!(outage(&|p| {
+            end(p, 0, disk(ErrorKind::StorageFull));
+            assert!(p.next().is_none(), "a full disk stops the batch at once");
+            assert_eq!(p.lock().failed.len(), 1);
+        }));
+    }
+
+    #[test]
+    #[ignore = "waits out the real backoff of six tries, about two and a half minutes"]
+    fn a_dead_host_ends_the_run_and_keeps_what_was_reported() {
+        let r = Rig::new(1000, 0);
+        let mut job = r.job();
+        job.reported = vec!["https://a.org/later".into()];
+        r.store.save(&mut job).unwrap();
+        let calls = Mutex::new(0);
+        run_plan(&r, &|_, root, _, _| {
+            *calls.lock().unwrap() += 1;
+            Ok(Work::Fetch(Planned {
+                fetches: vec![Fetch {
+                    // Nothing listens there: refused at once, every time.
+                    url: "http://127.0.0.1:1/f".into(),
+                    ..r.fetch(root)
+                }],
+                more: true,
+                ..Planned::default()
+            }))
+        });
+        let j = r.store.job(&job.id).unwrap();
+        assert_eq!((j.state, j.known_bad), (JobState::Failed, false));
+        assert_eq!(*calls.lock().unwrap(), 1, "no second batch");
+        assert_eq!(j.reported, ["https://a.org/later"]);
+        let log = super::super::log::read(&r.store.log_dir(), &job.id).unwrap();
+        assert!(log.contains("stopping: the host"), "{log}");
+    }
+
+    #[test]
+    fn what_settle_refused_is_in_the_job_log() {
+        let r = Rig::new(1000, 0);
+        r.srv.set(|b| {
+            b.replies.insert("bad".into(), (404, String::new()));
+        });
+        for name in ["good", "bad"] {
+            let job = r.job();
+            run_settle(
+                &r,
+                &|_, root, _, _| Ok(vec![named(&r, root, name)].into()),
+                &|job, _, _| {
+                    let was = job.error.take().map_or_else(String::new, |e| e + "; ");
+                    job.state = JobState::Failed;
+                    job.error = Some(format!("{was}bad signature\nTOFU mismatch"));
+                },
+            );
+            let log = super::super::log::read(&r.store.log_dir(), &job.id).unwrap();
+            let lines: Vec<&str> = log.lines().collect();
+            assert_eq!(lines[0], "start");
+            let tail = ["bad signature", "TOFU mismatch", "end failed"];
+            assert_eq!(lines[lines.len() - 3..], tail, "{log}");
+            assert_eq!(log.matches("HTTP 404").count(), usize::from(name == "bad"));
+            r.store.remove(&job.id).unwrap();
+        }
     }
 
     #[test]

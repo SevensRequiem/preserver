@@ -769,6 +769,8 @@ impl Public<'_> {
             _ => msg,
         };
         self.record("kit", "failed", "", &msg);
+        // The fetch half may have failed only by known bad files; this failure is not one.
+        job.known_bad = false;
         job.state = JobState::Failed;
         job.error = Some(msg);
     }
@@ -796,7 +798,12 @@ impl Public<'_> {
                     job.error = Some(format!("{e:#}"));
                 }
             } else if let Err(e) = g.land(ok) {
-                tracing::warn!("{id}: done ledger: {e:#}");
+                let msg = format!("done ledger: {e:#}");
+                tracing::warn!("{id}: {msg}");
+                job.error = Some(match job.error.take() {
+                    Some(was) => format!("{was}; {msg}"),
+                    None => msg,
+                });
             }
         }
         if job.state == JobState::Failed {
