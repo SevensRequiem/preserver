@@ -556,7 +556,7 @@ impl<'a> Worker<'a> {
     fn run_job(&self, mut job: Job) -> Result<()> {
         // Set again by this run only; an early failure must not inherit the last run's mark.
         job.known_bad = false;
-        let mut log = RunLog::start(&self.store.log_dir(), &job.id);
+        let mut log = self.store.run_log(&job.id);
         log.line("start");
         let root = match (self.drive)(&job.drive) {
             DriveAt::Mounted(root) => root,

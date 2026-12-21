@@ -141,7 +141,7 @@ fn blocked(at: &DriveAt) -> Option<BlockReason> {
     reason = "one personal job: config, drive, prompt, the backup thread, its log"
 )]
 fn run_job(paths: &Paths, store: &Store, env: &Env, mut job: Job) -> Result<()> {
-    let mut log = crate::queue::log::RunLog::start(&store.log_dir(), &job.id);
+    let mut log = store.run_log(&job.id);
     log.line("start");
     let cfg = match Config::load(&paths.cfg) {
         Ok(c) => c,

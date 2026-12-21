@@ -1,10 +1,14 @@
 use super::job::{Control, Job, JobKind, JobState, Progress, valid_id};
+use super::log::RunLog;
 use crate::config::DriveId;
 use crate::platform;
 use anyhow::{Context, Result, bail};
 use jiff::Timestamp;
 use std::io::{self, Write};
 use std::path::PathBuf;
+
+/// Logs kept of jobs that are gone: about a week of a busy daemon, at most 1 MiB each.
+const KEEP_LOGS: usize = 200;
 
 /// The queue directory: `<id>.json` per job, `<id>.ctl` per control, `all.ctl` for all jobs.
 pub(crate) struct Store {
@@ -16,12 +20,57 @@ impl Store {
         Self { dir }
     }
 
-    /// `logs/` beside the queue directory: one `<id>.log` per job, replaced each run.
+    /// `logs/` beside the queue directory: one `<id>.log` per job, replaced each run and pruned by
+    /// `run_log`.
     pub(crate) fn log_dir(&self) -> PathBuf {
         match self.dir.parent() {
             Some(p) if !p.as_os_str().is_empty() => p.join("logs"),
             _ => self.dir.join("logs"),
         }
+    }
+
+    /// Starts the log of a run of job `id` and drops the oldest logs of jobs that are gone. A
+    /// finished job is removed right after its pass, so its log has to outlive it to be read.
+    pub(crate) fn run_log(&self, id: &str) -> RunLog {
+        let log = RunLog::start(&self.log_dir(), id);
+        if let Err(e) = self.prune_logs() {
+            tracing::warn!("old job logs: {e:#}");
+        }
+        log
+    }
+
+    /// Keeps the `KEEP_LOGS` newest logs of jobs that are gone. One whose job is still queued
+    /// stays, since either lane may be writing it; there is one unfinished job per kind, so
+    /// those are bounded too.
+    fn prune_logs(&self) -> Result<()> {
+        let dir = self.log_dir();
+        let mut gone = Vec::new();
+        for e in std::fs::read_dir(&dir).with_context(|| dir.display().to_string())? {
+            let path = e?.path();
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if path.extension().is_none_or(|x| x != "log")
+                || !valid_id(id)
+                || self.file(id, "json")?.exists()
+            {
+                continue;
+            }
+            // The other lane may have pruned it since the listing.
+            if let Ok(m) = std::fs::symlink_metadata(&path) {
+                gone.push((m.modified()?, path));
+            }
+        }
+        gone.sort_unstable_by(|a, b| b.cmp(a));
+        for (_, path) in gone.iter().skip(KEEP_LOGS) {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    return Err(e).with_context(|| path.display().to_string());
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn file(&self, id: &str, ext: &str) -> Result<PathBuf> {
@@ -163,7 +212,7 @@ impl Store {
         Ok(true)
     }
 
-    /// Forgets a finished job. Worker only, like `save`.
+    /// Forgets a finished job, but not its log. Worker only, like `save`.
     pub(crate) fn remove(&self, id: &str) -> Result<()> {
         for ext in ["json", "ctl"] {
             match std::fs::remove_file(self.file(id, ext)?) {
@@ -210,6 +259,42 @@ impl Store {
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
+
+    #[test]
+    fn old_logs_of_finished_jobs_go_and_recent_ones_stay() {
+        use std::time::{Duration, SystemTime};
+        let tmp = TempDir::new();
+        let store = Store::new(tmp.path().join("queue"));
+        let drive: DriveId = "0123-ABCD".parse().unwrap();
+        let live = store.create(&JobKind::Kit, &drive, 1).unwrap();
+        let logs = store.log_dir();
+        std::fs::create_dir_all(&logs).unwrap();
+        let log = |id: &str, age: u64| {
+            let f = std::fs::File::create(logs.join(format!("{id}.log"))).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+        };
+        // The oldest of all, but its job is still there.
+        log(&live.id, 1_000_000);
+        for n in 0..KEEP_LOGS + 5 {
+            log(&format!("a{n}"), 60 * (n as u64 + 1));
+        }
+        std::fs::write(logs.join("notes.txt"), "not ours").unwrap();
+
+        let done = store.create(&JobKind::Kit, &drive, 1).unwrap();
+        store.run_log(&done.id).line("why it failed");
+        store.remove(&done.id).unwrap();
+        let text = super::super::log::read(&logs, &done.id).unwrap();
+        assert_eq!(text, "why it failed\n", "the log outlives the job");
+
+        store.run_log(&live.id);
+        let has = |id: &str| logs.join(format!("{id}.log")).exists();
+        assert!(has(&live.id) && has(&done.id) && has("a0"));
+        assert!(has(&format!("a{}", KEEP_LOGS - 2)));
+        assert!(!has(&format!("a{}", KEEP_LOGS - 1)));
+        // The kept ones, the live job's and the foreign file.
+        assert_eq!(std::fs::read_dir(&logs).unwrap().count(), KEEP_LOGS + 2);
+    }
 
     #[test]
     fn create_list_save_and_controls() {
