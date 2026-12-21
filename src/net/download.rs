@@ -341,16 +341,20 @@ fn retry_after(h: &HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(secs.min(600)))
 }
 
-/// huggingface.co and `*.huggingface.co` over https. A redirect anywhere else, including
-/// `cas-bridge.xethub.hf.co`, is not this.
-pub(crate) fn hf_host(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
+/// Whether a request for `url` goes to huggingface.co itself over https, read by the parser that
+/// ureq connects with: a hand-made split of `https://huggingface.co:x@evil.example/` sees another
+/// host than the client does. Any userinfo or other port is refused, and so is every subdomain:
+/// `hf_base` is the bare host, and the storage hosts it redirects to take signed URLs.
+fn hf_host(url: &str) -> bool {
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
         return false;
     };
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host = host.split(':').next().unwrap_or("");
-    let host = host.to_ascii_lowercase();
-    host == "huggingface.co" || host.ends_with(".huggingface.co")
+    uri.scheme() == Some(&ureq::http::uri::Scheme::HTTPS)
+        && uri.authority().is_some_and(|a| {
+            !a.as_str().contains('@')
+                && a.host().eq_ignore_ascii_case("huggingface.co")
+                && a.port_u16().is_none_or(|p| p == 443)
+        })
 }
 
 pub(crate) struct Downloader {
@@ -360,7 +364,7 @@ pub(crate) struct Downloader {
     checkpoint: u64,
     /// Time between checkpoints when fewer than `checkpoint` bytes arrived.
     interval: Duration,
-    /// Sent as `Authorization: Bearer` only to huggingface.co and its subdomains.
+    /// Sent as `Authorization: Bearer` only to huggingface.co (`hf_host`).
     hf_token: Option<String>,
 }
 
@@ -1078,8 +1082,26 @@ mod tests {
     #[test]
     fn the_token_stays_on_huggingface() {
         assert!(hf_host("https://huggingface.co/org/m/resolve/main/a.gguf"));
-        assert!(hf_host("https://cdn-lfs.huggingface.co/repos/a/b"));
         assert!(hf_host("https://HuggingFace.co/org/m"));
+        assert!(hf_host("https://huggingface.co:443/org/m"));
+        for other in [
+            "https://cdn-lfs.huggingface.co/repos/a/b",
+            "https://huggingface.co:x@evil.example/a",
+            "https://huggingface.co:@evil.example:8443/a",
+            "https://huggingface.co@evil.example/a",
+            "https://a@huggingface.co:x@evil.example/a",
+            "https://user:pass@huggingface.co/a",
+            "https://huggingface.co:8443/a",
+            "https://huggingface.co./a",
+            "https://huggingface.co.evil.example/a",
+            "https://evil.example\\@huggingface.co/a",
+            "https://evil.example?@huggingface.co/a",
+            "https://evil.example#@huggingface.co/a",
+            "huggingface.co",
+            "",
+        ] {
+            assert!(!hf_host(other), "{other}");
+        }
         assert!(!hf_host("http://huggingface.co/org/m"));
         assert!(!hf_host("https://cas-bridge.xethub.hf.co/x"));
         assert!(!hf_host("https://evil.example/huggingface.co"));
@@ -1087,6 +1109,44 @@ mod tests {
         let d = dl(0).with_hf_token(Some("hf_abcdefghijklmnopqr".into()));
         assert!(d.hf_token.is_some());
         assert!(dl(0).with_hf_token(Some("nope".into())).hf_token.is_none());
+    }
+
+    /// Servers that redirect to another https host, once under a name that reads as Hugging
+    /// Face to a parser that stops at the first colon.
+    #[cfg(unix)]
+    #[test]
+    fn a_redirect_off_huggingface_never_carries_the_token() {
+        use crate::git::testcgi;
+        let tmp = TempDir::new();
+        let other = testcgi::Cgi::start(tmp.path(), None);
+        let port = other.addr.port();
+        let srv = Server::start("127.0.0.1", Behaviour::new(Vec::new()));
+        srv.set(|b| {
+            for (from, auth) in [("plain", ""), ("dressed", "huggingface.co:x@")] {
+                b.redirects.insert(
+                    from.into(),
+                    format!("https://{auth}127.0.0.1:{port}/{from}"),
+                );
+            }
+        });
+        let token = "hf_abcdefghijklmnopqr";
+        let d = Downloader::new(testcgi::agent(), Arc::new(Throttle::new(0)), CP)
+            .with_hf_token(Some(token.into()));
+        assert!(d.hf_token.is_some());
+        for path in ["plain", "dressed"] {
+            let _ = d.probe(&srv.url(path));
+            let _ = d.doc(&srv.url(path), false);
+            let f = fetch(&srv, tmp.path(), path, b"x");
+            let _ = d.fetch(&f, &AtomicBool::new(false), &AtomicU64::new(0));
+        }
+        let hits = other.hits();
+        assert_eq!(hits.len(), 6, "{hits:?}");
+        for h in &hits {
+            let auth = h.auth.as_deref().unwrap_or_default();
+            assert!(!auth.contains(token), "{h:?}");
+            // The client builds a Basic header of the userinfo the redirect itself gave.
+            assert_eq!(auth.is_empty(), h.path == "/plain", "{h:?}");
+        }
     }
 
     fn dl(rate: u64) -> Downloader {
