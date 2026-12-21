@@ -161,6 +161,15 @@ pub(crate) fn drop_cache(_f: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// Not looked up here, so a hard-linked file is read once per name.
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "same signature as the linux fn, which can fail"
+)]
+pub(crate) fn link_id(_f: &File) -> io::Result<Option<(u64, u64)>> {
+    Ok(None)
+}
+
 /// Removes `rel` under `base`, a file or with `dir` an empty directory, after checking that
 /// `base` and every directory on the way is a plain directory (no symlink, no junction).
 pub(crate) fn remove_beneath(base: &Path, rel: &str, dir: bool) -> io::Result<()> {

@@ -23,6 +23,8 @@ pub(crate) struct Paths {
     pub local_state: PathBuf,
     pub queue: PathBuf,
     pub tofu: PathBuf,
+    /// What `verify` knows about each drive, in a directory per drive.
+    pub verify: PathBuf,
     pub mirrors: PathBuf,
     pub copy_rules: PathBuf,
     pub runtime: PathBuf,
@@ -52,6 +54,7 @@ impl Paths {
             local_state: state.join("preserver/local"),
             queue: state.join("preserver/queue"),
             tofu: state.join("preserver/tofu.json"),
+            verify: state.join("preserver/verify"),
             mirrors: cache.join("preserver/mirrors"),
             copy_rules: cfg.join("preserver/copy.toml"),
             cfg: cfg.join("preserver"),
@@ -166,6 +169,11 @@ mod tests {
                 "queue",
                 p.queue.clone(),
                 "/home/u/.local/state/preserver/queue".into(),
+            ),
+            (
+                "verify",
+                p.verify.clone(),
+                "/home/u/.local/state/preserver/verify".into(),
             ),
             (
                 "local_dest",

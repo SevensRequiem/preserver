@@ -1,0 +1,246 @@
+//! `verify/<drive key>/state.json`: where the ring stands, what each unit's records looked
+//! like, and every finding. The findings live only here. Each change is a read-modify-write
+//! under the `verify-state` lock, which is a leaf: nothing else is locked while it is held.
+
+use crate::config::DriveId;
+use crate::mirror::generation::path_cmp;
+use crate::paths::Paths;
+use crate::{platform, status};
+use anyhow::{Context, Result, ensure};
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+const FORMAT: u32 = 1;
+/// Past this many a drive is failing, and the list is no longer something to work through.
+pub(super) const MAX_FINDINGS: usize = 1000;
+
+/// A place in the ring: a file of one version of a unit. An ordered position, not a file that
+/// has to exist, so pruned versions and new ones do not move the cursor. `version` is empty in
+/// a unit without versions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Pos {
+    pub unit: String,
+    pub rel: String,
+    pub version: String,
+}
+
+impl Pos {
+    /// Relative to the archive, as it is shown and as `--accept` takes it.
+    pub(super) fn path(&self) -> String {
+        [&self.unit, &self.version, &self.rel]
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+}
+
+impl Ord for Pos {
+    fn cmp(&self, o: &Self) -> Ordering {
+        self.unit
+            .cmp(&o.unit)
+            .then_with(|| path_cmp(&self.rel, &o.rel))
+            .then_with(|| self.version.cmp(&o.version))
+    }
+}
+
+impl PartialOrd for Pos {
+    fn partial_cmp(&self, o: &Self) -> Option<Ordering> {
+        Some(self.cmp(o))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Kind {
+    /// The bytes are not the ones recorded.
+    Mismatch,
+    Missing,
+    Unreadable,
+    /// SHA256SUMS or SET.toml is gone or not what it was.
+    Record,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Finding {
+    /// An empty `rel` is about the unit itself.
+    #[serde(flatten)]
+    pub at: Pos,
+    pub kind: Kind,
+    /// The recorded sha256, where there is one.
+    pub expect: String,
+    /// How long the file is now.
+    pub size: Option<u64>,
+    /// The sha256 it has now, or what went wrong.
+    pub found: String,
+}
+
+impl Finding {
+    /// Found while listing the unit, before any of its files is read.
+    fn of_listing(&self) -> bool {
+        self.at.rel.is_empty() || self.at.rel == "SHA256SUMS"
+    }
+}
+
+/// A run that has not come round yet: from `start` to the end, then from the top to `start`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Round {
+    pub start: Option<Pos>,
+    pub wrapped: bool,
+    pub read: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Record {
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct State {
+    v: u32,
+    /// The last file checked.
+    pub cursor: Option<Pos>,
+    pub runs: BTreeMap<String, Round>,
+    /// The units seen on the drive, with the last time a run got to the end of each.
+    pub units: BTreeMap<String, Option<Timestamp>>,
+    /// The SHA256SUMS of each version (`<unit>/<version>`) as first seen or accepted.
+    pub records: BTreeMap<String, Record>,
+    pub bad: Vec<Finding>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            v: FORMAT,
+            cursor: None,
+            runs: BTreeMap::new(),
+            units: BTreeMap::new(),
+            records: BTreeMap::new(),
+            bad: Vec::new(),
+        }
+    }
+}
+
+/// What listing a unit showed.
+#[derive(Debug, Default)]
+pub(super) struct Listing {
+    /// `None` when the versions could not be listed: nothing known about them is dropped.
+    pub versions: Option<Vec<String>>,
+    pub records: Vec<(String, Record)>,
+    pub found: Vec<Finding>,
+}
+
+#[derive(Debug)]
+pub(super) enum Change {
+    Listed(String, Listing),
+    /// A unit that is gone and no longer wanted.
+    Forget(String),
+    /// The verdict on one file, `None` for a good one.
+    File(Pos, Option<Finding>),
+    /// A run got to the end of this unit.
+    Checked(String, Timestamp),
+}
+
+fn version_of<'a>(record: &'a str, unit: &str) -> Option<&'a str> {
+    record
+        .rsplit_once('/')
+        .and_then(|(u, v)| (u == unit).then_some(v))
+}
+
+impl State {
+    pub(super) fn forget(&mut self, unit: &str) {
+        self.units.remove(unit);
+        self.records.retain(|id, _| version_of(id, unit).is_none());
+        self.bad.retain(|f| f.at.unit != unit);
+    }
+
+    pub(super) fn apply(&mut self, change: Change) {
+        match change {
+            Change::Listed(unit, l) => {
+                let gone = |v: &str| {
+                    l.versions
+                        .as_ref()
+                        .is_some_and(|vs| !vs.iter().any(|have| have == v))
+                };
+                self.records
+                    .retain(|id, _| version_of(id, &unit).is_none_or(|v| !gone(v)));
+                self.bad
+                    .retain(|f| f.at.unit != unit || !(f.of_listing() || gone(&f.at.version)));
+                self.bad.extend(l.found);
+                // An entry another process wrote meanwhile (`--accept`) stays.
+                for (id, r) in l.records {
+                    self.records.entry(id).or_insert(r);
+                }
+                self.units.entry(unit).or_insert(None);
+            }
+            Change::Forget(unit) => self.forget(&unit),
+            Change::File(at, found) => {
+                self.bad.retain(|f| f.at != at);
+                self.bad.extend(found);
+            }
+            Change::Checked(unit, when) => {
+                self.units.insert(unit, Some(when));
+            }
+        }
+    }
+}
+
+/// One drive's state file and its lock.
+pub(super) struct StateFile {
+    path: PathBuf,
+    lock: PathBuf,
+}
+
+impl StateFile {
+    pub(super) fn new(paths: &Paths, drive: &DriveId) -> Self {
+        Self {
+            path: paths.verify.join(drive.key()).join("state.json"),
+            lock: paths.lock_file("verify-state"),
+        }
+    }
+
+    /// An absent file is a drive never checked. One that cannot be read is an error, never a
+    /// fresh start: that would silence every finding and take rotted records as the baseline.
+    pub(super) fn load(&self) -> Result<State> {
+        let ctx = || self.path.display().to_string();
+        let data = match std::fs::read(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(State::default()),
+            r => r.with_context(ctx)?,
+        };
+        let st: State = serde_json::from_slice(&data).with_context(ctx)?;
+        ensure!(
+            st.v == FORMAT,
+            "{}: written by another version of preserver (format {})",
+            ctx(),
+            st.v
+        );
+        Ok(st)
+    }
+
+    /// Changes the state on disk; nothing is written when `f` fails.
+    pub(super) fn edit<R>(&self, f: impl FnOnce(&mut State) -> Result<R>) -> Result<R> {
+        let _lock = status::lock(&self.lock)?;
+        let mut st = self.load()?;
+        let out = f(&mut st)?;
+        save(&self.path, &serde_json::to_vec(&st)?)
+            .with_context(|| self.path.display().to_string())?;
+        Ok(out)
+    }
+}
+
+/// Unlike `platform::write_private`, durable: a crash leaves the old file or the new one.
+fn save(path: &Path, data: &[u8]) -> io::Result<()> {
+    let dir = path.parent().unwrap_or(Path::new("."));
+    platform::private_dir_all(dir)?;
+    let tmp = path.with_extension("json.tmp");
+    let mut f = platform::private_file(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    platform::sync_dir(dir)
+}

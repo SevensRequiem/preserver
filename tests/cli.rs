@@ -68,11 +68,42 @@ fn bad_config_is_rejected_before_anything_runs() {
 }
 
 #[test]
-fn later_phases_say_so() {
-    let root = fresh_dir("phases");
-    let out = preserver(&root).args(["verify"]).output().unwrap();
-    assert!(!out.status.success());
-    assert!(stderr(&out).contains("phase 4"), "{}", stderr(&out));
+fn verify_list_exits_with_1_while_there_are_findings() {
+    let root = fresh_dir("verify");
+    write_config(&root);
+    let list = || {
+        let out = preserver(&root)
+            .args(["verify", "--list"])
+            // It reads the state only: a missing socket makes any drive lookup fail.
+            .env("DBUS_SYSTEM_BUS_ADDRESS", "unix:path=/nonexistent/bus")
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout.clone()).unwrap();
+        assert!(text.contains("not checked: kit-extra/"), "{text}");
+        (out.status.code(), text)
+    };
+    let (code, text) = list();
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("nothing checked yet"), "{text}");
+
+    let dir = root.join("home/.local/state/preserver/verify/0123ABCD");
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = |bad: &str| {
+        let json = format!(
+            r#"{{"v":1,"cursor":null,"runs":{{}},"units":{{"public/demo":"2026-12-20T10:00:00Z"}},"records":{{}},"bad":[{bad}]}}"#
+        );
+        std::fs::write(dir.join("state.json"), json).unwrap();
+    };
+    state("");
+    let (code, text) = list();
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("checked 2026-12-20"), "{text}");
+    state(
+        r#"{"unit":"public/demo","rel":"s/a.bin","version":"2026-12-01","kind":"mismatch","expect":"aa","size":3,"found":"bb"}"#,
+    );
+    let (code, text) = list();
+    assert_eq!(code, Some(1), "{text}");
+    assert!(text.contains("public/demo/2026-12-01/s/a.bin"), "{text}");
 }
 
 #[test]

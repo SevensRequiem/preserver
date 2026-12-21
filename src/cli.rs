@@ -1,7 +1,7 @@
 use crate::config::{Config, Transport, load_drives};
 use crate::paths::Paths;
-use crate::{actions, copy, daemon, personal, platform, public, queue, serve, write_iso};
-use anyhow::{Context, Result, bail};
+use crate::{actions, copy, daemon, personal, platform, public, queue, scrub, serve, write_iso};
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
@@ -140,10 +140,17 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["list", "remove"])]
         foreground: bool,
     },
-    /// Verify archive checksums
+    /// Read the public sets and the kit back and compare every file with its recorded checksum
+    ///
+    /// Writes nothing on the drive. A stopped run (Ctrl-C) goes on where it was the next time.
+    /// Exits with 1 while there are findings.
     Verify {
-        #[arg(long)]
-        repair: bool,
+        /// Print the findings of earlier runs and when each part was last checked
+        #[arg(long, conflicts_with = "accept")]
+        list: bool,
+        /// Settle a finding: a SHA256SUMS you changed yourself, or a set you removed
+        #[arg(long, value_name = "PATH")]
+        accept: Option<String>,
     },
     /// List the primary, registered and removable drives
     Drives,
@@ -244,7 +251,7 @@ fn load() -> Result<(Paths, Config)> {
 }
 
 /// # Errors
-/// Returns the failure of the subcommand, or "not implemented yet" for the ones of later phases.
+/// Returns the failure of the subcommand.
 #[expect(
     clippy::too_many_lines,
     reason = "one flat dispatch arm per subcommand"
@@ -354,7 +361,10 @@ pub fn run(cli: Cli) -> Result<()> {
             let (paths, cfg) = load()?;
             write_iso::cli(&paths, &cfg, &iso, drive.as_deref())
         }
-        Command::Verify { .. } => bail!("not implemented yet (phase 4)"),
+        Command::Verify { list, accept } => {
+            let (mut paths, cfg) = load()?;
+            scrub::cli(&mut paths, &cfg, list, accept.as_deref())
+        }
         Command::Install { uninstall } => platform::install(uninstall),
     }
 }

@@ -154,7 +154,7 @@ src/kit.rs             recovery kit assembly: inputs hash, build, swap, crash re
 dist/kit/              embedded kit text: README.txt, scripts/*.sh, restore.bat
 src/serve/{mod.rs (allowlist, connections, bind rules, .repo lines), http.rs (head parser, ranges), firewall.rs (firewalld port, Linux)}  LAN serving (§3.8)
 tools/sign-sums/       release signer (a workspace member); examples/release-key.rs: one-time key setup
-src/scrub.rs           verify [--repair], rotating quarter, par2 exec
+src/scrub/{mod.rs (verify: units, ring run, checks, CLI), state.rs (state.json: cursor, records, findings)}  §3.10
 src/tray_model.rs      platform-neutral tray state: labels, overdue (4 days), icon/status, menu items (unit-tested)
 src/platform/mod.rs    cfg re-export
 src/write_iso.rs       write an ISO to a whole disk: refusals, confirmation, write and read-back behind an Env seam (§3.9)
@@ -228,7 +228,7 @@ enum RepoFormat { Fedora, Debian, Alpine }    // enum + match: three walkers in 
 | Bandwidth | One global token bucket (default `bandwidth_mbit = 80`, 0 = off, burst 256 KiB), charged after each body read in `net` and in the gix Http backend. It counts payload bytes, so the wire is about 2–3% above; TCP backpressure keeps the link honest. `bandwidth_windows` (`from`, `to`, `mbit`, optional `days`) override it by time of day: the first window that covers the moment wins, `from == to` is 24 h, a window that wraps midnight belongs to its opening day, `mbit = 0` is unlimited. The worker re-checks the config (mtime and length) before each job and every second while one runs, so a running download changes rate within about a second; debt carries over in bytes and is paid at the new rate, and a config that stops loading keeps the last limit. A request that outlives a rate drop keeps its time checkpoint, so it counts as progress and costs no try. Personal ssh fetches are unthrottled, as now |
 | Resume | One GET per attempt for the rest of the file, with Range + If-Range (validator) and a timeout sized from the remaining bytes. Every 64 MiB of the body, or 60 s when fewer bytes arrived (the time checkpoint ends at the next 128-byte boundary), is a checkpoint: `sync_data` the part, then write the sidecar atomically. On resume: truncate the part to `offset`, restore the hashers from the midstate, continue. 200 instead of 206 means restart from 0. A part without a sidecar restarts from zero. Without Range support it is a single stream with a size-derived timeout and no resume. BLAKE3 has no public midstate, so its sources re-hash on resume. The sidecar records the fetch's expected hash (`expect`, additive, no version bump): a part whose sidecar names the same non-empty hash resumes under a new URL, and `prepare` moves such partials out of an older plan's stage before deleting it. A sidecar without `expect` resumes only under its own URL |
 | Midstate | **Persist it.** `ResumableSha256/512` wrap `sha2::compress256/512`. Checkpoints sit on 128-byte (SHA-512 block) boundaries, so the state is just the words plus the length, and the sidecar carries a version number |
-| Visibility | Versioned sets: `<set>/.staging/<plan16>/`, hardlinks from the previous version (copy on exFAT/FAT), SET.toml + SHA256SUMS, rename into place, prune to `keep`. Repo mirrors follow §3.4 |
+| Visibility | Versioned sets: `<set>/.staging/<plan16>/`, hardlinks from the previous version (copy on exFAT/FAT), SET.toml + SHA256SUMS, rename into place, prune to `keep`. A carried file, side files included, keeps the previous version's line in SHA256SUMS instead of being hashed again, so rot never gets a matching line. A pruned version is renamed to `.staging/pruned-<version>` and flushed before it is deleted, so a half-deleted one is never visible. Repo mirrors follow §3.4 |
 | Progress | The worker rewrites `<id>.json` every 1 s. The tray polls every 2 s while a worker lock is held, otherwise hourly. `queue list [--watch]`. Each run replaces `logs/<id>.log` beside the queue directory (owner-only, one line per record, 1 MiB): every failure, those of `settle` (publish, commit, kit assembly) included, not the short `error` on the job. A finished job is removed after its pass and its log stays: each run's start keeps the 200 newest logs of jobs that are gone and deletes older ones. `queue log ID` prints it; `queue show` prints it after the job JSON |
 
 **Why JSON over rusqlite or redb:**
@@ -364,6 +364,22 @@ Milestone K3a of `docs/kit-design.md`: a verified ISO from a public set, written
 | Polkit | One prompt when the read-back opens within polkit's keep window (five minutes) of the write's; a longer write asks again. Both udisks calls are `O_EXCL`, so the read fd cannot be taken before the write fd is closed |
 | Progress and stop | `write_iso::Progress`: stage (checking, writing, reading back), bytes done and total, and a stop flag checked between chunks. The CLI prints a line on each stage change and every 5 s and sets the flag on Ctrl-C, SIGTERM or SIGHUP; the GUI shows a bar and a Stop button. A stop while writing leaves a partial image, and the error says so; one pressed during the polkit prompt ends the run before the first chunk, with nothing written |
 
+### 3.10 Verifying the archive (`preserver verify`)
+
+Reads the primary back and finds rotted, missing or rewritten files. It runs in the terminal that started it, under the `preserver-verify` lock, and writes nothing on the drive. Code in `src/scrub/`. Not checked: `kit-extra/`, repo trees, git mirrors and personal archives; every report says so. It finds damage and does not repair it.
+
+| Aspect | Design |
+|---|---|
+| Host state | `~/.local/state/preserver/verify/<drive key>/state.json`, one directory per drive: the cursor, the unfinished run, the units seen with the time each was last read to its end, the digest of every version's SHA256SUMS, and the findings. Changed only as a read-modify-write under the leaf lock `verify-state`, saved as tmp + fsync + rename + directory sync. A file that cannot be read is an error, never a fresh start. `status/verify.json` holds run times and failures, not findings |
+| Units | `public/<set>` with all its versions, `.state/kit/kit` (the kit's inputs) and `kit`. A version is any plain directory named `YYYY-MM-DD[-N]`, so one that lost its SET.toml is damaged, not invisible. A version directory that is gone was pruned; a known set that is gone, or has no version left, is Missing while the catalog or `models` still wants it. A unit that cannot be listed is a finding and the run goes on |
+| Order | One ring over (unit, path, version) with one saved cursor, a position rather than a file. A run first reads the listed findings again, then goes once round from the cursor. Findings are saved at once, the cursor every 10 s. A stopped run keeps its start and the next one finishes that round |
+| Records | A version's SHA256SUMS is taken as it is on first sight and held to that digest from then on. A changed, missing or malformed one is one finding, and the version's files are not checked against it. SET.toml damage is a finding of the same kind |
+| One file | Opened beneath the archive without following links, its cached pages dropped, hashed in 1 MiB chunks. A bad file is read a second time; only if that is bad too, the drive is still mounted and the version still there is it a finding. A good second read is logged as a hint at the cable, the port or the RAM. A file hard-linked into several versions is read once (Linux) |
+| Kit | Checked under the `preserver-kit` lock an assembly and a copy take; state is saved after the lock is released. Files its SHA256SUMS does not list are counted, never called damage |
+| Limit | More than 1000 findings fail the run ("the drive is failing") and the cursor stays |
+| `--accept PATH` | Takes a changed SHA256SUMS as the new baseline, if it still is the one that was reported, or drops a set that is gone for good. A file that fails its version's sums is refused: accepting it would only hide the damage |
+| Limits of this | Rot from before the first run in a SHA256SUMS is taken as the baseline (the files it lists then fail). On Windows the cache is not dropped and a hard-linked file is read once per name; none of it has run there |
+
 ## 4. CLI
 
 **On the drive** (`<drive>/preserver/`):
@@ -377,7 +393,7 @@ Milestone K3a of `docs/kit-design.md`: a verified ISO from a public set, written
 | `kit-extra/` | your own files to keep beside the kit; assembly only ever adds kept trees to it, copies carry it with the kit and never delete from it |
 | `.state/` | drive-side state: `kit/<version>/` (the kit's verified inputs), `kit-new/` and `kit-old/` during an assembly |
 
-On the host: `~/.config/preserver/{config.toml,drives.d/,personal/{identity.age,recipient.txt}}`, `~/.local/state/preserver/{status/<job>.json,github/,local/,queue/,tofu.json}` and `~/.cache/preserver/mirrors/`.
+On the host: `~/.config/preserver/{config.toml,drives.d/,personal/{identity.age,recipient.txt}}`, `~/.local/state/preserver/{status/<job>.json,github/,local/,queue/,verify/<drive>/state.json,tofu.json}` and `~/.cache/preserver/mirrors/`.
 
 
 | Command | Notes |
@@ -389,7 +405,7 @@ On the host: `~/.config/preserver/{config.toml,drives.d/,personal/{identity.age,
 | `queue list [--watch] \| show ID \| pause [ID\|--all] \| resume [ID\|--all\|--drive ID] \| cancel ID \| retry ID \| prio ID N \| run` | new |
 | `public --list` | the sets by priority, `user-models` last, with their variants, estimated and, with the primary connected, measured |
 | `copy TARGET [-t HH:MM:SS] [--sets a,b,-c] [--size 32G] [--dry-run] [--foreground]`, `copy --list`, `copy --remove ID` | copy to a drive (id or label) or a directory, fitted to its room (§3.6); `-t` keeps a rule the daemon runs; `--remove` takes a rule id or cancels a copy job |
-| `verify [--repair]` | phase 4 |
+| `verify`, `verify --list`, `verify --accept PATH` | reads the public sets and the kit back and compares every file with its recorded hash (§3.10). Exit status 1 while there are findings or when the run failed |
 | `drives`, `open`, `tray` | list drives, open the archive folder, run the tray |
 | `install [--uninstall]` | Windows only: registers (or removes) the tray and daemon logon tasks; on Linux it names `install.sh` |
 | `serve --bind ADDR[:PORT] [--tree SET/SOURCE …] [--hours N]` | serves the drive's repo trees read-only over HTTP to the LAN until Ctrl-C (§3.8) |

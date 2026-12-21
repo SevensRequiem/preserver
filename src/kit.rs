@@ -418,7 +418,7 @@ fn litter(name: &str) -> bool {
 /// assembler writes ends in '\n'. A crash while a build wrote its sums leaves the last one
 /// torn, and no file it could name, since the sums go in first; read as a person's line it
 /// would keep the whole build in `kit-extra/`, so it is left out.
-fn parse_sums(sums: &str) -> Option<BTreeMap<String, String>> {
+pub(crate) fn parse_sums(sums: &str) -> Option<BTreeMap<String, String>> {
     let whole = sums.rfind('\n').map_or("", |i| &sums[..=i]);
     let mut files = BTreeMap::new();
     for line in whole.lines() {

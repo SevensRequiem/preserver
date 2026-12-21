@@ -7,10 +7,10 @@ mod udisks;
 
 pub(crate) use blockdev::{disk_ident, host_disks};
 pub(crate) use fs::{
-    block_size, disk_free, drop_cache, exchange, fs_type, id_matches, is_mounted, link_self,
-    open_beneath, open_regular, open_rw_regular, private_dir_all, private_dir_new, private_file,
-    private_file_new, remove_beneath, restrict_dir, set_mode, symlink, sync_dir, sync_fs,
-    sync_paths,
+    block_size, disk_free, drop_cache, exchange, fs_type, id_matches, is_mounted, link_id,
+    link_self, open_beneath, open_regular, open_rw_regular, private_dir_all, private_dir_new,
+    private_file, private_file_new, remove_beneath, restrict_dir, set_mode, symlink, sync_dir,
+    sync_fs, sync_paths,
 };
 pub(crate) use notify::notify;
 pub(crate) use signal::on_stop;

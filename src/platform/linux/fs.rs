@@ -130,6 +130,13 @@ pub(crate) fn drop_cache(f: &File) -> io::Result<()> {
     )?)
 }
 
+/// The (device, inode) of a file that has more than one hard link, so its other names can be
+/// told from other files.
+pub(crate) fn link_id(f: &File) -> io::Result<Option<(u64, u64)>> {
+    let m = f.metadata()?;
+    Ok((m.nlink() > 1).then(|| (m.dev(), m.ino())))
+}
+
 /// Swaps two paths in one step (`RENAME_EXCHANGE`). `Ok(false)` when the filesystem cannot,
 /// so the caller renames one aside instead.
 pub(crate) fn exchange(a: &Path, b: &Path) -> io::Result<bool> {
