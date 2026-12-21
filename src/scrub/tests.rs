@@ -196,6 +196,48 @@ fn a_changed_sums_file_is_one_finding_until_it_is_accepted() {
 }
 
 #[test]
+fn a_version_published_again_under_its_name_is_a_new_baseline() {
+    let fx = Fx::new();
+    let dir = "public/demo/2026-12-01";
+    let publish = |fetched: &str, a: &[u8]| {
+        let set = format!("set = \"demo\"\nfetched = \"{fetched}\"\n");
+        fx.tree(dir, &[("s/a.bin", a), ("SET.toml", set.as_bytes())]);
+    };
+    publish("2026-12-01T08:00:00Z", b"a");
+    assert_eq!(fx.found(), []);
+    std::fs::remove_dir_all(fx.path(dir)).unwrap();
+    assert_eq!(fx.found(), one("public/demo", Kind::Missing));
+    publish("2026-12-01T09:00:00Z", b"b");
+    assert_eq!(fx.found(), []);
+
+    // The new one is held to its own sums from then on.
+    let sums = "public/demo/2026-12-01/SHA256SUMS";
+    fx.rot("public/demo/2026-12-01/s/a.bin");
+    assert_eq!(
+        fx.found(),
+        one("public/demo/2026-12-01/s/a.bin", Kind::Mismatch)
+    );
+    // The same publish with other sums, as a person's `sha256sum` over the rot makes them.
+    publish("2026-12-01T09:00:00Z", b"c");
+    let changed = fx.found();
+    assert!(
+        changed.contains(&(sums.to_string(), Kind::Record)),
+        "{changed:?}"
+    );
+    // Another date in SET.toml means nothing while the sums do not vouch for it.
+    let set = "set = \"demo\"\nfetched = \"2026-12-01T10:00:00Z\"\n";
+    std::fs::write(fx.path(dir).join("SET.toml"), set).unwrap();
+    assert_eq!(fx.found(), changed);
+
+    // Accepted sums learn their publish on the next run, so the next one is told apart too.
+    publish("2026-12-01T09:00:00Z", b"c");
+    accept(&fx.file(), &fx.paths.archive(), sums).unwrap();
+    assert_eq!(fx.found(), []);
+    publish("2026-12-01T11:00:00Z", b"d");
+    assert_eq!(fx.found(), []);
+}
+
+#[test]
 fn a_sums_file_cut_short_is_a_finding_at_first_sight() {
     let fx = Fx::new();
     fx.version("public/demo", V1, &[("s/a.bin", b"a")]);
@@ -371,6 +413,41 @@ fn a_link_is_never_followed() {
         fx.found(),
         one("public/demo/2026-12-01/s/a.bin", Kind::Unreadable)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_version_that_is_no_directory_any_more_is_a_finding_not_a_prune() {
+    let fx = Fx::new();
+    let (v1, v2) = ("public/demo/2026-12-01", "public/demo/2026-12-08-2");
+    for v in [V1, V2] {
+        fx.version("public/demo", v, &[("s/a.bin", b"a")]);
+    }
+    assert_eq!(fx.found(), []);
+    // Rot known from before stays listed too: nothing says it healed.
+    fx.rot("public/demo/2026-12-01/s/a.bin");
+    let rotted = ("public/demo/2026-12-01/s/a.bin".to_string(), Kind::Mismatch);
+    assert_eq!(fx.found(), std::slice::from_ref(&rotted));
+
+    let aside = fx.paths.mnt.join("aside");
+    std::fs::rename(fx.path(v1), &aside).unwrap();
+    std::fs::write(fx.path(v1), b"").unwrap();
+    let both = [(v1.to_string(), Kind::Unreadable), rotted];
+    assert_eq!(fx.found(), both);
+    assert_eq!(fx.file().load().unwrap().records.len(), 2);
+    std::fs::remove_file(fx.path(v1)).unwrap();
+    std::os::unix::fs::symlink(&aside, fx.path(v1)).unwrap();
+    assert_eq!(fx.found(), both, "not read through the link");
+    assert!(accept(&fx.file(), &fx.paths.archive(), v1).is_err());
+
+    // The only version left is no reason to call the set gone.
+    std::fs::remove_dir_all(fx.path(v2)).unwrap();
+    assert_eq!(fx.found(), both);
+
+    std::fs::remove_file(fx.path(v1)).unwrap();
+    std::fs::rename(&aside, fx.path(v1)).unwrap();
+    fx.rot("public/demo/2026-12-01/s/a.bin");
+    assert_eq!(fx.found(), []);
 }
 
 #[test]

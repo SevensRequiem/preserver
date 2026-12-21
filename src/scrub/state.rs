@@ -97,7 +97,20 @@ pub(super) struct Round {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Record {
+    /// Which publish the list is from (`fetched` of SET.toml): a version deleted by hand and
+    /// published again on the same day gets the same name. Empty when SET.toml did not match
+    /// the list.
+    #[serde(default)]
+    pub key: String,
     pub sha256: String,
+}
+
+impl Record {
+    /// Whether `new`, just read, is this list unchanged or the list of another publish.
+    pub(super) fn allows(&self, new: &Record) -> bool {
+        self.sha256 == new.sha256
+            || !(self.key.is_empty() || new.key.is_empty() || self.key == new.key)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,9 +185,15 @@ impl State {
                 self.bad
                     .retain(|f| f.at.unit != unit || !(f.of_listing() || gone(&f.at.version)));
                 self.bad.extend(l.found);
-                // An entry another process wrote meanwhile (`--accept`) stays.
                 for (id, r) in l.records {
-                    self.records.entry(id).or_insert(r);
+                    match self.records.get(&id) {
+                        // One another process wrote meanwhile (`--accept`) stays, and a key is
+                        // not lost to a SET.toml damaged since.
+                        Some(have) if r.key.is_empty() || !have.allows(&r) => {}
+                        _ => {
+                            self.records.insert(id, r);
+                        }
+                    }
                 }
                 self.units.entry(unit).or_insert(None);
             }

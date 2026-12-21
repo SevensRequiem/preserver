@@ -12,7 +12,7 @@ use crate::kit;
 use crate::paths::Paths;
 use crate::platform::{self, DriveAt};
 use crate::public::gb;
-use crate::public::versioned::{plain_dirs, read_meta, regular_files};
+use crate::public::versioned::{SetFile, plain_dirs, read_meta, regular_files};
 use crate::resolve::hex;
 use crate::status;
 use anyhow::{Context, Result, anyhow, bail};
@@ -129,7 +129,8 @@ fn is_version(name: &str) -> bool {
 
 /// The versions of a unit, or `None` when it is gone: its directory, or every version in it
 /// (a prune always leaves one). A version is known by its name alone: one that lost its
-/// SET.toml is damaged, not absent. The kit is its own one version, without a name.
+/// SET.toml, or is no directory any more, is damaged, not absent. The kit is its own one
+/// version, without a name.
 fn versions(dir: &Path, unit: &str) -> io::Result<Option<Vec<String>>> {
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -140,10 +141,8 @@ fn versions(dir: &Path, unit: &str) -> io::Result<Option<Vec<String>>> {
     }
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir)? {
-        let e = e?;
-        if let Ok(name) = e.file_name().into_string()
+        if let Ok(name) = e?.file_name().into_string()
             && is_version(&name)
-            && e.file_type()?.is_dir()
         {
             out.push(name);
         }
@@ -226,13 +225,13 @@ impl Run<'_> {
         }
     }
 
-    /// The lines of a version's SHA256SUMS and its digest, or what is wrong with it.
+    /// The lines of a version's SHA256SUMS and its record, or what is wrong with it.
     fn sums(
         &self,
         st: &State,
         unit: &str,
         version: &str,
-    ) -> Result<(BTreeMap<String, String>, String), Box<Finding>> {
+    ) -> Result<(BTreeMap<String, String>, Record), Box<Finding>> {
         let at = at(unit, version, SUMS);
         let rel = at.path();
         let mut bad = Box::new(Finding {
@@ -253,20 +252,32 @@ impl Run<'_> {
             }
         };
         bad.size = Some(data.len() as u64);
-        let digest = hex(&Sha256::digest(&data));
-        if let Some(r) = st.records.get(&format!("{unit}/{version}"))
-            && r.sha256 != digest
-        {
-            bad.expect.clone_from(&r.sha256);
-            bad.found = digest;
-            return Err(bad);
-        }
+        let sha256 = hex(&Sha256::digest(&data));
         // `parse_sums` leaves out a line cut short; published sums end in a newline.
         let lines = String::from_utf8(data)
             .ok()
             .filter(|t| t.ends_with('\n'))
             .and_then(|t| kit::parse_sums(&t));
-        lines.map(|l| (l, digest)).ok_or_else(|| {
+        // Only a SET.toml these very sums vouch for can say they are from another publish.
+        let key = lines
+            .as_ref()
+            .filter(|_| unit != KIT)
+            .and_then(|l| l.get("SET.toml"))
+            .and_then(|sum| {
+                let set = read_meta(&self.archive.join(unit).join(version).join("SET.toml"));
+                set.ok().filter(|d| hex(&Sha256::digest(d)) == *sum)
+            })
+            .and_then(|d| toml::from_slice::<SetFile>(&d).ok())
+            .map_or_else(String::new, |s| s.fetched);
+        let record = Record { key, sha256 };
+        if let Some(r) = st.records.get(&format!("{unit}/{version}"))
+            && !r.allows(&record)
+        {
+            bad.expect.clone_from(&r.sha256);
+            bad.found = record.sha256;
+            return Err(bad);
+        }
+        lines.map(|l| (l, record)).ok_or_else(|| {
             bad.found = "not a list of checksums".into();
             bad
         })
@@ -304,11 +315,24 @@ impl Run<'_> {
         let mut l = Listing::default();
         let (mut kept, mut entries) = (Vec::new(), Vec::new());
         for v in versions {
+            // Before anything in it is read: opening SHA256SUMS would follow a link here.
+            let dir = std::fs::symlink_metadata(self.archive.join(unit).join(&v));
+            if dir.is_ok_and(|m| !m.is_dir()) {
+                l.found.push(Finding {
+                    at: at(unit, &v, ""),
+                    kind: Kind::Unreadable,
+                    expect: String::new(),
+                    size: None,
+                    found: "not a plain directory".into(),
+                });
+                kept.push(v);
+                continue;
+            }
             let read = self.sums(st, unit, &v).or_else(|_| self.sums(st, unit, &v));
             let mut lines = match read {
-                Ok((lines, sha256)) => {
+                Ok((lines, record)) => {
                     if unit != KIT {
-                        l.records.push((format!("{unit}/{v}"), Record { sha256 }));
+                        l.records.push((format!("{unit}/{v}"), record));
                     }
                     lines
                 }
@@ -675,7 +699,9 @@ fn accept(file: &StateFile, archive: &Path, path: &str) -> Result<String> {
             st.bad.retain(|b| b.at != f.at);
             st.records.insert(
                 format!("{unit}/{}", f.at.version),
+                // The next run adds the key.
                 Record {
+                    key: String::new(),
                     sha256: f.found.clone(),
                 },
             );
