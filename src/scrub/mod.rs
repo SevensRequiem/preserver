@@ -1500,6 +1500,7 @@ impl<'a> Run<'a> {
             self.halt_if_gone()?;
         }
         let public = at("public", "", "");
+        let partly = err.is_some();
         let found = err.map(|found| Finding {
             at: public.clone(),
             kind: Kind::Unreadable,
@@ -1522,12 +1523,22 @@ impl<'a> Run<'a> {
         self.total = self.round.budget.unwrap_or(total);
         self.flush(true)?;
 
-        let st = self.file.load()?;
-        units.extend(st.units.into_keys());
         // A tree lost before the first run that would have seen it.
         let recorded = self.book.load()?;
         let lost = |u: &&str| recorded.keys().any(|k| below(k, u));
         units.extend(personal::UNITS.into_iter().filter(lost).map(String::from));
+        // Before the run reads anything: one that ends early must not leave out what it did not
+        // get to.
+        let st = self.file.edit(|st| {
+            // What could not be listed now may still be there.
+            if !partly {
+                st.unread.clear();
+            }
+            let new = units.iter().filter(|u| !st.units.contains_key(*u));
+            st.unread.extend(new.cloned());
+            Ok(st.clone())
+        })?;
+        units.extend(st.units.into_keys());
         let listed: BTreeSet<Pos> = st.bad.into_iter().map(|f| f.at).collect();
         for unit in units
             .iter()
@@ -1963,7 +1974,8 @@ pub(crate) enum Covered {
     Never,
     /// Some unit was never read to its end.
     Part,
-    /// All of it since then.
+    /// Every unit the last run saw was read to its end since then. What was written after that
+    /// run looked is not in it.
     Since(Timestamp),
 }
 
@@ -1998,6 +2010,7 @@ pub(crate) fn overview(paths: &Paths, cfg: &Config) -> Result<Overview> {
             None => Covered::Never,
             // An unfinished unit sorts first.
             Some(None) => Covered::Part,
+            Some(Some(_)) if !st.unread.is_empty() => Covered::Part,
             Some(Some(t)) => Covered::Since(t),
         },
         findings: Vec::new(),
@@ -2046,6 +2059,9 @@ fn listing(help: &Help, st: &State) -> String {
             |t| format!("checked {}", t.strftime("%Y-%m-%d")),
         );
         let _ = writeln!(out, "{unit:<32} {when}");
+    }
+    for unit in &st.unread {
+        let _ = writeln!(out, "{unit:<32} not read yet");
     }
     out + &findings(help, &st.bad) + NOT_CHECKED
 }

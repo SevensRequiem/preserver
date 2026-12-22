@@ -1783,6 +1783,87 @@ fn the_overview_says_what_was_read_and_what_to_do() {
     assert!(f.help.contains("preserver verify --accept"), "{}", f.help);
 }
 
+#[test]
+fn a_unit_no_run_got_to_is_not_counted_as_read() {
+    let fx = Fx::new();
+    let cfg = Config::parse("owners = [\"a\"]\nprimary_uuid = \"0123-ABCD\"\n").unwrap();
+    let covered = || overview(&fx.paths, &cfg).unwrap().covered;
+    let quarter = || {
+        let sum = run(&Env {
+            paths: &fx.paths,
+            drive: &fx.drive,
+            id: BY_HAND,
+            full: false,
+            wanted: &|_| true,
+            here: &|| true,
+            stop: &|| false,
+            say: &|_| {},
+            progress: &|_| {},
+        });
+        assert_eq!(sum.unwrap().bad, []);
+    };
+    let known = || {
+        let st = fx.file().load().unwrap();
+        let read = st.units.into_iter().map(|(u, t)| (u, t.is_some()));
+        (read.collect::<Vec<_>>(), Vec::from_iter(st.unread))
+    };
+    let read = |u: &str| (u.to_string(), true);
+    // The last file of each spends the budget, so a run ends with a unit read to its end.
+    let set = |unit: &str| fx.version(unit, V1, &[("s/a.bin", &[7; 10_000])]);
+    set("public/b");
+    set("public/c");
+    quarter();
+    assert_eq!(known(), (vec![read("public/b")], vec!["public/c".into()]));
+    assert_eq!(covered(), Covered::Part);
+    let help = Help {
+        wanted: &|_| true,
+        paths: &fx.paths,
+    };
+    let list = listing(&help, &fx.file().load().unwrap());
+    assert!(list.contains("not read yet"), "{list}");
+    quarter();
+    assert!(matches!(covered(), Covered::Since(_)));
+
+    // One that came behind the cursor: seen by the next run, which reads public/c.
+    let after_b = || {
+        let back = |st: &mut State| {
+            st.cursor = Some(at("public/b", V1, "s/a.bin"));
+            Ok(())
+        };
+        fx.file().edit(back).unwrap();
+        quarter();
+    };
+    set("public/a");
+    after_b();
+    assert_eq!(known().1, ["public/a"]);
+    assert_eq!(covered(), Covered::Part);
+
+    // One that is gone again is no longer waited for.
+    std::fs::remove_dir_all(fx.path("public/a")).unwrap();
+    set("public/a2");
+    after_b();
+    assert_eq!(known().1, ["public/a2"]);
+    quarter();
+    assert_eq!(known().1, [""; 0]);
+    assert!(matches!(covered(), Covered::Since(_)));
+}
+
+/// Noted as unread, a tree without its live.tsv is still no known one that lost it.
+#[test]
+fn a_tree_in_its_first_mirror_run_is_unread_and_no_finding() {
+    let fx = Fx::new();
+    let cfg = Config::parse("owners = [\"a\"]\nprimary_uuid = \"0123-ABCD\"\n").unwrap();
+    fx.version("public/b", V1, &[("s/a.bin", b"a")]);
+    std::fs::create_dir_all(fx.path(TREE).join(".preserver")).unwrap();
+    std::fs::create_dir_all(fx.path(GIT)).unwrap();
+    for _ in 0..3 {
+        assert_eq!(fx.found(), []);
+        let st = fx.file().load().unwrap();
+        assert_eq!(st.unread, BTreeSet::from([TREE.into(), GIT.into()]));
+        assert_eq!(overview(&fx.paths, &cfg).unwrap().covered, Covered::Part);
+    }
+}
+
 const BUNDLE: &str = "github-repos-personal/o/r/2026-12-01.bundle.age";
 
 impl Fx {

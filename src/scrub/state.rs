@@ -164,6 +164,10 @@ pub(super) struct State {
     pub runs: BTreeMap<String, Round>,
     /// The units seen on the drive, with the last time a run got to the end of each.
     pub units: BTreeMap<String, Option<Timestamp>>,
+    /// The units the last run saw that no run has listed. Not in `units`: a tree or mirror known
+    /// there is damaged when its list is gone, and one of these may be in its first mirror run.
+    #[serde(default)]
+    pub unread: BTreeSet<String>,
     /// The SHA256SUMS of each version (`<unit>/<version>`) and the live.tsv of each repo tree
     /// (`<unit>/`) as first seen or accepted.
     pub records: BTreeMap<String, Record>,
@@ -181,6 +185,7 @@ impl Default for State {
             cursor: None,
             runs: BTreeMap::new(),
             units: BTreeMap::new(),
+            unread: BTreeSet::new(),
             records: BTreeMap::new(),
             bad: Vec::new(),
             told: BTreeSet::new(),
@@ -226,6 +231,7 @@ fn version_of<'a>(record: &'a str, unit: &str) -> Option<&'a str> {
 impl State {
     pub(super) fn forget(&mut self, unit: &str) {
         self.units.remove(unit);
+        self.unread.remove(unit);
         self.records.retain(|id, _| version_of(id, unit).is_none());
         self.bad.retain(|f| f.at.unit != unit);
     }
@@ -262,6 +268,7 @@ impl State {
                         }
                     }
                 }
+                self.unread.remove(&unit);
                 self.units.entry(unit).or_insert(None);
             }
             Change::Forget(unit) => self.forget(&unit),

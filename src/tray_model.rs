@@ -229,7 +229,7 @@ fn check_label(i: &Inputs) -> Option<String> {
     }
     parts.push(match o.covered {
         Covered::Since(t) => format!(
-            "all read since {}",
+            "every part it saw read through since {}",
             t.to_zoned(i.tz.clone()).strftime("%b %-d")
         ),
         Covered::Part | Covered::Never => "not all read yet".into(),
@@ -877,7 +877,10 @@ mod tests {
         );
         assert_eq!(
             m.check_label.as_deref(),
-            Some("Last check: Nov 12 03:10, 2 damaged files, all read since Oct 20")
+            Some(
+                "Last check: Nov 12 03:10, 2 damaged files, every part it saw read through since \
+                 Oct 20"
+            )
         );
         assert!(is_on(&m, &Command::Repair));
 
@@ -903,7 +906,10 @@ mod tests {
         assert!(!is_on(&m, &Command::Repair));
         assert_eq!(
             m.check_label.as_deref(),
-            Some("Last check: Nov 12 03:10, no damage found, all read since Oct 20")
+            Some(
+                "Last check: Nov 12 03:10, no damage found, every part it saw read through since \
+                 Oct 20"
+            )
         );
     }
 
