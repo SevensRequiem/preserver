@@ -245,7 +245,7 @@ pub(crate) fn plan(env: &Env, free: u64, up: &Upstream) -> Result<(Repair, Vec<F
     for m in rep.files.iter_mut().filter(|m| want.contains(&m.sum)) {
         let reuse = held.remove(&m.sum).unwrap_or_default();
         m.url = upstream(env, up, &versions, m, &reuse)?;
-        let f = Fetch {
+        let mut f = Fetch {
             url: m.url.clone(),
             dest: dir.join(&m.sum),
             size: None,
@@ -253,8 +253,19 @@ pub(crate) fn plan(env: &Env, free: u64, up: &Upstream) -> Result<(Repair, Vec<F
             expect: Expect::Sha256(unhex(&m.sum)?),
             reuse,
         };
-        // A part goes on from the network alone. One left from before there was a copy at hand
-        // would keep that copy from being tried.
+        // A part goes on from the network alone, without a look at the copies at hand. So they
+        // are read here, and the part goes only once one of them is good: a large file whose
+        // copies are all bad has to get on from run to run.
+        if !f.url.is_empty() && f.part().exists() {
+            let mut good = None;
+            for p in &f.reuse {
+                if holds(p, &m.sum, env.stop)? {
+                    good = Some(p.clone());
+                    break;
+                }
+            }
+            f.reuse = good.into_iter().collect();
+        }
         if f.url.is_empty() || !f.reuse.is_empty() {
             remove_any(&f.sidecar())?;
             remove_any(&f.part())?;

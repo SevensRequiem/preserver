@@ -265,6 +265,46 @@ fn a_crash_before_the_rename_leaves_the_old_file_and_no_second_download() {
     assert_eq!(std::fs::read(new.join("src/a.bin")).unwrap(), A);
 }
 
+/// A part goes only for a candidate that is good, else a large file starts over each night.
+#[test]
+fn a_started_download_is_kept_until_a_copy_proves_good() {
+    let fx = Fx::new();
+    let (new, old) = fx.two();
+    unlink(&new.join("src/a.bin"));
+    rot(&new.join("src/a.bin"));
+    assert_eq!(fx.verify().len(), 1);
+    let candidate = old.join("src/a.bin");
+    rot(&candidate);
+    let id = fx
+        .env
+        .store
+        .enqueue(&JobKind::Repair, &fx.drive, 0, true)
+        .unwrap();
+    let job = fx.env.store.job(&id).unwrap();
+    let name = sha_hex(A);
+    let part = fx.env.paths.mnt.join(REPAIR).join(format!("{name}.part"));
+    let side = part.with_file_name(format!("{name}.part.json"));
+    write(&part, b"the by");
+    write(&side, b"{}");
+    let planned = || {
+        fx.env.with(&fx.cat, (900 * GB, 1000 * GB), |p| {
+            match p.plan(&job, &fx.env.paths.mnt, &[], &never).unwrap() {
+                Work::Fetch(p) => p.fetches,
+                Work::Run(_) => panic!("a repair is a batch of downloads"),
+            }
+        })
+    };
+    let fetches = planned();
+    assert_eq!(fetches[0].sidecar(), side);
+    assert!(!fetches[0].url.is_empty());
+    assert_eq!(fetches[0].reuse, Vec::<PathBuf>::new());
+    assert!(part.is_file() && side.is_file());
+
+    rot(&candidate);
+    assert_eq!(planned()[0].reuse, [candidate]);
+    assert!(!part.exists() && !side.exists());
+}
+
 #[test]
 fn a_version_with_damaged_records_is_left_alone() {
     let fx = Fx::new();
