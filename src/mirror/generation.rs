@@ -474,9 +474,13 @@ fn roll(tree: &Path, j: &Journal, exch: bool, tick: Tick) -> Result<()> {
     let meta = stage.join("meta");
     let mut todo = Vec::new();
     for (i, s) in j.steps.iter().enumerate() {
-        if exact(&meta, s)? {
+        // After an exchange the staged name holds what was live, maybe a file that is replaced
+        // because the drive cannot read it: an error is one only when the live copy is not good.
+        let staged = exact(&meta, s);
+        if matches!(staged, Ok(true)) {
             todo.push(i);
         } else if !exact(tree, s)? {
+            staged?;
             bail!(
                 "{:?}: neither the staged nor the live copy matches the swap journal, so nothing \
                  was renamed; remove {} and {} to start this generation over",
@@ -488,8 +492,10 @@ fn roll(tree: &Path, j: &Journal, exch: bool, tick: Tick) -> Result<()> {
     }
     let live = live_path(tree);
     let staged_live = stage.join("live.tsv");
-    let install = read_header(&live)?.map(|h| h.generation).as_ref() != Some(&j.generation);
-    if install && read_header(&staged_live)?.map(|h| h.generation).as_ref() != Some(&j.generation) {
+    // Also over a list of the same generation: prune goes by the live one, and a line that rotted
+    // there would cost the file it was about.
+    let install = read_header(&staged_live)?.map(|h| h.generation).as_ref() == Some(&j.generation);
+    if !install && read_header(&live)?.map(|h| h.generation).as_ref() != Some(&j.generation) {
         bail!("{} is not for this generation", staged_live.display());
     }
     for i in todo {
@@ -938,9 +944,9 @@ enum Have {
 #[derive(Debug)]
 struct Want {
     entry: Entry,
-    /// The live tree holds something else at this path (another version of the file, a
-    /// directory, a file where a directory goes): the file lands in the stage's `incoming/`
-    /// and is swapped in with the metadata.
+    /// The live tree holds something else at this path (another version of the file, a damaged
+    /// one, a directory, a file where a directory goes): the file lands in the stage's
+    /// `incoming/` and is swapped in with the metadata.
     incoming: bool,
     /// This generation writes the file at `dest`: it is not the previous live.tsv's, or a
     /// fetch landed it. Only these need flushing before the swap.
@@ -949,8 +955,11 @@ struct Want {
 }
 
 /// One run of a generation: stage and verify the metadata, walk it, land the payload it names,
-/// then swap the metadata in. Nothing the live tree's metadata names is touched before the swap.
+/// then swap the metadata in. Nothing the live tree's metadata names is touched before the swap,
+/// a damaged file neither.
 pub(crate) struct Gen {
+    /// Payload paths verify found damaged: hashed before they are taken for good.
+    pub suspects: HashSet<String>,
     tree: PathBuf,
     base: String,
     anchor: Anchor,
@@ -1063,6 +1072,14 @@ fn holds(path: &Path, c: Check) -> Result<bool> {
     }
 }
 
+/// `holds` for a live file that may be damaged: one the drive cannot read is.
+fn sound(path: &Path, c: Check) -> bool {
+    holds(path, c).unwrap_or_else(|e| {
+        tracing::warn!("{e:#}: taken for damaged");
+        false
+    })
+}
+
 /// `path` is a regular file of `size` bytes.
 fn present(path: &Path, size: u64) -> Result<bool> {
     match fs::symlink_metadata(path) {
@@ -1141,6 +1158,7 @@ pub(crate) fn begin(tree: &Path, base: &str, anchor: Anchor) -> Result<Gen> {
     }
     let current = live_gen(tree)?.as_ref() == Some(&generation);
     let g = Gen {
+        suspects: HashSet::new(),
         tree: tree.to_path_buf(),
         base: base.to_string(),
         anchor,
@@ -1383,8 +1401,11 @@ impl Gen {
     }
 
     /// Where each file lands and whether it is there already, by the live tree and the done
-    /// ledger. Files in the way that are not trusted are deleted here, so a fetch that fails
-    /// leaves nothing that could be taken for it.
+    /// ledger. A live file that is damaged stays, and a good one is staged for the swap: one of
+    /// the wrong size, and one that is a suspect or that live.tsv lists wrongly, if its bytes are
+    /// not the ones the metadata names. They are read here, so what is missing is known before
+    /// the budget is looked at. Other files in the way that are not trusted are deleted, so a
+    /// fetch that fails leaves nothing that could be taken for it.
     fn classify(&mut self, files: Vec<Entry>) -> Result<()> {
         let lp = live_path(&self.tree);
         let live = if fs::symlink_metadata(&lp).is_ok() {
@@ -1415,12 +1436,21 @@ impl Gen {
         let mut kept = Vec::new();
         for entry in files {
             let old = live.get(entry.path.as_str());
-            let mut incoming = old.is_some_and(|l| **l != entry)
-                || blocked(&self.tree, parent(&entry.path), &mut memo)?;
+            let same = old.is_some_and(|l| **l == entry);
+            // One generation names the same files each time: a line that differs has rotted.
+            let ours = same || self.current;
+            let mut incoming =
+                (old.is_some() && !ours) || blocked(&self.tree, parent(&entry.path), &mut memo)?;
             let in_tree = rel_path(&self.tree, &entry.path);
             if !incoming {
                 match fs::symlink_metadata(&in_tree) {
                     Ok(m) if m.is_dir() => incoming = true,
+                    Ok(m) if ours => {
+                        let doubt = !same || self.suspects.contains(&entry.path);
+                        incoming = !m.is_file()
+                            || m.len() != entry.size
+                            || (doubt && !sound(&in_tree, entry.check));
+                    }
                     Ok(m) if !m.is_file() => remove_any(&in_tree)?,
                     _ => {}
                 }
@@ -1437,7 +1467,7 @@ impl Gen {
             w.lands |= known;
             w.have = match fs::symlink_metadata(&dest) {
                 Ok(m) if m.is_file() && m.len() == w.entry.size => {
-                    if (old.is_some() && !incoming) || known {
+                    if (ours && !incoming) || known {
                         Have::Yes
                     } else {
                         Have::Suspect
@@ -1629,8 +1659,8 @@ impl Gen {
     /// Swaps the generation in: the anchor files are checked once more (`swap_steps`), every
     /// payload file must be there and the changed ones move from `incoming/` to the stage;
     /// then the journal, the swap, the new `live.tsv` and prune. When the generation is live
-    /// already, only the swap paths the live tree no longer holds exactly are swapped, and with
-    /// none the stage is dropped.
+    /// already and the tree holds all of it, the stage is dropped. With anything to replace every
+    /// swap path goes along: prune spares only those the journal names.
     pub(crate) fn commit(&mut self) -> Result<()> {
         if self.phase != Phase::Ready {
             bail!("the generation is not complete");
@@ -1638,14 +1668,14 @@ impl Gen {
         let stage = self.stage();
         let meta = stage.join("meta");
         let mut steps = self.swap_steps(&meta)?;
-        if self.current {
-            let mut damaged = Vec::new();
-            for s in steps {
-                if !exact(&self.tree, &s)? {
-                    damaged.push(s);
-                }
+        if self.current && !self.want.iter().any(|w| w.incoming) {
+            let mut whole = true;
+            for s in &steps {
+                whole = whole && exact(&self.tree, s)?;
             }
-            steps = damaged;
+            if whole {
+                steps.clear();
+            }
         }
         for w in &self.want {
             if !present(&self.dest(w), w.entry.size)? {
@@ -1655,7 +1685,9 @@ impl Gen {
         for w in self.want.iter().filter(|w| w.incoming) {
             let (p, from) = (&w.entry.path, self.dest(w));
             if !holds(&from, w.entry.check)? {
-                bail!("{p}: the staged file no longer matches");
+                // Its line in done.tsv vouches for it, so left there it would fail every run.
+                remove_any(&from)?;
+                bail!("{p}: the staged file no longer matches; the next run fetches it again");
             }
             clear_way(&meta, parent(p))?;
             let to = rel_path(&meta, p);
@@ -1843,6 +1875,40 @@ mod tests {
         (j, want)
     }
 
+    /// The new generation is live already and gets a good `pool/a.deb` for a damaged one, which
+    /// (but for root) cannot even be read. In live.tsv the line of a good file has rotted.
+    fn setup_heal(tree: &Path) -> (Journal, BTreeMap<String, Vec<u8>>) {
+        put_file(tree, "pool/a.deb", b"X");
+        put_file(tree, "pool/new.deb", b"NEW");
+        #[cfg(unix)]
+        lock(&tree.join("pool/a.deb"));
+        fs::create_dir_all(book(tree)).unwrap();
+        let rotted = [entry("pool/a.deb", b"A"), entry("pool/nev.deb", b"NEW")];
+        write_tsv(&live_path(tree), Some(&header(NEW, 2)), &rotted).unwrap();
+        let stage = stage_dir(tree, NEW);
+        put_file(&stage.join("meta"), "pool/a.deb", b"A");
+        let live = [entry("pool/a.deb", b"A"), entry("pool/new.deb", b"NEW")];
+        write_tsv(&stage.join("live.tsv"), Some(&header(NEW, 2)), &live).unwrap();
+        let staged_live = fs::read(stage.join("live.tsv")).unwrap();
+        let j = Journal {
+            generation: NEW.to_string(),
+            steps: vec![step("pool/a.deb", "pool/a.deb", &[("pool/a.deb", b"A")])],
+        };
+        let want = [
+            (".preserver/live.tsv", staged_live),
+            ("pool/a.deb", b"A".to_vec()),
+            ("pool/new.deb", b"NEW".to_vec()),
+        ];
+        (j, want.map(|(k, v)| (k.to_string(), v)).into())
+    }
+
+    /// Takes the right to read a file away: opening it fails, for all but root.
+    #[cfg(unix)]
+    fn lock(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
     /// A tick that fails from call `n + 1` on: a crash before that operation.
     fn crash_after(n: usize) -> impl FnMut() -> io::Result<()> {
         let mut c = 0;
@@ -1858,7 +1924,10 @@ mod tests {
 
     #[test]
     fn swap_recovers_from_every_crash_point() {
-        for exch in [true, false] {
+        type Setup = fn(&Path) -> (Journal, BTreeMap<String, Vec<u8>>);
+        let new: (Setup, usize) = (setup, 8);
+        let heal: (Setup, usize) = (setup_heal, 5);
+        for (exch, (setup, points)) in [(true, new), (false, new), (true, heal), (false, heal)] {
             let mut n = 0;
             loop {
                 let mut m = 0;
@@ -1884,7 +1953,7 @@ mod tests {
                     m += 1;
                 };
                 if finished {
-                    assert!(n > 8, "only {n} crash points");
+                    assert!(n > points, "only {n} crash points");
                     break;
                 }
                 n += 1;
@@ -2282,7 +2351,10 @@ mod tests {
         walk: &mut Walk<'_>,
         room: u64,
     ) -> Result<End> {
-        let mut g = begin(tree, BASE, anchor)?;
+        finish(begin(tree, BASE, anchor)?, up, walk, room)
+    }
+
+    fn finish(mut g: Gen, up: &mut Up, walk: &mut Walk<'_>, room: u64) -> Result<End> {
         let mut ok = Vec::new();
         loop {
             match g.next(&ok, walk, room, "ext4")? {
@@ -2304,6 +2376,13 @@ mod tests {
 
     fn drive(tree: &Path, anchor: Anchor, up: &mut Up) -> End {
         drive_with(tree, anchor, up, &mut test_walk, u64::MAX).unwrap()
+    }
+
+    /// `drive` when verify has findings about `suspects`.
+    fn heal(tree: &Path, anchor: Anchor, up: &mut Up, suspects: &[&str], room: u64) -> End {
+        let mut g = begin(tree, BASE, anchor).unwrap();
+        g.suspects = suspects.iter().map(|p| (*p).to_string()).collect();
+        finish(g, up, &mut test_walk, room).unwrap()
     }
 
     /// The tree without its bookkeeping: what a package manager sees.
@@ -2562,6 +2641,145 @@ mod tests {
         assert_eq!(visible(tree), before);
         assert!(!stage.exists());
         assert!(!done_path(tree).exists());
+    }
+
+    #[test]
+    fn a_damaged_live_file_stays_until_its_replacement_is_swapped_in() {
+        let tmp = TempDir::new();
+        let tree = &tmp.path().join("tree");
+        let mut up = Up::default();
+        let a = up.publish(&AB, "1");
+        let generation = gen_of(&a);
+        assert_eq!(drive(tree, a, &mut up), End::Committed);
+        let good = visible(tree);
+        up.take_hits();
+
+        // Same length or not, with a finding or (the shorter one) without, upstream has it or not.
+        for (bad, suspects) in [
+            (&b"aXa"[..], &["pool/a"][..]),
+            (b"a", &["pool/a"]),
+            (b"a", &[]),
+        ] {
+            fs::write(tree.join("pool/a"), bad).unwrap();
+            let mut damaged = good.clone();
+            damaged.insert("pool/a".into(), bad.to_vec());
+            let a = up.publish(&AB, "1");
+            // It is known to be missing before the budget is looked at.
+            assert_eq!(heal(tree, a, &mut up, suspects, 2), End::Over(3, 2));
+            assert_eq!(visible(tree), damaged);
+            for served in [None, Some(b"evil".to_vec())] {
+                let a = up.publish(&AB, "1");
+                up.files.remove("pool/a");
+                up.files.extend(served.map(|b| ("pool/a".to_string(), b)));
+                assert_eq!(heal(tree, a, &mut up, suspects, 3), End::Stopped);
+                assert_eq!(visible(tree), damaged);
+            }
+            up.take_hits();
+            let a = up.publish(&AB, "1");
+            assert_eq!(heal(tree, a, &mut up, suspects, 3), End::Committed);
+            assert_eq!(up.take_hits(), ["pool/a"]);
+            assert_eq!(visible(tree), good);
+            assert_eq!(live_gen(tree).unwrap().as_ref(), Some(&generation));
+            assert!(!staging_root(tree).join(&generation[..16]).exists());
+        }
+
+        // One that is good after all, and one a new generation still names.
+        let a = up.publish(&AB, "1");
+        assert_eq!(heal(tree, a, &mut up, &["pool/a"], 0), End::Committed);
+        assert_eq!(up.take_hits(), Vec::<String>::new());
+        fs::write(tree.join("pool/a"), b"aXa").unwrap();
+        let b = up.publish(&[AB[0], ("pool/z", b"z")], "2");
+        assert_eq!(heal(tree, b, &mut up, &["pool/a"], 4), End::Committed);
+        assert_eq!(up.take_hits(), [LIST, "pool/a", "pool/z"]);
+        assert_eq!(visible(tree)["pool/a"], b"aaa");
+    }
+
+    #[test]
+    fn what_was_staged_for_a_damaged_file_is_not_fetched_twice() {
+        let tmp = TempDir::new();
+        let tree = &tmp.path().join("tree");
+        let mut up = Up::default();
+        let a = up.publish(&AB, "1");
+        let staged = stage_dir(tree, &gen_of(&a)).join("incoming/pool/a");
+        assert_eq!(drive(tree, a, &mut up), End::Committed);
+        let good = visible(tree);
+        for rots in [false, true] {
+            fs::write(tree.join("pool/a"), b"aXa").unwrap();
+            fs::write(tree.join("pool/b/c"), b"longer").unwrap();
+            let a = up.publish(&AB, "1");
+            up.files.remove("pool/b/c");
+            let suspects = ["pool/a", "pool/b/c"];
+            assert_eq!(heal(tree, a, &mut up, &suspects, 5), End::Stopped);
+            assert_eq!(fs::read(tree.join("pool/a")).unwrap(), b"aXa");
+            assert_eq!(fs::read(tree.join("pool/b/c")).unwrap(), b"longer");
+            assert_eq!(done_paths(tree), ["pool/a"]);
+            up.take_hits();
+            let mut want = vec!["pool/b/c"];
+            if rots {
+                // Refused at the swap, and then it is fetched again.
+                fs::write(&staged, b"aYa").unwrap();
+                let mut g = begin(tree, BASE, up.publish(&AB, "1")).unwrap();
+                g.suspects = suspects.map(String::from).into();
+                let err = finish(g, &mut up, &mut test_walk, 5).unwrap_err();
+                assert!(err.to_string().contains("no longer matches"), "{err}");
+                assert_eq!(fs::read(tree.join("pool/a")).unwrap(), b"aXa");
+                want.push("pool/a");
+            }
+            let a = up.publish(&AB, "1");
+            assert_eq!(heal(tree, a, &mut up, &suspects, 5), End::Committed);
+            assert_eq!(up.take_hits(), want);
+            assert_eq!(visible(tree), good);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_damaged_file_that_cannot_be_read_is_replaced() {
+        let tmp = TempDir::new();
+        let tree = &tmp.path().join("tree");
+        let mut up = Up::default();
+        let a = up.publish(&AB, "1");
+        assert_eq!(drive(tree, a, &mut up), End::Committed);
+        let good = visible(tree);
+        up.take_hits();
+        lock(&tree.join("pool/a"));
+        if fs::File::open(tree.join("pool/a")).is_ok() {
+            return; // root reads it anyway
+        }
+        let a = up.publish(&AB, "1");
+        assert_eq!(heal(tree, a, &mut up, &["pool/a"], 3), End::Committed);
+        assert_eq!(up.take_hits(), ["pool/a"]);
+        assert_eq!(visible(tree), good);
+    }
+
+    /// What live.tsv says is never held against a file, and nothing is pruned by a list that
+    /// rotted.
+    #[test]
+    fn a_rotted_line_in_live_tsv_costs_no_file() {
+        for (from, to) in [("\t2\tpool/b/c", "\t9\tpool/b/c"), ("pool/b/c", "pool/b/k")] {
+            let tmp = TempDir::new();
+            let tree = &tmp.path().join("tree");
+            let mut up = Up::default();
+            let a = up.publish(&AB, "1");
+            assert_eq!(drive(tree, a, &mut up), End::Committed);
+            let good = visible(tree);
+            up.take_hits();
+            let text = fs::read_to_string(live_path(tree)).unwrap();
+            fs::write(live_path(tree), text.replace(from, to)).unwrap();
+            assert_ne!(fs::read_to_string(live_path(tree)).unwrap(), text);
+            let a = up.publish(&AB, "1");
+            assert_eq!(heal(tree, a, &mut up, &[], 0), End::Committed, "{to}");
+            assert_eq!(visible(tree), good, "{to}");
+
+            // A swap of the same generation goes by the right list and puts it in place.
+            fs::write(tree.join("pool/a"), b"aXa").unwrap();
+            let a = up.publish(&AB, "1");
+            assert_eq!(heal(tree, a, &mut up, &["pool/a"], 3), End::Committed);
+            assert_eq!(up.take_hits(), ["pool/a"], "{to}");
+            assert_eq!(visible(tree), good, "{to}");
+            assert_eq!(read_tsv(&live_path(tree)).unwrap().entries.len(), 2);
+            assert!(fs::read_to_string(live_path(tree)).unwrap().contains(from));
+        }
     }
 
     /// A plan that fails half way through a batch leaves nothing for `land` to record.
