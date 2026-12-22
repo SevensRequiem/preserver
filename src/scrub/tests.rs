@@ -1189,6 +1189,7 @@ fn a_unit_removed_while_it_is_read_is_listed_again() {
                 assert_eq!(kinds(&sum.bad), want, "{unit} {n}");
                 let st = fx.file().load().unwrap();
                 assert_eq!(st.units.get(unit), wanted.then_some(&None), "{unit} {n}");
+                assert_eq!(*fx.said.borrow(), [""; 0], "{unit} {n}");
             }
         }
     }

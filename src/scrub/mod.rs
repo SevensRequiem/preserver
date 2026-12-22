@@ -1026,8 +1026,9 @@ impl Run<'_> {
             self.cursor = Some(e.at.clone());
             self.flush(false)?;
         }
-        // Gone while its last file was read, or with every version of a set.
-        if self.pruned(&at(unit, "", "")) {
+        // Gone while its last file was read, or with every version of a set. One listed as gone
+        // already has its finding.
+        if whole && self.pruned(&at(unit, "", "")) {
             return Ok(false);
         }
         // The unit the round started in is only whole once the round comes back to it.
