@@ -1263,6 +1263,63 @@ fn a_reused_file_that_rotted_on_the_target_is_copied_again() {
 }
 
 #[test]
+fn a_repair_finds_the_copies_of_rules_and_one_off_runs() {
+    let tmp = TempDir::new();
+    let paths = crate::testutil::paths(tmp.path());
+    let (usb, dir) = (tmp.path().join("usb"), tmp.path().join("dir"));
+    let drive = Target::Drive {
+        id: OTHER.parse().unwrap(),
+        subdir: "sub".into(),
+        label: "stick".into(),
+    };
+    rules::save(
+        &paths.copy_rules,
+        vec![rules::Rule {
+            id: rules::rule_id(&drive),
+            interval: 86_400,
+            sets: vec!["keys".into()],
+            size: None,
+            target: drive,
+        }],
+    )
+    .unwrap();
+    let mut st = Status::default();
+    for (name, target, drive) in [
+        // The rule's own line, the same target copied to by hand, and a directory.
+        ("rule", "stick/sub", OTHER),
+        ("once-1", "stick/sub", OTHER),
+        ("once-2", dir.to_str().unwrap(), ""),
+        ("once-3", "gone", "1111-2222"),
+        ("once-4", "relative", ""),
+    ] {
+        st.sets
+            .push(serde_json::json!({ "name": name, "target": target, "drive": drive }));
+    }
+    st.write(&paths.status_file("copy")).unwrap();
+    let mounted = |id: &DriveId| match id.as_str() {
+        OTHER => DriveAt::Mounted(usb.clone()),
+        _ => DriveAt::Absent,
+    };
+    // Without its state file a tree is no copy of ours.
+    write(&dir.join("preserver/public/x"), b"x");
+    let found = archives(&paths, &mounted).unwrap();
+    assert_eq!(found.here, Vec::<PathBuf>::new());
+    assert_eq!(
+        found.away,
+        ["stick/sub", dir.to_str().unwrap(), "gone"],
+        "each target once"
+    );
+    write(&usb.join("sub/preserver").join(STATE), b"{}");
+    write(&dir.join("preserver").join(STATE), b"{}");
+    let found = archives(&paths, &mounted).unwrap();
+    assert_eq!(
+        found.here,
+        [usb.join("sub/preserver"), dir.join("preserver")]
+    );
+    assert_eq!(found.away, ["gone"]);
+}
+
+#[test]
 fn list_shows_rules_and_jobs() {
     let f = Fake::new();
     assert!(list_text(&[], &[], &HashMap::new()).contains("no copy rules"));

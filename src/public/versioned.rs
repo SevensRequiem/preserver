@@ -369,7 +369,7 @@ fn old_partials(stage_root: &Path, keep: &str) -> HashMap<String, (PathBuf, Path
 }
 
 /// `verify::side` for a path relative to a version.
-fn side_rel(rel: &str, url: &str) -> String {
+pub(super) fn side_rel(rel: &str, url: &str) -> String {
     let dir = rel.rsplit_once('/').map_or("", |(dir, _)| dir);
     format!("{dir}/{}", url_base(url))
 }

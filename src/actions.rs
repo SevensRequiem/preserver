@@ -32,6 +32,20 @@ pub(crate) fn mount(id: &DriveId) {
     }
 }
 
+/// Mounts the drives copies went to, for a repair to read from.
+pub(crate) fn mount_copies(paths: &Paths) {
+    match copy::targets(paths) {
+        Ok(targets) => {
+            for t in &targets {
+                if let Target::Drive { id, .. } = t {
+                    mount(id);
+                }
+            }
+        }
+        Err(e) => tracing::warn!("copy targets: {e:#}"),
+    }
+}
+
 /// Queues the local-folder job (when config.toml lists any) and, unless `local_only`, the
 /// GitHub one. A GitHub job already waiting over another transport than `transport` is refused
 /// rather than run over the one it was queued with.
@@ -258,12 +272,13 @@ pub(crate) fn retry(paths: &Paths, id: &str) -> Result<()> {
     let store = Store::new(paths.queue.clone());
     let job = store.job(id)?;
     mount(&job.drive);
-    if let JobKind::Copy {
-        target: Target::Drive { id, .. },
-        ..
-    } = &job.kind
-    {
-        mount(id);
+    match &job.kind {
+        JobKind::Copy {
+            target: Target::Drive { id, .. },
+            ..
+        } => mount(id),
+        JobKind::Repair => mount_copies(paths),
+        _ => {}
     }
     store.edit_control(Some(id), |c| {
         c.retry += 1;

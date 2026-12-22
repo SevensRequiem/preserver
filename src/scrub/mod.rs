@@ -11,6 +11,7 @@
 
 pub(crate) mod lane;
 pub(crate) mod personal;
+pub(crate) mod repair;
 mod state;
 
 use crate::actions;
@@ -243,6 +244,9 @@ struct Run<'a> {
     fat: bool,
     /// Set while the kit lock is held: locks are never nested, so nothing is saved until then.
     hold: bool,
+    /// A run around the ring, the only thing that may move the cursor. A look at the findings of
+    /// a few units (`recheck`) runs beside one and leaves the cursor and the rounds alone.
+    ring: bool,
     saved: Instant,
     buf: Vec<u8>,
     sum: Summary,
@@ -431,7 +435,112 @@ fn hash_all(r: &mut impl Read, buf: &mut [u8]) -> io::Result<String> {
     }
 }
 
-impl Run<'_> {
+/// The lines of a version's SHA256SUMS and its record, or what is wrong with it.
+fn sums(
+    archive: &Path,
+    st: &State,
+    unit: &str,
+    version: &str,
+) -> Result<(BTreeMap<String, String>, Record), Box<Finding>> {
+    let at = at(unit, version, SUMS);
+    let rel = at.path();
+    let mut bad = Box::new(Finding {
+        at,
+        kind: Kind::Record,
+        expect: String::new(),
+        size: None,
+        found: String::new(),
+        tried: String::new(),
+    });
+    if let Ok(f) = platform::open_beneath(archive, &rel) {
+        let _ = platform::drop_cache(&f);
+    }
+    let data = match read_meta(&archive.join(&rel)) {
+        Ok(d) => d,
+        Err(e) => {
+            bad.found = e.to_string();
+            return Err(bad);
+        }
+    };
+    bad.size = Some(data.len() as u64);
+    let sha256 = hex(&Sha256::digest(&data));
+    // `parse_sums` leaves out a line cut short; published sums end in a newline. A version's
+    // end in SET.toml's line, so a list without it lost its tail. A kit's are held to its
+    // KIT.toml.
+    let lines = String::from_utf8(data)
+        .ok()
+        .filter(|t| t.ends_with('\n'))
+        .and_then(|t| {
+            if unit == KIT {
+                kit::whole_sums(&archive.join(KIT), &t)
+            } else {
+                kit::parse_sums(&t).filter(|l| l.contains_key("SET.toml"))
+            }
+        });
+    let key = lines
+        .as_ref()
+        .filter(|_| unit != KIT)
+        .and_then(|l| set_file(archive, unit, version, l))
+        .map_or_else(String::new, |s| s.fetched);
+    let record = Record { key, sha256 };
+    if let Some(r) = st.records.get(&format!("{unit}/{version}"))
+        && !r.allows(&record)
+    {
+        bad.expect.clone_from(&r.sha256);
+        bad.found = record.sha256;
+        return Err(bad);
+    }
+    lines.map(|l| (l, record)).ok_or_else(|| {
+        bad.found = "not a whole list of checksums".into();
+        bad
+    })
+}
+
+/// A version's SET.toml, if its SHA256SUMS `lines` vouch for it: only then is it known what
+/// published the version, and from where.
+fn set_file(
+    archive: &Path,
+    unit: &str,
+    version: &str,
+    lines: &BTreeMap<String, String>,
+) -> Option<SetFile> {
+    let sum = lines.get("SET.toml")?;
+    read_meta(&archive.join(unit).join(version).join("SET.toml"))
+        .ok()
+        .filter(|d| hex(&Sha256::digest(d)) == *sum)
+        .and_then(|d| toml::from_slice(&d).ok())
+}
+
+impl<'a> Run<'a> {
+    /// Without a `round` it is no run around the ring.
+    fn new(env: &'a Env<'a>, file: StateFile, cursor: Option<Pos>, round: Option<Round>) -> Self {
+        let archive = env.paths.archive();
+        Self {
+            env,
+            book: Book::new(env.paths, env.drive),
+            known: Records::new(),
+            stat: None,
+            settle: Vec::new(),
+            // Unknown is not FAT: a shifted mtime then reads as a change, which nothing repairs.
+            fat: platform::fs_type(&archive).is_ok_and(|t| t == "vfat"),
+            archive,
+            file,
+            ring: round.is_some(),
+            round: round.unwrap_or_default(),
+            cursor,
+            total: 0,
+            into_file: 0,
+            rechecked: BTreeSet::new(),
+            seen: Vec::new(),
+            seen_at: (String::new(), String::new()),
+            pending: Vec::new(),
+            hold: false,
+            saved: Instant::now(),
+            buf: vec![0; CHUNK],
+            sum: Summary::default(),
+        }
+    }
+
     fn halt_if_gone(&self) -> Result<()> {
         if (self.env.here)() {
             Ok(())
@@ -464,6 +573,9 @@ impl Run<'_> {
             }
             let failing = st.bad.len() > MAX_FINDINGS;
             st.bad.truncate(MAX_FINDINGS);
+            if !self.ring {
+                return Ok(failing);
+            }
             if gone {
                 self.cursor.clone_from(&st.cursor);
                 if let Some(round) = st.runs.get(self.env.id) {
@@ -534,72 +646,6 @@ impl Run<'_> {
         }
     }
 
-    /// The lines of a version's SHA256SUMS and its record, or what is wrong with it.
-    fn sums(
-        &self,
-        st: &State,
-        unit: &str,
-        version: &str,
-    ) -> Result<(BTreeMap<String, String>, Record), Box<Finding>> {
-        let at = at(unit, version, SUMS);
-        let rel = at.path();
-        let mut bad = Box::new(Finding {
-            at,
-            kind: Kind::Record,
-            expect: String::new(),
-            size: None,
-            found: String::new(),
-        });
-        if let Ok(f) = platform::open_beneath(&self.archive, &rel) {
-            let _ = platform::drop_cache(&f);
-        }
-        let data = match read_meta(&self.archive.join(&rel)) {
-            Ok(d) => d,
-            Err(e) => {
-                bad.found = e.to_string();
-                return Err(bad);
-            }
-        };
-        bad.size = Some(data.len() as u64);
-        let sha256 = hex(&Sha256::digest(&data));
-        // `parse_sums` leaves out a line cut short; published sums end in a newline. A
-        // version's end in SET.toml's line, so a list without it lost its tail. A kit's are held
-        // to its KIT.toml.
-        let lines = String::from_utf8(data)
-            .ok()
-            .filter(|t| t.ends_with('\n'))
-            .and_then(|t| {
-                if unit == KIT {
-                    kit::whole_sums(&self.archive.join(KIT), &t)
-                } else {
-                    kit::parse_sums(&t).filter(|l| l.contains_key("SET.toml"))
-                }
-            });
-        // Only a SET.toml these very sums vouch for can say they are from another publish.
-        let key = lines
-            .as_ref()
-            .filter(|_| unit != KIT)
-            .and_then(|l| l.get("SET.toml"))
-            .and_then(|sum| {
-                let set = read_meta(&self.archive.join(unit).join(version).join("SET.toml"));
-                set.ok().filter(|d| hex(&Sha256::digest(d)) == *sum)
-            })
-            .and_then(|d| toml::from_slice::<SetFile>(&d).ok())
-            .map_or_else(String::new, |s| s.fetched);
-        let record = Record { key, sha256 };
-        if let Some(r) = st.records.get(&format!("{unit}/{version}"))
-            && !r.allows(&record)
-        {
-            bad.expect.clone_from(&r.sha256);
-            bad.found = record.sha256;
-            return Err(bad);
-        }
-        lines.map(|l| (l, record)).ok_or_else(|| {
-            bad.found = "not a whole list of checksums".into();
-            bad
-        })
-    }
-
     /// The files of a repo tree by its live.tsv and the record of that, or what is wrong with
     /// it.
     fn live(&self, st: &State, unit: &str) -> Result<(Vec<Entry>, Record), Box<Finding>> {
@@ -608,6 +654,7 @@ impl Run<'_> {
             kind: Kind::Record,
             expect: String::new(),
             size: None,
+            tried: String::new(),
             found: String::new(),
         });
         let (size, record, files) = match read_live(&self.archive, &bad.at.path()) {
@@ -736,6 +783,7 @@ impl Run<'_> {
                         kind: Kind::Missing,
                         expect: String::new(),
                         size: None,
+                        tried: String::new(),
                         found: "not fetched again yet".into(),
                     };
                     self.pending.push(Change::File(whole, Some(missing)));
@@ -750,6 +798,7 @@ impl Run<'_> {
             kind: Kind::Record,
             expect: String::new(),
             size: None,
+            tried: String::new(),
             found: bad.what,
         })
     }
@@ -799,6 +848,7 @@ impl Run<'_> {
                 kind: Kind::Unreadable,
                 expect: String::new(),
                 size: None,
+                tried: String::new(),
                 found: errs.join("; "),
             });
         }
@@ -832,6 +882,7 @@ impl Run<'_> {
                     kind,
                     expect: String::new(),
                     size: None,
+                    tried: String::new(),
                     found,
                 }],
                 ..Listing::default()
@@ -877,12 +928,14 @@ impl Run<'_> {
                     kind: Kind::Unreadable,
                     expect: String::new(),
                     size: None,
+                    tried: String::new(),
                     found: "not a plain directory".into(),
                 });
                 kept.push(v);
                 continue;
             }
-            let read = self.sums(st, unit, &v).or_else(|_| self.sums(st, unit, &v));
+            let read = || sums(&self.archive, st, unit, &v);
+            let read = read().or_else(|_| read());
             let lines = match read {
                 Ok((lines, record)) => {
                     if unit != KIT {
@@ -1088,6 +1141,7 @@ impl Run<'_> {
             kind,
             expect: newest.map_or_else(String::new, |r| r.sha256.clone()),
             size: self.stat.map(|s| s.size),
+            tried: String::new(),
             found: match now {
                 Ok(r) => r.sha256,
                 Err(_) if kind == Kind::Missing => "no such file".into(),
@@ -1163,6 +1217,7 @@ impl Run<'_> {
                 _ => String::new(),
             },
             size: std::fs::symlink_metadata(path).ok().map(|m| m.len()),
+            tried: String::new(),
             found,
         }))
     }
@@ -1349,6 +1404,7 @@ impl Run<'_> {
             kind: Kind::Unreadable,
             expect: String::new(),
             size: None,
+            tried: String::new(),
             found,
         });
         self.pending.push(Change::File(public, found));
@@ -1444,32 +1500,11 @@ fn run(env: &Env) -> Result<Summary> {
         // before that, so only the part from the top to the start remains.
         r.wrapped |= st.cursor < r.start;
     }
-    let mut run = Run {
-        env,
-        book: Book::new(env.paths, env.drive),
-        known: Records::new(),
-        stat: None,
-        settle: Vec::new(),
-        // Unknown is not FAT: a shifted mtime then reads as a change, which nothing repairs.
-        fat: platform::fs_type(&archive).is_ok_and(|t| t == "vfat"),
-        archive,
-        file,
-        round: round.unwrap_or_else(|| Round {
-            start: st.cursor.clone(),
-            ..Round::default()
-        }),
-        cursor: st.cursor,
-        total: 0,
-        into_file: 0,
-        rechecked: BTreeSet::new(),
-        seen: Vec::new(),
-        seen_at: (String::new(), String::new()),
-        pending: Vec::new(),
-        hold: false,
-        saved: Instant::now(),
-        buf: vec![0; CHUNK],
-        sum: Summary::default(),
-    };
+    let round = round.unwrap_or_else(|| Round {
+        start: st.cursor.clone(),
+        ..Round::default()
+    });
+    let mut run = Run::new(env, file, st.cursor, Some(round));
     if let Err(e) = run.go() {
         if e.is::<Halt>() {
             let saved = run.flush(true);
@@ -1486,6 +1521,53 @@ fn run(env: &Env) -> Result<Summary> {
         Ok(st.bad.clone())
     })?;
     Ok(run.sum)
+}
+
+/// Reads the findings of `units` again after a job that may have mended them: those that are good
+/// now leave the list, and those of versions that were pruned. Runs beside a verify run, whose
+/// cursor it leaves alone. The caller's job keeps the drive's files as they are meanwhile. When
+/// `stop` ends it the error is `Stopped`.
+pub(crate) fn recheck(
+    paths: &Paths,
+    drive: &DriveId,
+    units: &[String],
+    here: &dyn Fn() -> bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<()> {
+    let file = StateFile::new(paths, drive);
+    let listed: BTreeSet<Pos> = file
+        .load()?
+        .bad
+        .into_iter()
+        .map(|f| f.at)
+        .filter(|p| units.contains(&p.unit))
+        .collect();
+    let env = Env {
+        paths,
+        drive,
+        id: "",
+        full: false,
+        // Whether a unit that is gone may be forgotten is for the next run to say.
+        wanted: &|_| true,
+        here,
+        stop,
+        say: &|s| tracing::info!("verify: {s}"),
+        progress: &|_| {},
+    };
+    let mut run = Run::new(&env, file, None, None);
+    let mut looked = Ok(());
+    for unit in units {
+        if looked.is_ok() && listed.iter().any(|p| p.unit == *unit) {
+            looked = run.unit(unit, Some(&listed));
+        }
+    }
+    if !run.pending.is_empty() {
+        run.flush(true)?;
+    }
+    looked.map_err(|e| match e.downcast_ref() {
+        Some(Halt::Stopped) => crate::queue::Stopped.into(),
+        _ => e,
+    })
 }
 
 /// How a damaged part of an in-place tree is replaced or a personal finding settled, `None` for
@@ -1513,12 +1595,21 @@ fn remedy(f: &Finding) -> Option<String> {
             Kind::Unreadable | Kind::Record => None,
         };
     }
+    let lost = f.kind == Kind::Missing && f.at.version.is_empty() && f.at.rel.is_empty();
+    if f.at.unit == KIT_INPUTS && lost {
+        return Some("run `preserver kit` to fetch it again".into());
+    }
     let set = f.at.unit.strip_prefix("public/")?.split('/').next()?;
-    let run = format!("run `preserver public {set}`");
+    let run = if set == USER_MODELS {
+        // No catalog set: it comes along with the others.
+        "run `preserver public`".to_string()
+    } else {
+        format!("run `preserver public {set}`")
+    };
     let gone = f.kind == Kind::Missing;
     Some(match shape(&f.at.unit) {
+        _ if lost => format!("{run} to fetch it again"),
         Shape::Versioned | Shape::Personal => return None,
-        _ if gone && f.at.rel.is_empty() => format!("{run} to fetch it again"),
         Shape::Repo if f.at.rel.is_empty() => return None,
         Shape::Repo if gone => format!("{run} to fetch it again"),
         Shape::Repo if f.at.rel == LIVE => {
@@ -1565,7 +1656,7 @@ fn accept(file: &StateFile, archive: &Path, path: &str) -> Result<String> {
         if f.at.rel != SUMS && f.at.rel != LIVE {
             bail!(
                 "{path} fails its version's SHA256SUMS ({}): accepting it would only hide the \
-                 damage. Delete the file and mirror its set again, or delete the version",
+                 damage. Mend it with `preserver verify --repair`, or delete the version",
                 f.found
             );
         }
@@ -1659,14 +1750,21 @@ fn findings(bad: &[Finding]) -> String {
         if let Some(how) = how {
             let _ = writeln!(out, "            {how}");
         }
+        if !f.tried.is_empty() {
+            let _ = writeln!(out, "            not repaired: {}", f.tried);
+        }
+    }
+    if bad.iter().any(|f| f.mendable() || f.at.unit == KIT) {
+        out.push_str(
+            "`preserver verify --repair` mends the files of the public sets' versions and the \
+             kit, from another version, a mounted copy or upstream.\n",
+        );
     }
     if !bad.is_empty() {
         out.push_str(
-            "To replace a file of a set's newest version, delete it and run `preserver public \
-             SET`; for the kit run `preserver kit`. A version whose SET.toml or SHA256SUMS is \
-             damaged cannot be mended: delete it once a newer one is there. A SHA256SUMS you \
-             changed yourself, or a set or mirror you removed, is settled with `preserver verify --accept \
-             PATH`.\n",
+            "A version whose SET.toml or SHA256SUMS is damaged cannot be mended: delete it once a \
+             newer one is there. A SHA256SUMS you changed yourself, or a set or mirror you \
+             removed, is settled with `preserver verify --accept PATH`.\n",
         );
     }
     out
@@ -1773,4 +1871,4 @@ pub(crate) fn cli(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

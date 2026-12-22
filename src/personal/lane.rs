@@ -57,7 +57,8 @@ pub(crate) fn label(kind: &JobKind) -> &'static str {
         | JobKind::Mirror { .. }
         | JobKind::Copy { .. }
         | JobKind::Kit
-        | JobKind::Verify { .. } => "job",
+        | JobKind::Verify { .. }
+        | JobKind::Repair => "job",
     }
 }
 

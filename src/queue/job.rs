@@ -43,6 +43,9 @@ pub(crate) enum JobKind {
     Verify {
         full: bool,
     },
+    /// `preserver verify --repair`: puts good files in the place of the damaged ones verify
+    /// found in the public sets and the kit.
+    Repair,
 }
 
 /// Where a copy goes: a drive (by filesystem id, wherever it is mounted) or a plain directory.
@@ -131,7 +134,8 @@ pub(crate) enum Lane {
 impl JobKind {
     pub(crate) fn lane(&self) -> Lane {
         match self {
-            Self::Set { .. } | Self::Mirror { .. } | Self::Kit => Lane::Download,
+            // It replaces what a publish, a prune or an assembly would move under it.
+            Self::Set { .. } | Self::Mirror { .. } | Self::Kit | Self::Repair => Lane::Download,
             Self::Copy { .. } => Lane::Copy,
             Self::Github { .. } | Self::Local => Lane::Personal,
             Self::Verify { .. } => Lane::Verify,
@@ -343,5 +347,17 @@ mod tests {
         std::fs::write(dir.join("0-0-2.json"), future).unwrap();
         let ids: Vec<String> = store.jobs().unwrap().into_iter().map(|j| j.id).collect();
         assert_eq!(ids, [kit.id, job.id]);
+
+        assert_eq!(
+            serde_json::to_string(&JobKind::Repair).unwrap(),
+            r#""repair""#
+        );
+        assert_eq!(JobKind::Repair.lane(), Lane::Download);
+        // What is damaged on one drive says nothing of another.
+        let other: DriveId = "4567-EF01".parse().unwrap();
+        let queue = |drive| store.enqueue(&JobKind::Repair, drive, 0, false).unwrap();
+        let first = queue(&drive);
+        assert_ne!(queue(&other), first);
+        assert_eq!(queue(&drive), first);
     }
 }

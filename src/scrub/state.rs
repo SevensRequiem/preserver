@@ -2,6 +2,7 @@
 //! like, and every finding. The findings live only here. Each change is a read-modify-write
 //! under the `verify-state` lock, which is a leaf: nothing else is locked while it is held.
 
+use super::{KIT, Shape, shape};
 use crate::config::DriveId;
 use crate::mirror::generation::path_cmp;
 use crate::paths::Paths;
@@ -81,9 +82,21 @@ pub(super) struct Finding {
     pub size: Option<u64>,
     /// The sha256 it has now, or what went wrong.
     pub found: String,
+    /// Why the last repair could not mend it. Empty before one tried.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tried: String,
 }
 
 impl Finding {
+    /// A file of a public set's version or of the kit's inputs that fails its version's
+    /// SHA256SUMS: any file with the recorded hash mends it. `kit/` is built again instead.
+    pub(super) fn mendable(&self) -> bool {
+        shape(&self.at.unit) == Shape::Versioned
+            && self.at.unit != KIT
+            && !self.at.rel.is_empty()
+            && matches!(self.kind, Kind::Mismatch | Kind::Missing | Kind::Unreadable)
+    }
+
     /// Found while listing the unit, before any of its files is read.
     fn of_listing(&self) -> bool {
         self.at.rel.is_empty() || self.kind == Kind::Record && self.at.rel != "SET.toml"
@@ -219,7 +232,14 @@ impl State {
                 self.units.entry(unit).or_insert(None);
             }
             Change::Forget(unit) => self.forget(&unit),
-            Change::File(at, found) => {
+            Change::File(at, mut found) => {
+                // The same damage seen again: what a repair said of it still holds.
+                if let Some(new) = &mut found
+                    && let Some(old) = self.bad.iter_mut().find(|f| f.at == at)
+                    && (old.kind, &old.expect) == (new.kind, &new.expect)
+                {
+                    new.tried = std::mem::take(&mut old.tried);
+                }
                 self.bad.retain(|f| f.at != at);
                 self.bad.extend(found);
             }

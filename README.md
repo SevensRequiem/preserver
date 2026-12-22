@@ -37,6 +37,7 @@ preserver queue retry ID
 preserver restore FILE.bundle.age DIR
 preserver verify                    # read the whole archive back and check it
 preserver verify --list             # damage found so far
+preserver verify --repair           # mend the public sets and the kit from a copy or upstream
 preserver-gui                       # settings, progress, the same actions as the tray
 ```
 

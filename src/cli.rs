@@ -142,7 +142,7 @@ pub enum Command {
     },
     /// Read the archive back and compare every file with its checksum
     ///
-    /// Writes nothing on the drive. With the daemon running it queues the check and exits with
+    /// Writes nothing on the drive without --repair. With the daemon running it queues the check and exits with
     /// 0; otherwise it runs here and exits with 1 while there are findings, as --list does. A
     /// stopped run (Ctrl-C) goes on where it was. The daemon also reads a quarter of the
     /// archive each week by itself, unless [verify] in config.toml says otherwise.
@@ -158,6 +158,11 @@ pub enum Command {
         /// a personal archive (or a directory of them) you moved, deleted or replaced
         #[arg(long, value_name = "PATH")]
         accept: Option<String>,
+        /// Mend what earlier runs found in the public sets and the kit: from another version, a
+        /// copy or upstream. A damaged file stays until a good one is complete. Mounts the drives
+        /// copies went to. Queued like the check; run here, it exits with 1 while findings remain
+        #[arg(long, conflicts_with_all = ["list", "accept"])]
+        repair: bool,
     },
     /// List the primary, registered and removable drives
     Drives,
@@ -372,8 +377,12 @@ pub fn run(cli: Cli) -> Result<()> {
             foreground,
             list,
             accept,
+            repair,
         } => {
             let (mut paths, cfg) = load()?;
+            if repair {
+                return scrub::repair::cli(&mut paths, &cfg, foreground);
+            }
             scrub::cli(&mut paths, &cfg, foreground, list, accept.as_deref())
         }
         Command::Install { uninstall } => platform::install(uninstall),

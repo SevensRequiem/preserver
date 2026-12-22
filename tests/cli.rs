@@ -381,6 +381,55 @@ fn a_foreground_verify_that_only_queued_is_no_clean_result() {
 }
 
 #[test]
+fn verify_repair_exits_with_1_while_findings_remain() {
+    let (root, cmd) = personal_setup("repair", false);
+    let repair = |args: &[&str]| {
+        let out = cmd()
+            .args(["verify", "--repair"])
+            .args(args)
+            .output()
+            .unwrap();
+        (out.status.code(), stdout(&out), stderr(&out))
+    };
+    let (code, out, _) = repair(&["--foreground"]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("no findings"), "{out}");
+
+    let state = root.join("home/.local/state/preserver/verify/0123ABCD/state.json");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    let finding = |rel: &str, kind: &str| {
+        serde_json::json!({ "unit": "public/demo", "version": "2026-12-01", "rel": rel,
+            "kind": kind, "expect": "aa", "size": 1, "found": "bb" })
+    };
+    let list = |bad: &[serde_json::Value]| {
+        let st = serde_json::json!({ "v": 1, "cursor": null, "runs": {}, "units": {},
+            "records": {}, "bad": bad });
+        std::fs::write(&state, st.to_string()).unwrap();
+    };
+    // Nothing a job could do, so none is queued.
+    list(&[finding("SHA256SUMS", "record")]);
+    let (code, out, err) = repair(&[]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(out.contains("Not for --repair:"), "{out}");
+    let jobs = |args: &[&str]| stdout(&cmd().args(args).output().unwrap());
+    assert!(!jobs(&["queue", "list"]).contains("repair"));
+
+    // The drive is absent: the job waits for it and the damage is still there.
+    list(&[finding("src/a.bin", "mismatch")]);
+    let (code, out, err) = repair(&["--foreground"]);
+    assert_eq!(code, Some(1), "{out}{err}");
+    assert!(out.contains("public/demo/2026-12-01/src/a.bin"), "{out}");
+    assert!(jobs(&["queue", "list"]).contains("  repair"));
+
+    let lock = std::fs::File::create(root.join("run/preserver-queue.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let (code, _, err) = repair(&["--foreground"]);
+    assert_eq!(code, Some(1));
+    assert!(err.contains("nothing was done here"), "{err}");
+    assert_eq!(repair(&[]).0, Some(0));
+}
+
+#[test]
 fn personal_without_init_fails() {
     let root = fresh_dir("noinit");
     write_config(&root);

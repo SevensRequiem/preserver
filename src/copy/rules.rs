@@ -73,7 +73,7 @@ pub(crate) fn load(file: &Path) -> Result<Vec<Rule>> {
     Ok(f.rule)
 }
 
-fn save(file: &Path, rules: Vec<Rule>) -> Result<()> {
+pub(super) fn save(file: &Path, rules: Vec<Rule>) -> Result<()> {
     let body = toml::to_string(&File { rule: rules })?;
     platform::write_private(file, format!("{HEADER}{body}").as_bytes())
         .with_context(|| file.display().to_string())

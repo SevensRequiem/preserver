@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+mod repair;
+
 pub(super) struct Env {
     _tmp: TempDir,
     pub(super) paths: Paths,
@@ -120,11 +122,23 @@ impl Env {
             walkers: self.walkers,
             metalink: &self.metalink,
             host: &host,
+            locate: &|id| {
+                if id.as_str() == "0123-ABCD" {
+                    DriveAt::Mounted(self.paths.mnt.clone())
+                } else {
+                    DriveAt::Absent
+                }
+            },
+            repairs: Mutex::new(HashMap::new()),
         })
     }
 
     fn work_queue(&self, cat: &Catalog) {
-        self.with(cat, (900 * GB, 1000 * GB), |p| {
+        self.work_with(cat, (900 * GB, 1000 * GB));
+    }
+
+    fn work_with(&self, cat: &Catalog, free: (u64, u64)) {
+        self.with(cat, free, |p| {
             Worker {
                 store: &self.store,
                 dl: &self.dl,

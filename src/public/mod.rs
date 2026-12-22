@@ -16,14 +16,16 @@ use crate::net::client;
 use crate::net::download::{CHECKPOINT, Downloader};
 use crate::net::throttle::Throttle;
 use crate::paths::Paths;
+use crate::platform::DriveAt;
 use crate::queue::bad::{self, Bad};
 use crate::queue::{
-    Halt, Job, JobKind, JobState, Lane, Pass, Planned, Stop, Stopped, Store, Work, Worker,
-    halt_requested, runnable, trunc,
+    BlockReason, Halt, Job, JobKind, JobState, Lane, Pass, Planned, Stop, Stopped, Store, Work,
+    Worker, halt_requested, runnable, trunc,
 };
 use crate::resolve::{GH_API, HF_BASE, Item, NoRelease, Resolver, never, url_base};
+use crate::scrub::repair::{self, Repair};
 use crate::verify::Verifier;
-use crate::{actions, kit, platform, status};
+use crate::{actions, kit, platform, scrub, status};
 use anyhow::{Context, Result, bail};
 use gix::protocol::transport::client::blocking_io::http::Http;
 use jiff::{Timestamp, Zoned};
@@ -57,6 +59,10 @@ pub(crate) struct Public<'a> {
     metalink: &'a str,
     /// The host binaries the kit carries: the running ones in production.
     host: &'a (dyn Fn() -> std::io::Result<Vec<kit::Bin>> + Sync),
+    /// Where a drive is mounted, `platform::locate` in production. Never mounts one.
+    locate: &'a (dyn Fn(&DriveId) -> DriveAt + Sync),
+    /// What each planned repair job set out to do, until the worker settles it.
+    repairs: Mutex<HashMap<String, Repair>>,
 }
 
 #[expect(clippy::cast_precision_loss, reason = "a size shown to two decimals")]
@@ -349,6 +355,7 @@ impl Public<'_> {
             JobKind::Mirror { set, source } => {
                 return self.plan_mirror(job, set, source, root, ok);
             }
+            JobKind::Repair => return self.plan_repair(job, root, stop),
             kind => Self::versioned_dir(kind, root).context("not a public job")?,
         };
         // Models added on the Settings page are not a catalog set. The owned set has to
@@ -429,6 +436,88 @@ impl Public<'_> {
                 }))
             }
         }
+    }
+
+    fn repairs(&self) -> std::sync::MutexGuard<'_, HashMap<String, Repair>> {
+        self.repairs.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The paths of a job whose drive is mounted at `root`.
+    fn paths_at(&self, root: &Path) -> Paths {
+        let mut paths = self.paths.clone();
+        paths.mnt = root.to_path_buf();
+        paths
+    }
+
+    /// The downloads that mend the findings of the public sets and of the kit's inputs. With
+    /// none to mend it plans no files, and `settle` still sees to the kit.
+    fn plan_repair(&self, job: &Job, root: &Path, stop: &Stop<'_>) -> Result<Work<'_>> {
+        let env = repair::Env {
+            paths: &self.paths_at(root),
+            drive: &job.drive,
+            locate: self.locate,
+            stop,
+        };
+        let up = repair::Upstream {
+            allowed: &|u| self.resolver.check_url(u).is_ok(),
+            side: &|unit, rel| self.side_url(&job.id, unit, rel, stop),
+        };
+        let (free, _) = (self.free)(root)?;
+        let (repair, fetches) = repair::plan(&env, free, &up)?;
+        self.repairs().insert(job.id.clone(), repair);
+        Ok(fetches.into())
+    }
+
+    /// Where a version's side file `<source>/<name>` can be had now: its source is resolved
+    /// again, once per job. `None` when that fails or upstream has no file of that name any more.
+    fn side_url(
+        &self,
+        job: &str,
+        unit: &str,
+        rel: &str,
+        stop: &Stop<'_>,
+    ) -> Result<Option<String>> {
+        let source = rel.split('/').next().unwrap_or_default();
+        let on = |s: &&Source| s.name == source && s.on() && !s.kind().in_place();
+        let find = |set: &Set| set.sources.iter().find(on).cloned();
+        let src = match unit.strip_prefix("public/") {
+            None => self.cat.kit.as_ref().and_then(find),
+            Some(USER_MODELS) => find(&Config::load(&self.paths.cfg)?.models_set()),
+            Some(set) => self.cat.sets.iter().find(|s| s.name == set).and_then(find),
+        };
+        let Some(src) = src else {
+            return Ok(None);
+        };
+        let key = format!("{unit}/{source}");
+        let cached = self.resolved().get(job).and_then(|m| m.get(&key)).cloned();
+        let items = if let Some(items) = cached {
+            items
+        } else {
+            let resolver = Resolver {
+                stop,
+                ..self.resolver
+            };
+            let items = match resolver.resolve(&src) {
+                Err(e) if e.is::<Stopped>() => return Err(e),
+                Err(e) => {
+                    tracing::warn!("repair: {key}: resolve: {e:#}");
+                    Vec::new()
+                }
+                Ok(items) => items,
+            };
+            self.resolved()
+                .entry(job.to_string())
+                .or_default()
+                .insert(key, items.clone());
+            items
+        };
+        Ok(items.into_iter().find_map(|it| {
+            let main = format!("{source}/{}", it.name);
+            [it.sig_url, it.sums_url, it.sums_sig_url]
+                .into_iter()
+                .flatten()
+                .find(|u| versioned::side_rel(&main, u) == rel)
+        }))
     }
 
     /// The enabled in-place source a Mirror job names, if the catalog still has it.
@@ -658,6 +747,9 @@ impl Public<'_> {
             self.settle_mirror(job, &set, &source, root, g, ok);
             return;
         }
+        if job.kind == JobKind::Repair {
+            return self.settle_repair(job, root, ok);
+        }
         let kind = job.kind.clone();
         let Some((set, base)) = Self::versioned_dir(&kind, root) else {
             return;
@@ -714,9 +806,95 @@ impl Public<'_> {
             }
             _ => return,
         }
-        if kind == JobKind::Kit {
+        let units = if kind == JobKind::Kit {
             self.assemble_kit(job, root);
+            // It assembles after a failed fetch too, and that alone may have mended `kit/`.
+            vec![".state/kit".to_string(), "kit".to_string()]
+        } else if job.state == JobState::Done {
+            vec![format!("public/{set}")]
+        } else {
+            return;
+        };
+        // What it replaced or pruned should not stay on the list until the next verify run.
+        let store = Store::new(self.paths.queue.clone());
+        let looked = scrub::recheck(
+            &self.paths_at(root),
+            &job.drive,
+            &units,
+            &|| matches!((self.locate)(&job.drive), DriveAt::Mounted(p) if p == root),
+            &|| halt_requested(&store, &job.id).is_some(),
+        );
+        if let Err(e) = looked {
+            tracing::warn!("{set}: its findings were not all looked at again: {e:#}");
         }
+    }
+
+    /// Puts what arrived in its places, also when other files failed, and fails the job while
+    /// something it should have mended is still damaged. With the kit's inputs good, a damaged
+    /// kit is built again by a job of its own.
+    fn settle_repair(&self, job: &mut Job, root: &Path, ok: &[usize]) {
+        let rep = self.repairs().remove(&job.id);
+        let paths = self.paths_at(root);
+        if matches!(
+            job.state,
+            JobState::Done | JobState::Failed | JobState::Canceled
+        ) {
+            self.resolved().remove(&job.id);
+        }
+        let store = Store::new(self.paths.queue.clone());
+        let mut res = Err(Stopped.into());
+        if let (Some(rep), JobState::Done | JobState::Failed) = (rep, job.state) {
+            let env = repair::Env {
+                paths: &paths,
+                drive: &job.drive,
+                locate: self.locate,
+                stop: &|| halt_requested(&store, &job.id).is_some(),
+            };
+            res = repair::settle(&env, rep, ok, &job.id);
+        } else if job.state != JobState::Canceled {
+            // The planner failed, or the next run goes on with what is in `.state/repair`.
+            return;
+        }
+        let error = match res {
+            Ok(done) => {
+                if done.kit
+                    && let Err(e) = enqueue_kit(&store, &job.drive, true)
+                {
+                    tracing::warn!("queue the kit: {e:#}");
+                }
+                match done.left.len() {
+                    0 => None,
+                    1 => Some(format!("not repaired: {}", done.left[0])),
+                    n => Some(format!("{n} files not repaired: {}", done.left.join("; "))),
+                }
+            }
+            Err(e) if e.is::<Stopped>() => {
+                let pause = job.state != JobState::Canceled
+                    && halt_requested(&store, &job.id) != Some(Halt::Cancel);
+                job.state = if pause {
+                    JobState::Paused
+                } else {
+                    if let Err(e) = repair::discard(&paths.archive()) {
+                        tracing::warn!("repair: {e:#}");
+                    }
+                    JobState::Canceled
+                };
+                return;
+            }
+            Err(_) if !matches!((self.locate)(&job.drive), DriveAt::Mounted(p) if p == root) => {
+                job.state = JobState::Blocked(BlockReason::DriveAbsent);
+                job.attempts = job.attempts.saturating_sub(1);
+                return;
+            }
+            Err(e) => Some(format!("{e:#}")),
+        };
+        job.known_bad = false;
+        job.state = if error.is_some() {
+            JobState::Failed
+        } else {
+            JobState::Done
+        };
+        job.error = error;
     }
 
     /// Rebuilds `kit/` after the fetch half, from the newest verified inputs. A failed fetch
@@ -1071,12 +1249,13 @@ fn job_name(kind: &JobKind) -> Option<String> {
         JobKind::Mirror { set, source } => Some(format!("{set}/{source}")),
         JobKind::Set { set } => Some(set.clone()),
         JobKind::Kit => Some("kit".into()),
+        JobKind::Repair => Some("repair".into()),
         _ => None,
     }
 }
 
 /// Fails with every failed job's error, `(name, error, news)`, and notifies those that are
-/// news, the kit apart from the sets.
+/// news, the kit and a repair apart from the sets.
 fn report(failed: &[(String, String, bool)]) -> Result<()> {
     if failed.is_empty() {
         return Ok(());
@@ -1087,9 +1266,12 @@ fn report(failed: &[(String, String, bool)]) -> Result<()> {
             .collect::<Vec<_>>()
             .join("; ")
     };
-    let (kit, sets): (Vec<_>, Vec<_>) = failed.iter().partition(|(name, ..)| name == "kit");
+    let (kit, rest): (Vec<_>, Vec<_>) = failed.iter().partition(|(name, ..)| name == "kit");
+    let (repair, sets): (Vec<_>, Vec<_>) =
+        rest.into_iter().partition(|(name, ..)| name == "repair");
     for (title, part) in [
         ("Recovery kit refresh failed", &kit),
+        ("Damaged files could not be repaired", &repair),
         ("Public sync had failures", &sets),
     ] {
         if part.iter().any(|(.., news)| *news) {
@@ -1209,6 +1391,8 @@ fn public<'a>(cat: &'a Catalog, paths: &'a Paths, cfg: &Config, dl: &'a Download
         walkers: WALKERS,
         metalink: mirror::FEDORA_METALINK,
         host: &kit::running,
+        locate: &platform::locate,
+        repairs: Mutex::new(HashMap::new()),
     }
 }
 
@@ -1264,23 +1448,28 @@ pub(crate) fn daemon_pass(paths: &Paths, pass: Pass) -> Result<()> {
     // Same lock order as run(): queue, then public.
     status::job(&mut paths.clone(), "public", |paths| {
         work(&public(&cat, paths, &cfg, &dl), &store, &dl, pass)?;
-        let mut failed = Vec::new();
-        for j in store.jobs()? {
-            let Some(name) = job_name(&j.kind) else {
-                continue;
-            };
-            match j.state {
-                // Nobody waits on the result here, unlike run(): the worker tidies up.
-                JobState::Done | JobState::Canceled => store.remove(&j.id)?,
-                // A file skipped as known bad was reported when it first failed.
-                JobState::Failed if j.updated >= start => {
-                    failed.push((name, j.error.unwrap_or_default(), !j.known_bad));
-                }
-                _ => {}
-            }
-        }
-        report(&failed)
+        report(&reap(&store, start)?)
     })
+}
+
+/// Removes the jobs that ended well and returns those that failed since `start`, for `report`.
+/// Nobody waits on the result of a daemon pass, unlike `run`, so it tidies up.
+fn reap(store: &Store, start: Timestamp) -> Result<Vec<(String, String, bool)>> {
+    let mut failed = Vec::new();
+    for j in store.jobs()? {
+        let Some(name) = job_name(&j.kind) else {
+            continue;
+        };
+        match j.state {
+            JobState::Done | JobState::Canceled => store.remove(&j.id)?,
+            // A file skipped as known bad was reported when it first failed.
+            JobState::Failed if j.updated >= start => {
+                failed.push((name, j.error.unwrap_or_default(), !j.known_bad));
+            }
+            _ => {}
+        }
+    }
+    Ok(failed)
 }
 
 /// `preserver public --list`: the sets in priority order with their variants, estimated and,
@@ -1462,6 +1651,16 @@ pub(crate) fn run(
         return Ok(());
     };
     foreground_work(paths, cfg, &cat, &store, &ids)
+}
+
+/// `foreground_work` for a job another command queued.
+pub(crate) fn run_here(
+    paths: &mut Paths,
+    cfg: &Config,
+    store: &Store,
+    ids: &[String],
+) -> Result<()> {
+    foreground_work(paths, cfg, &Catalog::embedded()?, store, ids)
 }
 
 /// Works the queue here, the lane lock held, and reports the jobs in `ids`.

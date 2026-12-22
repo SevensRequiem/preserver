@@ -102,6 +102,30 @@ impl Fx {
     }
 }
 
+/// Reads the whole archive as `preserver verify` does.
+pub(crate) fn verify(paths: &Paths, drive: &DriveId) {
+    run(&Env {
+        paths,
+        drive,
+        id: BY_HAND,
+        full: true,
+        wanted: &|_| true,
+        here: &|| true,
+        stop: &|| false,
+        say: &|_| {},
+        progress: &|_| {},
+    })
+    .unwrap();
+}
+
+/// The findings on record as `(path, tried)`.
+pub(crate) fn listed(paths: &Paths, drive: &DriveId) -> Vec<(String, String)> {
+    let bad = StateFile::new(paths, drive).load().unwrap().bad;
+    let mut out: Vec<_> = bad.into_iter().map(|f| (f.at.path(), f.tried)).collect();
+    out.sort();
+    out
+}
+
 fn kinds(bad: &[Finding]) -> Vec<(String, Kind)> {
     let mut out: Vec<_> = bad.iter().map(|f| (f.at.path(), f.kind)).collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -657,6 +681,7 @@ fn too_many_findings_fail_the_run_and_keep_the_cursor() {
                     kind: Kind::Missing,
                     expect: sha(b"x"),
                     size: None,
+                    tried: String::new(),
                     found: String::new(),
                 })
                 .collect();

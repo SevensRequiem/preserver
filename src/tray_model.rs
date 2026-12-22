@@ -254,6 +254,7 @@ fn job_label(j: &queue::Job) -> String {
         JobKind::Kit => ("Recovery kit".to_string(), public()),
         JobKind::Verify { full: true } => ("Check the archive".to_string(), public()),
         JobKind::Verify { full: false } => ("Check part of the archive".to_string(), public()),
+        JobKind::Repair => ("Repair the archive".to_string(), public()),
         JobKind::Copy { target, .. } => (
             format!("Copy to {}", target.name()),
             percent(p).map_or_else(|| "copying".to_string(), |pc| format!("{pc}%")),

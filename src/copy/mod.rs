@@ -1050,6 +1050,69 @@ fn record(store: &Store, file: &Path, start: Timestamp) -> Result<Vec<String>> {
     Ok(errs)
 }
 
+/// Where copies went: the targets of the rules, and those of the one-off copies
+/// `status/copy.json` remembers.
+pub(crate) fn targets(paths: &Paths) -> Result<Vec<Target>> {
+    let mut out: Vec<Target> = rules::load(&paths.copy_rules)?
+        .into_iter()
+        .map(|r| r.target)
+        .collect();
+    let once = Status::read(&paths.status_file("copy")).sets;
+    let once = once
+        .iter()
+        .filter(|v| v["name"].as_str().is_some_and(|n| n.starts_with("once-")));
+    for v in once {
+        let name = v["target"].as_str().unwrap_or_default();
+        let drive = v["drive"].as_str().unwrap_or_default();
+        let target = if drive.is_empty() {
+            Target::Dir { path: name.into() }
+        } else {
+            let Ok(id) = drive.parse() else { continue };
+            // As `Target::name` writes it.
+            let (label, subdir) = name.split_once('/').unwrap_or((name, ""));
+            Target::Drive {
+                id,
+                subdir: subdir.into(),
+                label: label.into(),
+            }
+        };
+        if target.validate().is_ok() && !out.iter().any(|t| t.key() == target.key()) {
+            out.push(target);
+        }
+    }
+    Ok(out)
+}
+
+/// The archives copies made, for a repair to read from.
+#[derive(Default)]
+pub(crate) struct Copies {
+    pub here: Vec<PathBuf>,
+    /// The names of the targets that are not mounted, or hold no copy now.
+    pub away: Vec<String>,
+}
+
+/// Looks for the archives on `targets`. Mounts nothing.
+pub(crate) fn archives(paths: &Paths, locate: &dyn Fn(&DriveId) -> DriveAt) -> Result<Copies> {
+    let mut out = Copies::default();
+    for t in targets(paths)? {
+        let root = match &t {
+            Target::Drive { id, subdir, .. } => match locate(id) {
+                DriveAt::Mounted(mnt) => Some(mnt.join(subdir)),
+                DriveAt::Unmounted | DriveAt::Absent => None,
+            },
+            Target::Dir { path } => Some(path.clone()),
+        };
+        let archive = root
+            .map(|r| r.join("preserver"))
+            .filter(|a| std::fs::symlink_metadata(a.join(STATE)).is_ok_and(|m| m.is_file()));
+        match archive {
+            Some(a) => out.here.push(a),
+            None => out.away.push(t.name()),
+        }
+    }
+    Ok(out)
+}
+
 /// When each rule last ran, from `status/copy.json`.
 pub(crate) fn last_runs(file: &Path) -> HashMap<String, Timestamp> {
     Status::read(file)

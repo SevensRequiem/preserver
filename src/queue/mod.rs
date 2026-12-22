@@ -44,6 +44,7 @@ fn print(jobs: &[Job]) {
             JobKind::Kit => "kit".to_string(),
             JobKind::Verify { full: true } => "verify".to_string(),
             JobKind::Verify { full: false } => "verify a quarter".to_string(),
+            JobKind::Repair => "repair".to_string(),
         };
         println!(
             "{:<28} {:<24} {:>4} {:>5}/{:<5} {:>7}/{:<8}  {what}{}",

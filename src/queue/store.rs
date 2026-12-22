@@ -1,4 +1,4 @@
-use super::job::{Control, Job, JobKind, JobState, Lane, Progress, valid_id};
+use super::job::{Control, Job, JobKind, JobState, Progress, valid_id};
 use super::log::RunLog;
 use crate::config::DriveId;
 use crate::platform;
@@ -164,9 +164,9 @@ impl Store {
 
     /// The one way to ask for a job: an unfinished job of the same kind is reused (and, when it
     /// stopped, retried and unpaused through its ctl), else a new one is created. With `tidy`
-    /// the caller holds the lane lock, so finished jobs of that kind can go. A verify job is
-    /// reused only for its own drive: its verdict says nothing about another one, so a former
-    /// primary's job must not answer for the new primary.
+    /// the caller holds the lane lock, so finished jobs of that kind can go. A verify or repair
+    /// job is reused only for its own drive: what it does says nothing about another one, so a
+    /// former primary's job must not answer for the new primary.
     pub(crate) fn enqueue(
         &self,
         kind: &JobKind,
@@ -175,9 +175,8 @@ impl Store {
         tidy: bool,
     ) -> Result<String> {
         let mut waiting = None;
-        let same = |j: &Job| {
-            j.kind.same(kind) && (kind.lane() != Lane::Verify || j.drive.matches(drive.as_str()))
-        };
+        let of_drive = matches!(kind, JobKind::Verify { .. } | JobKind::Repair);
+        let same = |j: &Job| j.kind.same(kind) && (!of_drive || j.drive.matches(drive.as_str()));
         for j in self.jobs()?.into_iter().filter(same) {
             if !matches!(j.state, JobState::Done | JobState::Canceled) {
                 waiting.get_or_insert(j);

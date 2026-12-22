@@ -191,7 +191,7 @@ struct HfEntry {
 }
 
 impl Resolver<'_> {
-    fn check_url(&self, u: &str) -> Result<()> {
+    pub(crate) fn check_url(&self, u: &str) -> Result<()> {
         let rest = u
             .strip_prefix("https://")
             .or_else(|| u.strip_prefix("http://").filter(|_| self.plain_http));
