@@ -210,6 +210,7 @@ fn assert_sums(kit: &Path) {
         .filter(|f| f != "SHA256SUMS")
         .collect();
     assert_eq!(listed, want);
+    assert!(whole_sums(kit, &text).is_some(), "as `verify` reads it");
 }
 
 #[test]

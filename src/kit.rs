@@ -450,6 +450,35 @@ fn own_kit(tree: &Path, files: &BTreeMap<String, String>) -> Option<KitFile> {
         .filter(|k| k.format >= 3 && !k.inputs.is_empty() && k.listed == built)
 }
 
+/// The lines of `tree`'s `SHA256SUMS`, `sums`, or None when some the assembler wrote are gone or
+/// changed. `KIT.toml`'s must be there; the `KIT.toml` it vouches for has the digest of the
+/// others (format 3 on). A person's lines come after those, so the digest is that of the lines up
+/// to some point; no such point means one of the assembler's is not what it was.
+pub(crate) fn whole_sums(tree: &Path, sums: &str) -> Option<BTreeMap<String, String>> {
+    let files = parse_sums(sums)?;
+    let own = files.get("KIT.toml")?;
+    let kit = read_meta(&tree.join("KIT.toml"))
+        .ok()
+        .filter(|b| sha256_hex(b) == *own)
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| toml::from_str::<KitFile>(&t).ok())
+        .filter(|k| k.format >= 3 && !k.listed.is_empty());
+    let Some(kit) = kit else {
+        // An older format, or a damaged KIT.toml, which fails its own line.
+        return Some(files);
+    };
+    // The assembler writes its lines in the order `sums_digest` takes them.
+    let mut h = Sha256::new();
+    sums.lines()
+        .filter_map(|l| l.split_once("  "))
+        .filter(|(_, rel)| *rel != "KIT.toml")
+        .any(|(sum, rel)| {
+            h.update(format!("{sum}  {rel}\n"));
+            hex(&h.clone().finalize()) == kit.listed
+        })
+        .then_some(files)
+}
+
 /// Reads `tree` as the assembler leaves it: a `SHA256SUMS` of `<sha256>  <path>` lines and,
 /// besides it, only regular files it lists (`KIT.toml` among them), the directories leading
 /// to them and OS litter. Anything else (an unlisted file, another directory, a link, a FIFO,

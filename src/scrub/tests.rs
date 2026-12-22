@@ -2,7 +2,7 @@ use super::*;
 use crate::git::mirror::{Trust, Via, update};
 use crate::mirror::{alpine, generation};
 use crate::public::Public;
-use crate::queue::JobKind;
+use crate::queue::{JobKind, JobState, Store};
 use crate::testutil::{TempDir, git, paths};
 use std::cell::{Cell, RefCell};
 
@@ -354,6 +354,75 @@ fn a_version_pruned_or_a_drive_pulled_while_reading_is_no_finding() {
     assert_eq!(fx.file().load().unwrap().bad, []);
 }
 
+/// The answer that the drive is there may be out of date a moment later.
+#[test]
+fn a_drive_that_goes_after_it_was_asked_for_is_no_prune() {
+    let dir = "public/demo/2026-12-01";
+    for (rel, kind) in [("s/a.bin", Kind::Mismatch), (SUMS, Kind::Record)] {
+        let fx = Fx::new();
+        for v in [V1, V2] {
+            fx.version("public/demo", v, &[("s/a.bin", b"a")]);
+        }
+        assert_eq!(fx.found(), []);
+        let rel = format!("{dir}/{rel}");
+        fx.rot(&rel);
+        assert_eq!(fx.found(), one(&rel, kind));
+
+        let archive = fx.paths.archive();
+        let here = || {
+            let there = archive.exists();
+            if there {
+                std::fs::rename(&archive, archive.with_extension("away")).unwrap();
+            }
+            there
+        };
+        let e = fx.run_with(&here, &|| false).unwrap_err();
+        assert_eq!(e.downcast_ref(), Some(&Halt::NoDrive));
+        let st = fx.file().load().unwrap();
+        assert_eq!(kinds(&st.bad), one(&rel, kind));
+        assert_eq!(st.records.len(), 2, "{rel}");
+    }
+}
+
+#[test]
+fn a_kit_list_that_lost_lines_is_a_finding_and_one_with_more_is_not() {
+    let fx = Fx::new();
+    let files: [(&str, &[u8]); 3] = [
+        ("README.txt", b"read me"),
+        ("age/age.tar.gz", b"age"),
+        ("scripts/restore.sh", b"restore"),
+    ];
+    let mut lines = String::new();
+    for (rel, data) in files {
+        let _ = writeln!(lines, "{}  {rel}", sha(data));
+    }
+    let toml = format!("format = 3\nlisted = \"{}\"\n", sha(lines.as_bytes()));
+    let mut all = vec![("KIT.toml", toml.as_bytes())];
+    all.extend(files);
+    fx.tree(KIT, &all);
+    assert_eq!(fx.found(), []);
+
+    let sums = "kit/SHA256SUMS";
+    let good = std::fs::read_to_string(fx.path(sums)).unwrap();
+    let lines: Vec<&str> = good.split_inclusive('\n').collect();
+    fx.put("kit/mine.txt", b"a person's");
+    let mine = format!("{}  mine.txt\n", sha(b"a person's"));
+    for (case, text) in [
+        ("cut after the first line", lines[..1].concat()),
+        ("cut before the last line", lines[..3].concat()),
+        ("without KIT.toml's line", lines[1..].concat()),
+        ("a line lost and one added", lines[..3].concat() + &mine),
+    ] {
+        std::fs::write(fx.path(sums), text).unwrap();
+        assert_eq!(fx.found(), one(sums, Kind::Record), "{case}");
+    }
+
+    std::fs::write(fx.path(sums), good + &mine).unwrap();
+    assert_eq!(fx.found(), []);
+    fx.rot("kit/mine.txt");
+    assert_eq!(fx.found(), one("kit/mine.txt", Kind::Mismatch));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_file_linked_into_two_versions_is_read_once() {
@@ -464,7 +533,9 @@ fn a_damaged_directory_is_a_finding_and_the_rest_is_still_read() {
                 let fx = Fx::new();
                 fx.version("public/demo", V1, &[("s/a.bin", b"a")]);
                 fx.version(KIT_INPUTS, V1, &[("age/age.tar.gz", b"age")]);
-                fx.tree(KIT, &[("README.txt", b"read me")]);
+                let kit: [(&str, &[u8]); 2] =
+                    [("README.txt", b"read me"), ("KIT.toml", b"format = 3\n")];
+                fx.tree(KIT, &kit);
                 if known {
                     assert_eq!(fx.found(), []);
                 }
@@ -895,6 +966,18 @@ impl Fx {
         .unwrap();
     }
 
+    /// The queue's job for the mirror.
+    fn mirror_job(&self, state: JobState) {
+        let store = Store::new(self.paths.queue.clone());
+        let kind = JobKind::Mirror {
+            set: "demo".into(),
+            source: "src".into(),
+        };
+        let mut job = store.create(&kind, &self.drive, 1).unwrap();
+        job.state = state;
+        store.save(&mut job).unwrap();
+    }
+
     /// A mirror of one commit, and the path of its pack.
     fn git_mirror(&self) -> String {
         std::fs::create_dir(self.src()).unwrap();
@@ -1062,6 +1145,57 @@ fn a_git_mirror_that_lost_all_its_refs_is_a_finding() {
 }
 
 #[test]
+fn a_damaged_ref_list_that_is_then_emptied_is_one_finding() {
+    let fx = Fx::new();
+    fx.git_mirror();
+    let refs = format!("{GIT}/packed-refs");
+    let text = std::fs::read_to_string(fx.path(&refs)).unwrap();
+    let tip = git(&fx.src(), &["rev-parse", "main"]);
+    std::fs::write(fx.path(&refs), text.replace(&tip, &"5".repeat(40))).unwrap();
+    assert_eq!(fx.found(), one(&refs, Kind::Mismatch));
+    std::fs::write(fx.path(&refs), "").unwrap();
+    assert_eq!(fx.found(), one(&refs, Kind::Record));
+}
+
+#[test]
+fn a_git_mirror_that_lost_everything_is_missing_unless_a_run_is_fetching_it() {
+    let running = JobState::Running { pid: 1 };
+    // What the job says and whether a worker is there: a crash leaves it running.
+    for (state, worker) in [
+        (None, false),
+        (Some(running), false),
+        (Some(JobState::Queued), true),
+        (Some(running), true),
+    ] {
+        let fx = Fx::new();
+        fx.git_mirror();
+        assert_eq!(fx.found(), []);
+        let dir = fx.path(GIT);
+        for f in ["packed-refs", "preserver-checked"] {
+            std::fs::remove_file(dir.join(f)).unwrap();
+        }
+        std::fs::remove_dir_all(dir.join("objects/pack")).unwrap();
+        std::fs::create_dir(dir.join("objects/pack")).unwrap();
+
+        if let Some(state) = state {
+            fx.mirror_job(state);
+        }
+        let lock = worker.then(|| status::lock(&fx.paths.lock_file("queue")).unwrap());
+        let bad = fx.run().bad;
+        drop(lock);
+        if state == Some(running) && worker {
+            assert_eq!(bad, []);
+        } else {
+            assert_eq!(kinds(&bad), one(GIT, Kind::Missing), "{state:?} {worker}");
+            let shown = findings(&bad);
+            assert!(shown.contains("to fetch it again"), "{shown}");
+        }
+        fx.mirror();
+        assert_eq!(fx.found(), []);
+    }
+}
+
+#[test]
 fn a_git_mirror_being_fetched_again_is_no_finding() {
     let fx = Fx::new();
     let pack = fx.git_mirror();
@@ -1083,10 +1217,14 @@ fn a_git_mirror_being_fetched_again_is_no_finding() {
 
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::create_dir(&dir).unwrap();
+    // Nothing in the directory tells these two from a mirror that lost all it had.
+    fx.mirror_job(JobState::Running { pid: 1 });
+    let worker = status::lock(&fx.paths.lock_file("queue")).unwrap();
     assert_eq!(fx.found(), [], "the first directory made");
     until("fetching");
     assert!(dir.join("config").is_file());
     assert_eq!(fx.found(), [], "nothing fetched");
+    drop(worker);
     until("checking pack");
     let refs = std::fs::read_to_string(dir.join("packed-refs")).unwrap();
     assert!(refs.contains("refs/staged/heads/main"), "{refs}");
@@ -1514,6 +1652,37 @@ fn a_drive_pulled_during_a_run_drops_no_record() {
     }
 }
 
+/// Pulled at every point `stop` is asked, the end of a file's second read included. Windows
+/// does not rename a directory with an open file in it.
+#[cfg(unix)]
+#[test]
+fn a_drive_pulled_before_a_first_record_is_written_skips_no_file() {
+    let files = [BUNDLE, "github-repos-personal/o/r/2026-12-02.bundle.age"];
+    for n in 1..=10 {
+        let fx = Fx::new();
+        for rel in files {
+            fx.put(rel, rel.as_bytes());
+        }
+        let archive = fx.paths.archive();
+        let away = archive.with_extension("away");
+        let asked = Cell::new(0);
+        let e = fx.run_with(&|| asked.get() < n, &|| {
+            asked.set(asked.get() + 1);
+            if asked.get() == n {
+                std::fs::rename(&archive, &away).unwrap();
+            }
+            false
+        });
+        assert_eq!(e.unwrap_err().downcast_ref(), Some(&Halt::NoDrive), "{n}");
+        std::fs::rename(&away, &archive).unwrap();
+        // The rest of that round.
+        assert_eq!(fx.found(), [], "{n}");
+        for rel in files {
+            assert_eq!(fx.records(rel).len(), 1, "{n} {rel}");
+        }
+    }
+}
+
 /// Windows says of a path below a file that it is not there.
 #[cfg(unix)]
 #[test]
@@ -1626,10 +1795,58 @@ fn a_baseline_is_not_taken_from_one_bad_read() {
     let sum = sum.unwrap();
     assert_eq!((kinds(&sum.bad), sum.baseline), (vec![], 0));
     assert_eq!(fx.records(BUNDLE), []);
+    let said = baselines(&sum);
+    assert!(
+        said.len() == 1 && said[0].contains("no baseline yet for 1 files"),
+        "{said:?}"
+    );
 
-    assert_eq!(fx.run().baseline, 1);
+    let sum = fx.run();
+    assert_eq!((sum.baseline, sum.unsettled), (1, 0));
     assert_eq!(fx.records(BUNDLE)[0].sha256, sha(b"a bundle"));
     assert_eq!(fx.found(), []);
+}
+
+/// The file turns into a link, which is not opened, once its first read is through.
+#[cfg(unix)]
+#[test]
+fn a_first_sight_whose_second_read_fails_is_unreadable_unless_that_passes() {
+    for passes in [true, false] {
+        let fx = Fx::new();
+        fx.put(BUNDLE, b"a bundle");
+        let (file, aside) = (fx.path(BUNDLE), fx.paths.mnt.join("aside"));
+        let restore = || {
+            if aside.exists() {
+                std::fs::rename(&aside, &file).unwrap();
+            }
+        };
+        let here = || {
+            if passes {
+                restore();
+            }
+            true
+        };
+        let asked = Cell::new(0);
+        let sum = fx
+            .run_with(&here, &|| {
+                asked.set(asked.get() + 1);
+                if asked.get() == 3 {
+                    std::fs::rename(&file, &aside).unwrap();
+                    std::os::unix::fs::symlink(&aside, &file).unwrap();
+                }
+                false
+            })
+            .unwrap();
+        if passes {
+            assert_eq!((kinds(&sum.bad), sum.baseline), (vec![], 1));
+        } else {
+            assert_eq!(kinds(&sum.bad), one(BUNDLE, Kind::Unreadable));
+            assert_eq!((sum.baseline, fx.records(BUNDLE)), (0, vec![]));
+            restore();
+            assert_eq!(fx.found(), []);
+        }
+        assert_eq!(fx.records(BUNDLE)[0].sha256, sha(b"a bundle"));
+    }
 }
 
 #[test]

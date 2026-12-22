@@ -702,6 +702,29 @@ pub(crate) fn published(dir: &Path) -> Result<Option<Published>, Damaged> {
     Ok(Some(Published { tips, packs }))
 }
 
+/// Whether a mirror that has published nothing (`published`) holds nothing of a fetch either: no
+/// staged ref, no pack and no `.keep` for one.
+pub(crate) fn nothing_fetched(dir: &Path) -> io::Result<bool> {
+    let refs = match read_meta(&dir.join("packed-refs")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        r => r?,
+    };
+    if refs.windows(STAGED.len()).any(|w| w == STAGED) {
+        return Ok(false);
+    }
+    let names = match std::fs::read_dir(dir.join("objects/pack")) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(true),
+        r => r?,
+    };
+    for e in names {
+        let name = PathBuf::from(e?.file_name());
+        if name.extension().is_some_and(|x| x == "pack" || x == "keep") {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn wrong(what: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what)
 }

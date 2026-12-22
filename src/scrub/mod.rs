@@ -14,7 +14,7 @@ mod state;
 use crate::catalog::{self, Catalog};
 use crate::config::{Config, DriveId, USER_MODELS};
 use crate::copy::exec::HashRead;
-use crate::git::mirror::{Published, check_index, check_pack, published};
+use crate::git::mirror::{Published, check_index, check_pack, nothing_fetched, published};
 use crate::kit;
 use crate::mirror::alpine::apk_holds;
 use crate::mirror::generation::{Tsv, journal_path, live_path, parse_tsv, path_cmp, read_header};
@@ -23,6 +23,7 @@ use crate::paths::Paths;
 use crate::platform::{self, DriveAt};
 use crate::public::gb;
 use crate::public::versioned::{SetFile, read_meta, regular_files};
+use crate::queue::{Job, JobKind, JobState, Store};
 use crate::resolve::hex;
 use crate::status;
 use anyhow::{Context, Result, anyhow, bail};
@@ -91,6 +92,8 @@ struct Summary {
     unlisted: u64,
     /// Personal files that had no record and got one: nothing is known of what they were.
     baseline: u64,
+    /// Personal files without a record that read differently twice, and got none.
+    unsettled: u64,
     bad: Vec<Finding>,
 }
 
@@ -419,23 +422,34 @@ impl Run<'_> {
 
     /// Saves what is pending with the cursor; without anything pending only when `now`, or
     /// once the last save is `SAVE_EVERY` ago. The personal records go first: the cursor must
-    /// not pass a file that got none.
+    /// not pass a file that got none. On a drive that went away none may have been written, so
+    /// the run goes back to the cursor saved last and ends.
     fn flush(&mut self, now: bool) -> Result<()> {
         if self.hold || (self.pending.is_empty() && !now && self.saved.elapsed() < SAVE_EVERY) {
             return Ok(());
         }
+        let mut gone = false;
         if !self.settle.is_empty() {
             let settle = std::mem::take(&mut self.settle);
             self.sum.baseline += self.book.settle(settle, self.env.here)?;
+            gone = !(self.env.here)();
         }
-        let pending = std::mem::take(&mut self.pending);
+        let mut pending = std::mem::take(&mut self.pending);
+        if gone {
+            pending.retain(|c| !matches!(c, Change::Checked(..)));
+        }
         let failing = self.file.edit(|st| {
             for c in pending {
                 st.apply(c);
             }
             let failing = st.bad.len() > MAX_FINDINGS;
             st.bad.truncate(MAX_FINDINGS);
-            if !failing {
+            if gone {
+                self.cursor.clone_from(&st.cursor);
+                if let Some(round) = st.runs.get(BY_HAND) {
+                    self.round.clone_from(round);
+                }
+            } else if !failing {
                 st.cursor.clone_from(&self.cursor);
                 st.runs.insert(BY_HAND.into(), self.round.clone());
             }
@@ -445,6 +459,9 @@ impl Run<'_> {
             bail!("the drive is failing: more than {MAX_FINDINGS} files are damaged");
         }
         self.saved = Instant::now();
+        if gone {
+            return Err(anyhow!(Halt::NoDrive));
+        }
         Ok(())
     }
 
@@ -489,12 +506,18 @@ impl Run<'_> {
         bad.size = Some(data.len() as u64);
         let sha256 = hex(&Sha256::digest(&data));
         // `parse_sums` leaves out a line cut short; published sums end in a newline. A
-        // version's end in SET.toml's line, so a list without it lost its tail.
+        // version's end in SET.toml's line, so a list without it lost its tail. A kit's are held
+        // to its KIT.toml.
         let lines = String::from_utf8(data)
             .ok()
             .filter(|t| t.ends_with('\n'))
-            .and_then(|t| kit::parse_sums(&t))
-            .filter(|l| unit == KIT || l.contains_key("SET.toml"));
+            .and_then(|t| {
+                if unit == KIT {
+                    kit::whole_sums(&self.archive.join(KIT), &t)
+                } else {
+                    kit::parse_sums(&t).filter(|l| l.contains_key("SET.toml"))
+                }
+            });
         // Only a SET.toml these very sums vouch for can say they are from another publish.
         let key = lines
             .as_ref()
@@ -590,6 +613,20 @@ impl Run<'_> {
         }
     }
 
+    /// Whether a mirror run is at work on this git mirror. Until its first pack is through,
+    /// nothing in the directory says so. A crash leaves the job running, but not the lock held.
+    fn fetching(&self, unit: &str) -> bool {
+        let this = |j: &Job| {
+            matches!(j.state, JobState::Running { .. })
+                && matches!(&j.kind, JobKind::Mirror { set, source }
+                    if format!("public/{set}/git/{source}.git") == unit)
+        };
+        Store::new(self.env.paths.queue.clone())
+            .jobs()
+            .is_ok_and(|jobs| jobs.iter().any(this))
+            && status::lock_held(&self.env.paths.lock_file("queue"))
+    }
+
     fn list_git(&mut self, st: &State, unit: &str) -> Result<Listed> {
         let dir = self.archive.join(unit);
         let bad = match published(&dir).or_else(|_| published(&dir)) {
@@ -619,6 +656,11 @@ impl Run<'_> {
             }
             // A known one too: it was moved aside and is being fetched again.
             Ok(None) => {
+                // The run first: one that ends in between has filled the directory.
+                let fetching = self.fetching(unit);
+                let lost = st.units.contains_key(unit)
+                    && !fetching
+                    && nothing_fetched(&dir).is_ok_and(|nothing| nothing);
                 // A drive pulled or a mirror removed meanwhile reads the same, and settles
                 // nothing.
                 self.halt_if_gone()?;
@@ -629,7 +671,7 @@ impl Run<'_> {
                 // not back yet. Its remedy, to move it aside, would now undo the fetch.
                 let old = st.bad.iter().filter(|f| f.at.unit == unit);
                 let settled: Vec<Change> = old.map(|f| Change::File(f.at.clone(), None)).collect();
-                if !settled.is_empty() {
+                if lost || !settled.is_empty() {
                     self.pending.extend(settled);
                     let whole = at(unit, "", "");
                     let missing = Finding {
@@ -640,6 +682,7 @@ impl Run<'_> {
                         found: "not fetched again yet".into(),
                     };
                     self.pending.push(Change::File(whole, Some(missing)));
+                    return Ok(Listed::Left("it has not been fetched again yet"));
                 }
                 return Ok(Listed::Left("its first mirror run has not finished"));
             }
@@ -791,8 +834,10 @@ impl Run<'_> {
                     lines
                 }
                 Err(bad) => {
+                    // Looked at first: a drive that goes takes the version along.
+                    let pruned = self.pruned(&bad.at);
                     self.halt_if_gone()?;
-                    if self.pruned(&bad.at) {
+                    if pruned {
                         continue;
                     }
                     l.found.push(*bad);
@@ -932,19 +977,28 @@ impl Run<'_> {
     /// a wrong baseline would make a good file look damaged from then on.
     fn look_personal(&mut self, at: &Pos) -> Result<Option<Finding>> {
         let rel = at.path();
-        let now = self.read_personal(at)?;
-        if let Ok(first) = &now
-            && self.known.get(&rel).is_none_or(Vec::is_empty)
-        {
-            let again = self.read_personal(at)?;
-            if !again.as_ref().is_ok_and(|r| r == first) {
-                let second = again.map_or_else(|e| e.to_string(), |r| r.sha256);
-                tracing::warn!(
-                    "{rel} read differently twice (first: {}, then: {second}): being written, or \
-                     suspect the cable, the port or the RAM; its baseline is left for a later run",
-                    first.sha256
-                );
-                return Ok(None);
+        let mut now = self.read_personal(at)?;
+        if self.known.get(&rel).is_none_or(Vec::is_empty) {
+            if let Ok(first) = &now {
+                let again = self.read_personal(at)?;
+                if let Ok(second) = &again
+                    && second != first
+                {
+                    tracing::warn!(
+                        "{rel} read differently twice (first: {}, then: {}): being written, or \
+                         suspect the cable, the port or the RAM; its baseline is left for a later \
+                         run",
+                        first.sha256,
+                        second.sha256
+                    );
+                    self.sum.unsettled += 1;
+                    return Ok(None);
+                }
+                now = again;
+            }
+            // Without a record a file that is gone is no finding, unless the drive went.
+            if now.is_err() {
+                self.halt_if_gone()?;
             }
         }
         let known = self.known.get(&rel).map_or(&[][..], Vec::as_slice);
@@ -1054,9 +1108,9 @@ impl Run<'_> {
     }
 
     /// The verdict on one file. A bad one is read a second time from the drive, and only then
-    /// is it asked whether the drive and the version are still there: a version pruned or a
-    /// drive pulled during either read is no finding. Nothing prunes a unit without versions:
-    /// `moved` tells `pass` that one is gone.
+    /// is it asked whether the version and then the drive are still there: a version pruned or
+    /// a drive pulled during either read is no finding, and a drive that goes does not look like
+    /// a prune. Nothing prunes a unit without versions: `moved` tells `pass` that one is gone.
     fn check(&mut self, e: &Entry) -> Result<Option<Finding>> {
         if (self.env.stop)() {
             return Err(anyhow!(Halt::Stopped));
@@ -1076,12 +1130,13 @@ impl Run<'_> {
                 );
                 return Ok(None);
             };
+            let pruned = !e.at.version.is_empty() && self.pruned(&e.at);
             self.halt_if_gone()?;
             if matches!(e.want, Want::Personal) && self.overtaken(&mut second, turn)? {
                 turn += 1;
                 continue;
             }
-            return Ok((e.at.version.is_empty() || !self.pruned(&e.at)).then_some(second));
+            return Ok((!pruned).then_some(second));
         }
     }
 
@@ -1260,11 +1315,24 @@ impl Run<'_> {
     }
 }
 
-fn baseline(n: u64) -> String {
-    format!(
-        "personal archives: baseline recorded for {n} files; what was wrong with them before \
-         this run is not known"
-    )
+/// What a run says of the personal files it had no record of.
+fn baselines(sum: &Summary) -> Vec<String> {
+    let mut out = Vec::new();
+    if sum.baseline > 0 {
+        out.push(format!(
+            "personal archives: baseline recorded for {} files; what was wrong with them before \
+             this run is not known",
+            sum.baseline
+        ));
+    }
+    if sum.unsettled > 0 {
+        out.push(format!(
+            "personal archives: no baseline yet for {} files, which read differently twice; the \
+             next run tries again",
+            sum.unsettled
+        ));
+    }
+    out
 }
 
 fn run(env: &Env) -> Result<Summary> {
@@ -1313,10 +1381,11 @@ fn run(env: &Env) -> Result<Summary> {
     };
     if let Err(e) = run.go() {
         if e.is::<Halt>() {
-            run.flush(true)?;
-            if run.sum.baseline > 0 {
-                (env.say)(&baseline(run.sum.baseline));
+            let saved = run.flush(true);
+            for line in baselines(&run.sum) {
+                (env.say)(&line);
             }
+            saved?;
         }
         return Err(e);
     }
@@ -1606,8 +1675,8 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, list: bool, path: Option<&str
             sum.unlisted
         );
     }
-    if sum.baseline > 0 {
-        println!("{}", baseline(sum.baseline));
+    for line in baselines(&sum) {
+        println!("{line}");
     }
     print!("{}{NOT_CHECKED}", findings(&sum.bad));
     fail_on(&sum.bad)

@@ -188,6 +188,8 @@ impl State {
                     .retain(|id, _| version_of(id, &unit).is_none_or(|v| !gone(v)));
                 self.bad
                     .retain(|f| f.at.unit != unit || !(f.of_listing() || gone(&f.at.version)));
+                // One finding for a path: what a file was before its list went bad is settled.
+                self.bad.retain(|f| !l.found.iter().any(|n| n.at == f.at));
                 self.bad.extend(l.found);
                 for (id, r) in l.records {
                     match self.records.get(&id) {
