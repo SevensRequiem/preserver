@@ -566,10 +566,10 @@ fn kit_error(e: anyhow::Error) -> anyhow::Error {
 }
 
 /// Hashes and counts what a reader passes on.
-struct HashRead<R> {
-    r: R,
-    h: Sha256,
-    n: u64,
+pub(crate) struct HashRead<R> {
+    pub r: R,
+    pub h: Sha256,
+    pub n: u64,
 }
 
 impl<R: Read> Read for HashRead<R> {

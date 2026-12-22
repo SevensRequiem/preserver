@@ -140,7 +140,7 @@ pub enum Command {
         #[arg(long, conflicts_with_all = ["list", "remove"])]
         foreground: bool,
     },
-    /// Read the public sets and the kit back and compare every file with its recorded checksum
+    /// Read the public sets, mirrors and the kit back and compare every file with its checksum
     ///
     /// Writes nothing on the drive. A stopped run (Ctrl-C) goes on where it was the next time.
     /// Exits with 1 while there are findings.
@@ -148,7 +148,7 @@ pub enum Command {
         /// Print the findings of earlier runs and when each part was last checked
         #[arg(long, conflicts_with = "accept")]
         list: bool,
-        /// Settle a finding: a SHA256SUMS you changed yourself, or a set you removed
+        /// Settle a finding: a SHA256SUMS you changed yourself, or a set or mirror you removed
         #[arg(long, value_name = "PATH")]
         accept: Option<String>,
     },

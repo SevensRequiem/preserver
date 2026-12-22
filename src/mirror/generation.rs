@@ -81,7 +81,8 @@ fn book(tree: &Path) -> PathBuf {
     tree.join(BOOK)
 }
 
-fn journal_path(tree: &Path) -> PathBuf {
+/// While this exists a swap is under way, or waits for the next run to finish it.
+pub(crate) fn journal_path(tree: &Path) -> PathBuf {
     book(tree).join("swap.json")
 }
 

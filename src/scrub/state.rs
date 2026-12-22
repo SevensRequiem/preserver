@@ -62,7 +62,8 @@ pub(super) enum Kind {
     Mismatch,
     Missing,
     Unreadable,
-    /// SHA256SUMS or SET.toml is gone or not what it was.
+    /// SHA256SUMS or SET.toml, a repo tree's live.tsv or a git mirror's list of packs or refs
+    /// is gone or not what it was.
     Record,
 }
 
@@ -83,7 +84,7 @@ pub(super) struct Finding {
 impl Finding {
     /// Found while listing the unit, before any of its files is read.
     fn of_listing(&self) -> bool {
-        self.at.rel.is_empty() || self.at.rel == "SHA256SUMS"
+        self.at.rel.is_empty() || self.kind == Kind::Record && self.at.rel != "SET.toml"
     }
 }
 
@@ -99,7 +100,7 @@ pub(super) struct Round {
 pub(super) struct Record {
     /// Which publish the list is from (`fetched` of SET.toml): a version deleted by hand and
     /// published again on the same day gets the same name. Empty when SET.toml did not match
-    /// the list.
+    /// the list. For a repo tree it is live.tsv's header line, which names the generation.
     #[serde(default)]
     pub key: String,
     pub sha256: String,
@@ -121,7 +122,8 @@ pub(super) struct State {
     pub runs: BTreeMap<String, Round>,
     /// The units seen on the drive, with the last time a run got to the end of each.
     pub units: BTreeMap<String, Option<Timestamp>>,
-    /// The SHA256SUMS of each version (`<unit>/<version>`) as first seen or accepted.
+    /// The SHA256SUMS of each version (`<unit>/<version>`) and the live.tsv of each repo tree
+    /// (`<unit>/`) as first seen or accepted.
     pub records: BTreeMap<String, Record>,
     pub bad: Vec<Finding>,
 }

@@ -1,7 +1,9 @@
 use super::*;
+use crate::git::mirror::{Trust, Via, update};
+use crate::mirror::{alpine, generation};
 use crate::public::Public;
 use crate::queue::JobKind;
-use crate::testutil::{TempDir, paths};
+use crate::testutil::{TempDir, git, paths};
 use std::cell::{Cell, RefCell};
 
 const V1: &str = "2026-12-01";
@@ -605,6 +607,520 @@ fn a_damaged_state_file_is_an_error_and_stays() {
         assert!(e.contains("state.json"), "{e}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), junk);
     }
+}
+
+const TREE: &str = "public/demo/fedora";
+const OLD: char = 'a';
+const NEW: char = 'b';
+
+fn payload(path: &str, data: &[u8]) -> mirror::Entry {
+    mirror::Entry {
+        path: path.into(),
+        size: data.len() as u64,
+        check: Check::Sha256(Sha256::digest(data).into()),
+    }
+}
+
+/// live.tsv of generation `g`, at the tree or staged.
+fn write_live(path: &Path, g: char, entries: &[mirror::Entry]) {
+    let header = generation::Header {
+        generation: g.to_string().repeat(64),
+        files: entries.len() as u64,
+        bytes: entries.iter().map(|e| e.size).sum(),
+        at: Timestamp::UNIX_EPOCH,
+        anchor_ts: vec![("repodata/repomd.xml".into(), 7)],
+    };
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    generation::write_tsv(path, Some(&header), entries).unwrap();
+}
+
+impl Fx {
+    fn put(&self, rel: &str, data: &[u8]) {
+        let p = self.path(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, data).unwrap();
+    }
+
+    /// A repo tree with these files, as a mirror run's commit leaves it.
+    fn repo(&self, files: &[(&str, &[u8])]) {
+        for (rel, data) in files {
+            self.put(&format!("{TREE}/{rel}"), data);
+        }
+        let entries: Vec<_> = files.iter().map(|(p, d)| payload(p, d)).collect();
+        write_live(&live_path(&self.path(TREE)), OLD, &entries);
+    }
+
+    /// Commits a new generation of the tree: files whose bytes change are swapped in, new ones
+    /// land before, the others go.
+    fn next_generation(&self, files: &[(&str, &[u8])]) -> Result<()> {
+        let tree = self.path(TREE);
+        let id = NEW.to_string().repeat(64);
+        let stage = generation::stage_dir(&tree, &id);
+        let mut steps = Vec::new();
+        let mut step = |path: &str, data: &[u8]| {
+            let to = stage.join("meta").join(path);
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::write(to, data).unwrap();
+            steps.push(generation::Step {
+                path: path.into(),
+                key: path.into(),
+                files: vec![(path.into(), payload(path, data).check)],
+                replace: Vec::new(),
+            });
+        };
+        step("repodata/repomd.xml", b"new");
+        for (p, d) in files {
+            match std::fs::read(tree.join(p)) {
+                Ok(have) if have == *d => {}
+                Ok(_) => step(p, d),
+                Err(_) => self.put(&format!("{TREE}/{p}"), d),
+            }
+        }
+        let entries: Vec<_> = files.iter().map(|(p, d)| payload(p, d)).collect();
+        write_live(&stage.join("live.tsv"), NEW, &entries);
+        generation::commit_swap(
+            &tree,
+            generation::Journal {
+                generation: id,
+                steps,
+            },
+        )
+    }
+}
+
+#[test]
+fn rot_in_a_repo_tree_is_found_by_either_checksum() {
+    let fx = Fx::new();
+    let (rpm, apk) = ("Packages/a.rpm", "x86_64/b-1-r0.apk");
+    let b = alpine::tests::apk(&[], b"payload", None);
+    fx.put(&format!("{TREE}/{rpm}"), b"rpm");
+    fx.put(&format!("{TREE}/{apk}"), &b.bytes);
+    let entries = [
+        payload(rpm, b"rpm"),
+        mirror::Entry {
+            path: apk.into(),
+            size: b.bytes.len() as u64,
+            check: Check::ApkQ1(b.q1),
+        },
+    ];
+    write_live(&live_path(&fx.path(TREE)), OLD, &entries);
+    // Under no list, so not of the tree.
+    fx.put(&format!("{TREE}/repodata/repomd.xml"), b"index");
+    let sum = fx.run();
+    assert_eq!((kinds(&sum.bad), sum.files), (vec![], 2));
+    let st = fx.file().load().unwrap();
+    assert_eq!(st.units.keys().collect::<Vec<_>>(), [TREE]);
+    assert!(st.units[TREE].is_some());
+
+    for rel in [rpm, apk] {
+        let path = format!("{TREE}/{rel}");
+        // The data member of the package, not its gzip header.
+        let at = std::fs::read(fx.path(&path)).unwrap().len() - 1;
+        fx.flip(&path, at);
+        assert_eq!(fx.found(), one(&path, Kind::Mismatch));
+        let e = accept(&fx.file(), &fx.paths.archive(), &path).unwrap_err();
+        assert!(e.to_string().contains("run `preserver public demo`"), "{e}");
+        fx.flip(&path, at);
+        assert_eq!(fx.found(), [], "{rel}");
+    }
+    std::fs::remove_file(fx.path(TREE).join(rpm)).unwrap();
+    assert_eq!(fx.found(), one(&format!("{TREE}/{rpm}"), Kind::Missing));
+    fx.put(&format!("{TREE}/{rpm}"), b"rpm");
+    assert_eq!(fx.found(), []);
+
+    std::fs::remove_dir_all(fx.path(TREE)).unwrap();
+    assert_eq!(fx.found(), one(TREE, Kind::Missing));
+    fx.unwanted.borrow_mut().push(TREE.into());
+    assert_eq!(fx.found(), []);
+    assert!(fx.file().load().unwrap().units.is_empty());
+}
+
+#[test]
+fn a_damaged_live_tsv_is_one_finding_and_judges_no_file() {
+    let fx = Fx::new();
+    let live = format!("{TREE}/{LIVE}");
+    let accept = || accept(&fx.file(), &fx.paths.archive(), &live);
+
+    // A first mirror run, and at first sight lists that are not whole.
+    std::fs::create_dir_all(fx.path(TREE).join(".preserver/staging")).unwrap();
+    assert_eq!(fx.found(), []);
+    assert!(fx.file().load().unwrap().units.is_empty());
+    fx.repo(&[("p/a", b"a"), ("p/b", b"b")]);
+    let good = std::fs::read(fx.path(&live)).unwrap();
+    let last = good[..good.len() - 1].iter().rposition(|b| *b == b'\n');
+    for bad in [
+        &good[..good.len() - 3],
+        &good[..=last.unwrap()],
+        b"",
+        b"x\n",
+    ] {
+        std::fs::write(fx.path(&live), bad).unwrap();
+        assert_eq!(fx.found(), one(&live, Kind::Record));
+        accept().unwrap_err();
+    }
+    std::fs::write(fx.path(&live), &good).unwrap();
+    assert_eq!(fx.found(), []);
+
+    // Rot found before stays known: a list that cannot be trusted does not heal it.
+    fx.rot(&format!("{TREE}/p/b"));
+    assert_eq!(fx.found(), one(&format!("{TREE}/p/b"), Kind::Mismatch));
+    let mut text = good.clone();
+    let digit = last.unwrap() - 10;
+    let hash = good.iter().position(|b| *b == b'\n').unwrap() + 1 + "sha256:".len();
+    assert!(digit > hash, "{}", String::from_utf8_lossy(&good));
+    text[hash] = if text[hash] == b'0' { b'1' } else { b'0' };
+    std::fs::write(fx.path(&live), &text).unwrap();
+    let both = vec![
+        (live.clone(), Kind::Record),
+        (format!("{TREE}/p/b"), Kind::Mismatch),
+    ];
+    assert_eq!(fx.found(), both);
+    std::fs::remove_file(fx.path(&live)).unwrap();
+    assert_eq!(fx.found(), both, "a known tree that lost it");
+    std::fs::write(fx.path(&live), &text).unwrap();
+    fx.rot(&format!("{TREE}/p/b"));
+    assert_eq!(fx.found(), both, "nothing is read while the list is bad");
+
+    accept().unwrap();
+    let a = one(&format!("{TREE}/p/a"), Kind::Mismatch);
+    assert_eq!(fx.found(), a);
+    // The accepted list is known by its generation: another one is a new baseline.
+    fx.next_generation(&[("p/a", b"new"), ("p/b", b"b")])
+        .unwrap();
+    assert_eq!(fx.found(), []);
+}
+
+#[test]
+fn a_generation_committed_while_a_tree_is_read_is_no_finding() {
+    let fx = Fx::new();
+    fx.repo(&[("p/a", b"a"), ("p/b", b"b"), ("p/c", b"c"), ("p/e", b"e")]);
+    let asked = Cell::new(0);
+    let sum = fx
+        .run_with(&|| true, &|| {
+            // Three times for `a`; then `b` is dropped and `c` changes under it.
+            asked.set(asked.get() + 1);
+            if asked.get() == 4 {
+                let next: [(&str, &[u8]); 4] =
+                    [("p/a", b"A"), ("p/c", b"C"), ("p/d", b"d"), ("p/e", b"e")];
+                fx.next_generation(&next).unwrap();
+            }
+            false
+        })
+        .unwrap();
+    assert_eq!(kinds(&sum.bad), []);
+    // a, b, then c, d and e of the new one: the cursor stayed.
+    assert_eq!(sum.files, 5);
+    let st = fx.file().load().unwrap();
+    assert_eq!(st.cursor, Some(at(TREE, "", "p/e")));
+    assert!(
+        st.records[&format!("{TREE}/")]
+            .key
+            .contains(&"b".repeat(64))
+    );
+    assert_eq!(fx.found(), []);
+}
+
+#[test]
+fn a_tree_whose_swap_is_not_finished_is_left_alone() {
+    for known in [false, true] {
+        for steps in 1..6 {
+            let fx = Fx::new();
+            fx.repo(&[("p/a", b"a"), ("p/b", b"b")]);
+            if known {
+                assert_eq!(fx.found(), []);
+            }
+            let tree = fx.path(TREE);
+            let crash = || {
+                generation::crash::arm(&tree, steps);
+                fx.next_generation(&[("p/a", b"A"), ("p/c", b"c")])
+                    .unwrap_err();
+                assert!(journal_path(&tree).is_file());
+            };
+            // Before the run, or after the tree was listed.
+            let armed = Cell::new(!known);
+            if armed.get() {
+                crash();
+            }
+            let sum = fx
+                .run_with(&|| true, &|| {
+                    if !armed.replace(true) {
+                        crash();
+                    }
+                    false
+                })
+                .unwrap();
+            assert_eq!(kinds(&sum.bad), [], "{known} {steps}");
+            assert_eq!(fx.found(), [], "{known} {steps}");
+            generation::recover(&tree).unwrap();
+            assert_eq!(fx.found(), [], "{known} {steps}");
+            assert!(fx.file().load().unwrap().units[TREE].is_some());
+        }
+    }
+}
+
+const GIT: &str = "public/demo/git/src.git";
+
+impl Fx {
+    /// Changes one byte and nothing else; again, and it is back.
+    fn flip(&self, rel: &str, at: usize) {
+        let p = self.path(rel);
+        let mut data = std::fs::read(&p).unwrap();
+        data[at] ^= 0x40;
+        // Packs are read-only, so a new file.
+        std::fs::remove_file(&p).unwrap();
+        std::fs::write(p, data).unwrap();
+    }
+
+    fn src(&self) -> PathBuf {
+        self.paths.mnt.join("src")
+    }
+
+    fn commit(&self, file: &str, data: &[u8]) {
+        std::fs::write(self.src().join(file), data).unwrap();
+        git(&self.src(), &["add", file]);
+        git(&self.src(), &["commit", "-q", "-m", file]);
+    }
+
+    fn mirror(&self) {
+        update(
+            &self.path(GIT),
+            &self.src().display().to_string(),
+            Via::File,
+            Trust::Drive,
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+        .unwrap();
+    }
+
+    /// A mirror of one commit, and the path of its pack.
+    fn git_mirror(&self) -> String {
+        std::fs::create_dir(self.src()).unwrap();
+        git(&self.src(), &["init", "-q", "-b", "main"]);
+        self.commit("a", b"one");
+        git(&self.src(), &["tag", "v1"]);
+        self.mirror();
+        self.packs().remove(0)
+    }
+
+    fn packs(&self) -> Vec<String> {
+        let p = published(&self.path(GIT)).unwrap().unwrap();
+        let rel = |n: &String| format!("{GIT}/{}", pack_rel(n, "pack"));
+        p.packs.iter().map(rel).collect()
+    }
+}
+
+#[test]
+fn damage_in_a_git_mirror_is_found() {
+    let fx = Fx::new();
+    let pack = fx.git_mirror();
+    let idx = pack.replace(".pack", ".idx");
+    let sum = fx.run();
+    assert_eq!((kinds(&sum.bad), sum.files), (vec![], 3));
+    let st = fx.file().load().unwrap();
+    assert_eq!(st.units.keys().collect::<Vec<_>>(), [GIT]);
+
+    for rel in [&pack, &idx] {
+        // The first and the last byte included.
+        let len = std::fs::read(fx.path(rel)).unwrap().len();
+        for at in [0, len / 2, len - 30, len - 1] {
+            fx.flip(rel, at);
+            assert_eq!(fx.found(), one(rel, Kind::Mismatch), "{rel} {at}");
+            fx.flip(rel, at);
+        }
+        let aside = fx.paths.mnt.join("aside");
+        std::fs::rename(fx.path(rel), &aside).unwrap();
+        assert_eq!(fx.found(), one(rel, Kind::Missing));
+        std::fs::rename(&aside, fx.path(rel)).unwrap();
+        assert_eq!(fx.found(), []);
+    }
+
+    // A pack the list does not name is the next mirror run's to check.
+    fx.put(&format!("{GIT}/objects/pack/pack-1.pack"), b"junk");
+    fx.put(&format!("{GIT}/objects/pack/pack-1.idx"), b"junk");
+    assert_eq!(fx.found(), []);
+
+    // A tip in no index, packed or loose.
+    let refs = format!("{GIT}/packed-refs");
+    let text = std::fs::read_to_string(fx.path(&refs)).unwrap();
+    let tip = git(&fx.src(), &["rev-parse", "main"]);
+    std::fs::write(fx.path(&refs), text.replace(&tip, &"5".repeat(40))).unwrap();
+    assert_eq!(fx.found(), one(&refs, Kind::Mismatch));
+    std::fs::write(fx.path(&refs), &text).unwrap();
+    assert_eq!(fx.found(), []);
+    let loose = format!("{GIT}/refs/heads/x/y");
+    fx.put(&loose, format!("{}\n", "5".repeat(40)).as_bytes());
+    assert_eq!(fx.found(), one(&refs, Kind::Mismatch));
+    std::fs::remove_file(fx.path(&loose)).unwrap();
+    assert_eq!(fx.found(), []);
+    fx.put(&loose, &[0; 41]);
+    assert_eq!(fx.found(), one(&loose, Kind::Record));
+    std::fs::remove_file(fx.path(&loose)).unwrap();
+
+    let checked = format!("{GIT}/preserver-checked");
+    let list = std::fs::read(fx.path(&checked)).unwrap();
+    for bad in [&list[..list.len() - 1], b"../x.pack\n"] {
+        std::fs::write(fx.path(&checked), bad).unwrap();
+        assert_eq!(fx.found(), one(&checked, Kind::Record));
+    }
+    let shown = findings(&fx.run().bad);
+    let how = format!("move {GIT} aside and run `preserver public demo`");
+    assert_eq!(shown.matches(&how).count(), 1, "{shown}");
+    std::fs::write(fx.path(&checked), list).unwrap();
+    assert_eq!(fx.found(), []);
+}
+
+#[test]
+fn a_whole_index_for_another_pack_is_a_finding() {
+    let fx = Fx::new();
+    let first = fx.git_mirror();
+    fx.commit("b", b"two");
+    fx.mirror();
+    let other = fx.packs().into_iter().find(|p| *p != first).unwrap();
+    assert_eq!(fx.found(), []);
+    let idx = |p: &str| fx.path(&p.replace(".pack", ".idx"));
+    std::fs::remove_file(idx(&other)).unwrap();
+    std::fs::copy(idx(&first), idx(&other)).unwrap();
+    let refs = format!("{GIT}/packed-refs");
+    assert_eq!(
+        fx.found(),
+        [(other, Kind::Mismatch), (refs, Kind::Mismatch)]
+    );
+}
+
+#[test]
+fn a_git_mirror_run_meanwhile_is_no_finding() {
+    let fx = Fx::new();
+    let pack = fx.git_mirror();
+    // Moved aside and fetched again from a source that has more, after the unit was listed.
+    let asked = Cell::new(0);
+    let sum = fx
+        .run_with(&|| true, &|| {
+            asked.set(asked.get() + 1);
+            if asked.get() == 1 {
+                std::fs::remove_dir_all(fx.path(GIT)).unwrap();
+                fx.commit("b", b"two");
+                fx.mirror();
+            }
+            false
+        })
+        .unwrap();
+    assert_eq!(kinds(&sum.bad), []);
+    assert!(!fx.path(&pack).exists(), "what was listed is gone");
+
+    // Refs that change at every look: left, not reported and not taken as good.
+    let pack = fx.packs().remove(0);
+    std::fs::remove_file(fx.path(&pack)).unwrap();
+    let refs = format!("{GIT}/packed-refs");
+    let sum = fx
+        .run_with(&|| true, &|| {
+            let mut text = std::fs::read_to_string(fx.path(&refs)).unwrap();
+            asked.set(asked.get() + 1);
+            let _ = writeln!(text, "{:040x} refs/tags/w{}", asked.get(), asked.get());
+            std::fs::write(fx.path(&refs), text).unwrap();
+            false
+        })
+        .unwrap();
+    assert_eq!(kinds(&sum.bad), []);
+    assert!(fx.found().contains(&(pack, Kind::Missing)));
+}
+
+/// Verify runs against mirror runs that fetch, list and publish the whole time.
+#[test]
+fn verify_beside_git_mirror_runs_never_reports_them() {
+    let fx = Fx::new();
+    fx.git_mirror();
+    let done = AtomicBool::new(false);
+    let (src, dir) = (fx.src(), fx.path(GIT));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for i in 0..12 {
+                std::fs::write(src.join("n"), format!("{i}")).unwrap();
+                git(&src, &["add", "n"]);
+                git(&src, &["commit", "-q", "-m", "n"]);
+                git(&src, &["tag", &format!("n{i}")]);
+                let url = src.display().to_string();
+                let stop = AtomicBool::new(false);
+                update(&dir, &url, Via::File, Trust::Drive, &stop, &|_| {}).unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        while !done.load(Ordering::Relaxed) {
+            assert_eq!(fx.found(), []);
+        }
+    });
+    assert_eq!(fx.found(), []);
+}
+
+#[test]
+fn a_stop_inside_a_large_pack_ends_within_a_chunk() {
+    let fx = Fx::new();
+    // Bytes zlib cannot shrink.
+    let mut big = Vec::new();
+    let mut block: [u8; 32] = Sha256::digest(b"seed").into();
+    while big.len() < 6 * CHUNK {
+        big.extend_from_slice(&block);
+        block = Sha256::digest(block).into();
+    }
+    std::fs::create_dir(fx.src()).unwrap();
+    git(&fx.src(), &["init", "-q", "-b", "main"]);
+    fx.commit("big", &big);
+    fx.mirror();
+    // Stopped at every question in turn: each is at most one chunk after the one before.
+    let (mut last, mut inside) = (0, 0);
+    for n in 1.. {
+        let asked = Cell::new(0);
+        let res = fx.run_with(&|| true, &|| {
+            asked.set(asked.get() + 1);
+            asked.get() >= n
+        });
+        let Err(e) = res else {
+            break;
+        };
+        assert_eq!(e.downcast_ref(), Some(&Halt::Stopped));
+        let st = fx.file().load().unwrap();
+        assert_eq!(st.bad, []);
+        let read = st.runs[BY_HAND].read;
+        assert!(read - last <= CHUNK as u64, "{last} {read}");
+        inside += u32::from(read > CHUNK as u64 && read < big.len() as u64);
+        last = read;
+        // Each from the start again.
+        fx.file()
+            .edit(|st| {
+                *st = State::default();
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert!(inside >= 4, "{inside}");
+    assert!(last > big.len() as u64);
+}
+
+#[test]
+fn only_enabled_sources_are_wanted_back() {
+    let cat = Catalog::embedded().unwrap();
+    let mut seen = [false; 2];
+    for set in &cat.sets {
+        for s in &set.sources {
+            let (repo, git) = (
+                format!("public/{}/{}", set.name, s.name),
+                format!("public/{}/git/{}.git", set.name, s.name),
+            );
+            let is = |k| s.kind() == k && s.on();
+            assert_eq!(
+                wanted(&cat, false, &repo),
+                is(catalog::Kind::Repo),
+                "{repo}"
+            );
+            assert_eq!(wanted(&cat, false, &git), is(catalog::Kind::Git), "{git}");
+            seen[0] |= is(catalog::Kind::Repo);
+            seen[1] |= is(catalog::Kind::Git);
+        }
+    }
+    assert_eq!(seen, [true; 2]);
+    assert!(!wanted(&cat, false, "public/none/git/x.git"));
+    assert!(!wanted(&cat, false, "public/user-models"));
+    assert!(wanted(&cat, true, "public/user-models"));
 }
 
 #[test]

@@ -3,7 +3,10 @@
 //! or the new ones and never refs whose objects have not been checked.
 
 use crate::git::http;
+use crate::mirror::generation::valid_path;
+use crate::mirror::rel_path;
 use crate::platform;
+use crate::public::versioned::read_meta;
 use anyhow::{Context, Result, bail};
 use gix::ObjectId;
 use gix::bstr::BString;
@@ -22,7 +25,7 @@ use gix::remote::fetch::Tags;
 use gix::url::Scheme;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
@@ -56,6 +59,9 @@ const CHECKED: &str = "preserver-checked";
 /// The most one object may make gix allocate, on fetch and in the check: an entry's declared
 /// size is otherwise reserved and zero-filled as is. GitHub refuses files over 100 MiB.
 const ALLOC_LIMIT: usize = 1 << 30;
+/// `CONFIG` names no object format, so every mirror is SHA-1, whose ids are `ID` bytes.
+const HASH: gix::hash::Kind = gix::hash::Kind::Sha1;
+const ID: usize = 20;
 
 /// Whether a token may be sent to `url`: https to exactly github.com, by the parser gix connects with.
 pub(crate) fn token_for(url: &str) -> bool {
@@ -573,6 +579,208 @@ fn packs(dir: &Path) -> Result<Vec<String>> {
     }
     out.sort();
     Ok(out)
+}
+
+/// What a mirror has published, for `preserver verify`, which reads while a run may be writing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Published {
+    /// What the branches and tags name, each with one ref that names it.
+    pub tips: BTreeMap<ObjectId, String>,
+    /// The packs of `preserver-checked`, sorted.
+    pub packs: Vec<String>,
+}
+
+/// A bookkeeping file of the mirror (relative to it) that is damaged, and how.
+#[derive(Debug)]
+pub(crate) struct Damaged {
+    pub rel: String,
+    pub what: String,
+}
+
+/// Reads what the mirror at `dir` has published, `None` while the first run has published
+/// nothing. The refs are read before the list of packs: a run lists a pack before a ref names
+/// what is in it, so the packs listed here hold every tip. Reads into memory only: gix maps
+/// `packed-refs`, and a bad sector under a map is a SIGBUS.
+pub(crate) fn published(dir: &Path) -> Result<Option<Published>, Damaged> {
+    let damaged = |rel: &str, what: String| Damaged {
+        rel: rel.to_owned(),
+        what,
+    };
+    // From the drive, not from memory. Without it the read still stands.
+    let read = |rel: &str| {
+        let path = rel_path(dir, rel);
+        if let Ok(f) = platform::open_regular(&path) {
+            let _ = platform::drop_cache(&f);
+        }
+        match read_meta(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            r => r.map(Some).map_err(|e| damaged(rel, e.to_string())),
+        }
+    };
+    let mut tips = BTreeMap::new();
+    // Loose refs first, as git reads them: a transaction writes packed-refs, then deletes them.
+    let mut todo = vec!["refs/heads".to_owned(), "refs/tags".to_owned()];
+    while let Some(sub) = todo.pop() {
+        let list = || -> io::Result<Vec<_>> {
+            std::fs::read_dir(rel_path(dir, &sub))?
+                .map(|e| e.and_then(|e| Ok((e.file_name(), e.file_type()?))))
+                .collect()
+        };
+        let names = match list() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            r => r.map_err(|e| damaged(&sub, e.to_string()))?,
+        };
+        for (name, kind) in names {
+            let Some(name) = name.to_str().filter(|n| !n.as_bytes().ends_with(b".lock")) else {
+                continue;
+            };
+            let rel = format!("{sub}/{name}");
+            if kind.is_dir() {
+                todo.push(rel);
+            } else if let Some(text) = read(&rel)? {
+                let id = ObjectId::from_hex(text.trim_ascii())
+                    .map_err(|_| damaged(&rel, "names no object".into()))?;
+                tips.insert(id, rel);
+            }
+        }
+    }
+    if let Some(text) = read("packed-refs")? {
+        let bad = |e: gix::Error| damaged("packed-refs", e.to_string());
+        for r in gix::refs::packed::Iter::new(&text, HASH).map_err(bad)? {
+            let r = r.map_err(bad)?;
+            let name = r.name.as_bstr();
+            if name.starts_with(b"refs/heads/") || name.starts_with(b"refs/tags/") {
+                tips.entry(r.target()).or_insert_with(|| name.to_string());
+            }
+        }
+    }
+    let Some(listed) = read(CHECKED)? else {
+        return if tips.is_empty() {
+            Ok(None)
+        } else {
+            Err(damaged(CHECKED, "no such file".into()))
+        };
+    };
+    let mut packs: Vec<String> = std::str::from_utf8(&listed)
+        .ok()
+        .filter(|t| t.is_empty() || t.ends_with('\n'))
+        .map(|t| t.lines().map(ToOwned::to_owned).collect())
+        .filter(|p: &Vec<String>| {
+            p.iter()
+                .all(|n| n.as_bytes().ends_with(b".pack") && !n.contains('/') && valid_path(n))
+        })
+        .ok_or_else(|| damaged(CHECKED, "not a whole list of packs".into()))?;
+    packs.sort();
+    packs.dedup();
+    Ok(Some(Published { tips, packs }))
+}
+
+fn wrong(what: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, what)
+}
+
+/// A pack or an index: a body, then the hash of it. Read in chunks and never mapped, unlike
+/// gix's `verify_checksum`.
+struct Sealed<R> {
+    body: io::Take<BufReader<R>>,
+    hash: gix::hash::Hasher,
+}
+
+impl<R: Read> Sealed<R> {
+    fn new(r: R, len: u64) -> io::Result<Self> {
+        let body = len
+            .checked_sub(ID as u64)
+            .ok_or_else(|| wrong("cut short"))?;
+        Ok(Self {
+            body: BufReader::with_capacity(1 << 20, r).take(body),
+            hash: gix::hash::hasher(HASH),
+        })
+    }
+
+    fn take<const N: usize>(&mut self) -> io::Result<[u8; N]> {
+        let mut out = [0; N];
+        self.body.read_exact(&mut out).map_err(cut_short)?;
+        self.hash.update(&out);
+        Ok(out)
+    }
+
+    fn skip(&mut self, mut n: u64) -> io::Result<()> {
+        while n > 0 {
+            let have = self.body.fill_buf()?;
+            if have.is_empty() {
+                return Err(wrong("cut short"));
+            }
+            let k = usize::try_from(n).map_or(have.len(), |n| n.min(have.len()));
+            self.hash.update(&have[..k]);
+            self.body.consume(k);
+            n -= k as u64;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<ObjectId> {
+        self.skip(self.body.limit())?;
+        let mut trailer = [0; ID];
+        self.body
+            .into_inner()
+            .read_exact(&mut trailer)
+            .map_err(cut_short)?;
+        match self.hash.try_finalize() {
+            Ok(sum) if sum.as_slice() == trailer => Ok(sum),
+            _ => Err(wrong("its checksum does not match")),
+        }
+    }
+}
+
+fn cut_short(e: io::Error) -> io::Error {
+    if e.kind() == io::ErrorKind::UnexpectedEof {
+        wrong("cut short")
+    } else {
+        e
+    }
+}
+
+/// Reads a pack of `len` bytes and gives its checksum if that is the hash of the rest. Here and
+/// in `check_index` `InvalidData` means wrong bytes, any other error a failed read.
+pub(crate) fn check_pack(r: impl Read, len: u64) -> io::Result<ObjectId> {
+    let mut r = Sealed::new(r, len)?;
+    if r.take()? != *b"PACK" {
+        return Err(wrong("not a pack"));
+    }
+    r.finish()
+}
+
+pub(crate) struct Index {
+    /// The checksum of the pack it was made for.
+    pub pack: ObjectId,
+    /// The wanted objects it lists.
+    pub held: Vec<ObjectId>,
+}
+
+/// Reads a version 2 index (the only one gix and git write now) the same way.
+pub(crate) fn check_index(
+    r: impl Read,
+    len: u64,
+    want: &BTreeMap<ObjectId, String>,
+) -> io::Result<Index> {
+    let mut r = Sealed::new(r, len)?;
+    if r.take()? != *b"\xfftOc\0\0\0\x02" {
+        return Err(wrong("not a version 2 index"));
+    }
+    r.skip(255 * 4)?;
+    let count = u32::from_be_bytes(r.take()?);
+    let mut held = Vec::new();
+    for _ in 0..count {
+        let id = ObjectId::Sha1(r.take()?);
+        if want.contains_key(&id) {
+            held.push(id);
+        }
+    }
+    let tables = r.body.limit().checked_sub(ID as u64);
+    r.skip(tables.ok_or_else(|| wrong("cut short"))?)?;
+    let pack = ObjectId::Sha1(r.take()?);
+    r.finish()?;
+    Ok(Index { pack, held })
 }
 
 fn edit(name: &[u8], change: Change) -> Result<RefEdit> {
@@ -1174,6 +1382,65 @@ mod tests {
         assert_eq!(all.len(), first.len() + 1);
         let new: Vec<String> = all.into_iter().filter(|n| !first.contains(n)).collect();
         assert_eq!(checked(&f), [first, new].concat());
+    }
+
+    #[test]
+    fn published_is_what_a_finished_run_left() {
+        let f = fixture();
+        assert_eq!(
+            super::published(&f.mirror).unwrap(),
+            None,
+            "no mirror at all"
+        );
+        let name = fetch_only(&f);
+        assert_eq!(
+            super::published(&f.mirror).unwrap(),
+            None,
+            "fetched, not published"
+        );
+        f.run().unwrap();
+        let p = super::published(&f.mirror).unwrap().unwrap();
+        assert_eq!(p.packs, [name]);
+        let ids: std::collections::BTreeSet<String> =
+            f.src_refs().lines().map(|l| l[..40].to_owned()).collect();
+        let tips: Vec<String> = p.tips.keys().map(ToString::to_string).collect();
+        assert_eq!(tips, ids.into_iter().collect::<Vec<_>>());
+        std::fs::remove_file(f.mirror.join(CHECKED)).unwrap();
+        assert_eq!(super::published(&f.mirror).unwrap_err().rel, CHECKED);
+    }
+
+    /// Every byte of a pack and of an index is covered, and so is every length.
+    #[test]
+    fn check_pack_and_check_index_miss_no_byte() {
+        let f = fixture();
+        f.run().unwrap();
+        let p = super::published(&f.mirror).unwrap().unwrap();
+        let path = f.mirror.join("objects/pack").join(&p.packs[0]);
+        let pack = std::fs::read(&path).unwrap();
+        let idx = std::fs::read(path.with_extension("idx")).unwrap();
+        let good = check_index(&idx[..], idx.len() as u64, &p.tips).unwrap();
+        assert_eq!(good.held.len(), p.tips.len());
+        let sum = check_pack(&pack[..], pack.len() as u64).unwrap();
+        assert_eq!(good.pack, sum);
+        assert_eq!(p.packs[0], format!("pack-{sum}.pack"));
+
+        for (mut data, is_pack) in [(pack, true), (idx, false)] {
+            let check = |b: &[u8]| {
+                let len = b.len() as u64;
+                if is_pack {
+                    check_pack(b, len).err()
+                } else {
+                    check_index(b, len, &p.tips).err()
+                }
+            };
+            for i in 0..data.len() {
+                data[i] ^= 0x10;
+                let e = check(&data).unwrap_or_else(|| panic!("byte {i}"));
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+                data[i] ^= 0x10;
+                assert!(check(&data[..i]).is_some(), "cut at {i}");
+            }
+        }
     }
 
     #[test]

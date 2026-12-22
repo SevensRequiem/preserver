@@ -2,13 +2,21 @@
 //! writes nothing on the drive; what it knows and finds is in the host's state directory
 //! (`state.rs`). The files form one ring ordered by unit, path and version with one persistent
 //! cursor, so a stopped run goes on where it was and no unit can starve another. A unit is a
-//! set with all its versions, the kit's inputs, or the kit.
+//! set with all its versions, the kit's inputs, the kit, a repo tree or a git mirror.
+//!
+//! A mirror run may change a tree or a git mirror at any time: no lock is shared with it. Its
+//! commit is recognised instead (`Stamp`), and only damage in a tree that stood still counts.
 
 mod state;
 
-use crate::catalog::Catalog;
+use crate::catalog::{self, Catalog};
 use crate::config::{Config, DriveId, USER_MODELS};
+use crate::copy::exec::HashRead;
+use crate::git::mirror::{Published, check_index, check_pack, published};
 use crate::kit;
+use crate::mirror::alpine::apk_holds;
+use crate::mirror::generation::{Tsv, journal_path, live_path, parse_tsv, path_cmp, read_header};
+use crate::mirror::{self, Check};
 use crate::paths::Paths;
 use crate::platform::{self, DriveAt};
 use crate::public::gb;
@@ -16,13 +24,16 @@ use crate::public::versioned::{SetFile, read_meta, regular_files};
 use crate::resolve::hex;
 use crate::status;
 use anyhow::{Context, Result, anyhow, bail};
+use gix::ObjectId;
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use state::{Change, Finding, Kind, Listing, MAX_FINDINGS, Pos, Record, Round, State, StateFile};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::{self, Read};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -30,6 +41,9 @@ use std::time::{Duration, Instant};
 const KIT: &str = "kit";
 const KIT_INPUTS: &str = ".state/kit";
 const SUMS: &str = "SHA256SUMS";
+const LIVE: &str = ".preserver/live.tsv";
+/// How often a tree a mirror run changed is listed again before it is left for the next run.
+const RELISTS: u32 = 3;
 /// The key of a run by hand among `State::runs`.
 const BY_HAND: &str = "cli";
 const CHUNK: usize = 1 << 20;
@@ -75,9 +89,90 @@ struct Summary {
     bad: Vec<Finding>,
 }
 
+/// What makes a file good.
+enum Want {
+    Sha256(String),
+    /// An Alpine package: the `Q1` its index gave, and its length.
+    Apk([u8; 20], u64),
+    /// Its own checksum, and an index made for it.
+    Pack,
+    /// Its own checksum.
+    Index,
+    /// Every branch and tag is in the index of a listed pack.
+    Tips(Rc<Published>),
+}
+
 struct Entry {
     at: Pos,
-    expect: String,
+    want: Want,
+}
+
+/// The shape of a unit, by its id.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// `kit`, `.state/kit` and `public/<set>`.
+    Versioned,
+    /// `public/<set>/<source>`
+    Repo,
+    /// `public/<set>/git/<source>.git`
+    Git,
+}
+
+fn shape(unit: &str) -> Shape {
+    match unit.strip_prefix("public/").map(|u| u.matches('/').count()) {
+        Some(1) => Shape::Repo,
+        Some(2) => Shape::Git,
+        _ => Shape::Versioned,
+    }
+}
+
+/// What an in-place tree held when it was listed: live.tsv's header line, or the refs and the
+/// list of packs.
+enum Stamp {
+    Repo(String),
+    Git(Rc<Published>),
+}
+
+enum Listed {
+    /// Gone, and nothing wants it back.
+    Gone,
+    /// Not to be judged now, and why: nothing known about it changes.
+    Left(&'static str),
+    /// Its files in ring order, and what is wrong before any is read.
+    Here(Listing, Vec<Entry>, Option<Stamp>),
+}
+
+/// One file being read: counts the bytes and asks `stop` before every read.
+struct Reading<'r, 'e> {
+    run: &'r mut Run<'e>,
+    at: &'r Pos,
+    f: File,
+    stopped: bool,
+}
+
+impl Read for Reading<'_, '_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if (self.run.env.stop)() {
+            self.stopped = true;
+            return Err(io::Error::other("stopped"));
+        }
+        let n = loop {
+            match self.f.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                r => break r?,
+            }
+        };
+        self.run.sum.read += n as u64;
+        self.run.round.read += n as u64;
+        self.run.tick(self.at);
+        Ok(n)
+    }
+}
+
+impl Seek for Reading<'_, '_> {
+    fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+        self.f.seek(to)
+    }
 }
 
 /// A hash already read under one path, for the other versions that link the same file.
@@ -141,20 +236,18 @@ fn plain_dir(dir: &Path) -> io::Result<bool> {
 
 /// The versions of a unit, or `None` when it is gone: its directory, or every version in it
 /// (a prune always leaves one). A version is known by its name alone: one that lost its
-/// SET.toml, or is no directory any more, is damaged, not absent. The kit is its own one
-/// version, without a name.
+/// SET.toml, or is no directory any more, is damaged, not absent. The kit and every in-place
+/// tree is its own one version, without a name.
 fn versions(archive: &Path, unit: &str) -> io::Result<Option<Vec<String>>> {
-    let dir = archive.join(unit);
-    // `public` or `.state` first: looking at the unit would follow a link there.
-    if let Some((parent, _)) = unit.rsplit_once('/')
-        && !plain_dir(&archive.join(parent))?
-    {
-        return Ok(None);
+    let mut dir = archive.to_path_buf();
+    // From the top: looking at the unit would follow a link above it.
+    for part in unit.split('/') {
+        dir.push(part);
+        if !plain_dir(&dir)? {
+            return Ok(None);
+        }
     }
-    if !plain_dir(&dir)? {
-        return Ok(None);
-    }
-    if unit == KIT {
+    if unit == KIT || shape(unit) != Shape::Versioned {
         return Ok(Some(vec![String::new()]));
     }
     let mut out = Vec::new();
@@ -168,36 +261,118 @@ fn versions(archive: &Path, unit: &str) -> io::Result<Option<Vec<String>>> {
     Ok((!out.is_empty()).then_some(out))
 }
 
-/// The units on the drive. A set without versions (repo trees and git mirrors only) is none.
-/// The error is `public/` not being listable to the end.
-fn present(archive: &Path) -> (BTreeSet<String>, Option<io::Error>) {
+/// The names of the plain directories in `dir`, hidden ones left out. None when it is gone.
+fn dirs_in(dir: &Path) -> io::Result<Vec<String>> {
+    let list = || -> io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        if plain_dir(dir)? {
+            for e in std::fs::read_dir(dir)? {
+                let e = e?;
+                if let Ok(name) = e.file_name().into_string()
+                    && !name.starts_with('.')
+                    && e.file_type()?.is_dir()
+                {
+                    out.push(name);
+                }
+            }
+        }
+        Ok(out)
+    };
+    match list() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        r => r,
+    }
+}
+
+/// The units on the drive. A set without versions (repo trees and git mirrors only) is none
+/// itself. With it, what could not be listed of `public/` and the `git` directories.
+fn present(archive: &Path) -> (BTreeSet<String>, Option<String>) {
     let there = |unit: &str| !matches!(versions(archive, unit), Ok(None));
     let mut out: BTreeSet<String> = [KIT, KIT_INPUTS]
         .into_iter()
         .filter(|u| there(u))
         .map(String::from)
         .collect();
-    let mut sets = || -> io::Result<()> {
-        let public = archive.join("public");
-        if !plain_dir(&public)? {
-            return Ok(());
+    let mut errs: Vec<String> = Vec::new();
+    let sets = dirs_in(&archive.join("public")).unwrap_or_else(|e| {
+        errs.push(e.to_string());
+        Vec::new()
+    });
+    for set in sets {
+        let unit = format!("public/{set}");
+        let dir = archive.join(&unit);
+        if there(&unit) {
+            out.insert(unit.clone());
         }
-        for e in std::fs::read_dir(public)? {
-            let e = e?;
-            if let Ok(name) = e.file_name().into_string()
-                && !name.starts_with('.')
-                && e.file_type()?.is_dir()
+        // A set that cannot be listed is a finding of its own (`list`).
+        let Ok(sources) = dirs_in(&dir) else {
+            continue;
+        };
+        for source in sources {
+            if source != "git"
+                && !is_version(&source)
+                && std::fs::symlink_metadata(dir.join(&source).join(".preserver")).is_ok()
             {
-                let unit = format!("public/{name}");
-                if there(&unit) {
-                    out.insert(unit);
-                }
+                out.insert(format!("{unit}/{source}"));
             }
         }
-        Ok(())
+        match dirs_in(&dir.join("git")) {
+            Ok(repos) => out.extend(
+                repos
+                    .into_iter()
+                    .filter(|r| r.as_bytes().ends_with(b".git"))
+                    .map(|r| format!("{unit}/git/{r}")),
+            ),
+            Err(e) => errs.push(format!("{unit}/git: {e}")),
+        }
+    }
+    (out, (!errs.is_empty()).then(|| errs.join("; ")))
+}
+
+fn swapping(tree: &Path) -> bool {
+    std::fs::symlink_metadata(journal_path(tree)).is_ok()
+}
+
+/// A repo tree's live.tsv, read once for its record and its lines. The error is the read; the
+/// lines are one when they are not the whole list the header announces.
+fn read_live(archive: &Path, rel: &str) -> io::Result<(u64, Record, Result<Vec<mirror::Entry>>)> {
+    let f = platform::open_beneath(archive, rel)?;
+    // Without it the bytes may come from memory; the read itself still stands.
+    let _ = platform::drop_cache(&f);
+    let size = f.metadata()?.len();
+    let mut r = BufReader::new(HashRead {
+        r: f,
+        h: Sha256::new(),
+        n: 0,
+    });
+    let whole = |t: Tsv| -> Result<(String, Vec<mirror::Entry>)> {
+        let h = t.header.context("no header line")?;
+        let bytes = t
+            .entries
+            .iter()
+            .try_fold(0u64, |n, e| n.checked_add(e.size));
+        let sorted = t
+            .entries
+            .is_sorted_by(|a, b| path_cmp(&a.path, &b.path).is_lt());
+        if t.torn || h.files != t.entries.len() as u64 || Some(h.bytes) != bytes || !sorted {
+            bail!("not a whole list of files");
+        }
+        Ok((h.to_string(), t.entries))
     };
-    let err = sets().err().filter(|e| e.kind() != io::ErrorKind::NotFound);
-    (out, err)
+    let parsed = parse_tsv(&mut r).and_then(whole);
+    io::copy(&mut r, &mut io::sink())?;
+    let (key, entries) = match parsed {
+        Ok((key, entries)) => (key, Ok(entries)),
+        Err(e) => (String::new(), Err(e)),
+    };
+    let sha256 = hex(&r.into_inner().h.finalize());
+    Ok((size, Record { key, sha256 }, entries))
+}
+
+/// `objects/pack/<name>` with the extension of the pack or of its index.
+fn pack_rel(pack: &str, ext: &str) -> String {
+    let stem = pack.strip_suffix("pack").unwrap_or(pack);
+    format!("objects/pack/{stem}{ext}")
 }
 
 impl Run<'_> {
@@ -307,35 +482,179 @@ impl Run<'_> {
         })
     }
 
-    /// Lists a unit: its files in ring order, and what is wrong before any is read. `None`
-    /// when it is gone and nothing wants it back.
-    fn list(&self, st: &State, unit: &str) -> Result<Option<(Listing, Vec<Entry>)>> {
-        let whole = |kind, found: String| Listing {
-            found: vec![Finding {
-                at: at(unit, "", ""),
-                kind,
-                expect: String::new(),
-                size: None,
-                found,
-            }],
+    /// The files of a repo tree by its live.tsv and the record of that, or what is wrong with
+    /// it.
+    fn live(&self, st: &State, unit: &str) -> Result<(Vec<Entry>, Record), Box<Finding>> {
+        let mut bad = Box::new(Finding {
+            at: at(unit, "", LIVE),
+            kind: Kind::Record,
+            expect: String::new(),
+            size: None,
+            found: String::new(),
+        });
+        let (size, record, files) = match read_live(&self.archive, &bad.at.path()) {
+            Ok(r) => r,
+            Err(e) => {
+                bad.found = e.to_string();
+                return Err(bad);
+            }
+        };
+        bad.size = Some(size);
+        if let Some(r) = st.records.get(&format!("{unit}/"))
+            && !r.allows(&record)
+        {
+            bad.expect.clone_from(&r.sha256);
+            bad.found = record.sha256;
+            return Err(bad);
+        }
+        match files {
+            Ok(files) => {
+                let entries = files.into_iter().map(|e| Entry {
+                    at: at(unit, "", &e.path),
+                    want: match e.check {
+                        Check::Sha256(h) => Want::Sha256(hex(&h)),
+                        Check::ApkQ1(q) => Want::Apk(q, e.size),
+                    },
+                });
+                Ok((entries.collect(), record))
+            }
+            Err(e) => {
+                bad.found = format!("{e:#}");
+                Err(bad)
+            }
+        }
+    }
+
+    /// Lists a tree that is there. The journal is looked at first: once it is gone, live.tsv is
+    /// the new generation's.
+    fn list_repo(&self, st: &State, unit: &str) -> Result<Listed> {
+        let tree = self.archive.join(unit);
+        if swapping(&tree) {
+            return Ok(Listed::Left("a mirror run is swapping a new generation in"));
+        }
+        if !st.units.contains_key(unit)
+            && std::fs::symlink_metadata(live_path(&tree))
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            return Ok(Listed::Left("its first mirror run has not finished"));
+        }
+        match self.live(st, unit).or_else(|_| self.live(st, unit)) {
+            Ok((entries, record)) => {
+                let stamp = Stamp::Repo(record.key.clone());
+                let listing = Listing {
+                    versions: Some(vec![String::new()]),
+                    records: vec![(format!("{unit}/"), record)],
+                    found: Vec::new(),
+                };
+                Ok(Listed::Here(listing, entries, Some(stamp)))
+            }
+            Err(bad) => self.no_list(*bad),
+        }
+    }
+
+    fn list_git(&self, st: &State, unit: &str) -> Result<Listed> {
+        let dir = self.archive.join(unit);
+        let bad = match published(&dir).or_else(|_| published(&dir)) {
+            Ok(Some(p)) => {
+                let p = Rc::new(p);
+                let mut entries: Vec<Entry> = p
+                    .packs
+                    .iter()
+                    .flat_map(|n| [(n, "idx", Want::Index), (n, "pack", Want::Pack)])
+                    .map(|(n, ext, want)| Entry {
+                        at: at(unit, "", &pack_rel(n, ext)),
+                        want,
+                    })
+                    .collect();
+                if !p.tips.is_empty() {
+                    entries.push(Entry {
+                        at: at(unit, "", "packed-refs"),
+                        want: Want::Tips(Rc::clone(&p)),
+                    });
+                }
+                entries.sort_by(|a, b| a.at.cmp(&b.at));
+                let listing = Listing {
+                    versions: Some(vec![String::new()]),
+                    ..Listing::default()
+                };
+                return Ok(Listed::Here(listing, entries, Some(Stamp::Git(p))));
+            }
+            Ok(None) if !st.units.contains_key(unit) => {
+                return Ok(Listed::Left("its first mirror run has not finished"));
+            }
+            Ok(None) => ("packed-refs".into(), "no branch or tag is left".into()),
+            Err(d) => (d.rel, d.what),
+        };
+        self.no_list(Finding {
+            at: at(unit, "", &bad.0),
+            kind: Kind::Record,
+            expect: String::new(),
+            size: None,
+            found: bad.1,
+        })
+    }
+
+    /// An in-place tree whose own list is damaged: its files cannot be judged, so what is known
+    /// of them stays.
+    fn no_list(&self, bad: Finding) -> Result<Listed> {
+        self.halt_if_gone()?;
+        if self.pruned(&bad.at) {
+            return Ok(Listed::Left("it was removed while it was read"));
+        }
+        let listing = Listing {
+            found: vec![bad],
             ..Listing::default()
+        };
+        Ok(Listed::Here(listing, Vec::new(), None))
+    }
+
+    /// Whether a mirror run has committed, or is committing, since the tree was listed. The
+    /// journal first: one that is gone again left a new header.
+    fn moved(&self, unit: &str, stamp: &Stamp) -> bool {
+        let dir = self.archive.join(unit);
+        match stamp {
+            Stamp::Repo(header) => {
+                swapping(&dir)
+                    || !read_header(&live_path(&dir))
+                        .is_ok_and(|h| h.is_some_and(|h| h.to_string() == *header))
+            }
+            Stamp::Git(p) => !published(&dir).is_ok_and(|now| now.as_ref() == Some(&**p)),
+        }
+    }
+
+    fn list(&self, st: &State, unit: &str) -> Result<Listed> {
+        let whole = |kind, found: String| {
+            let listing = Listing {
+                found: vec![Finding {
+                    at: at(unit, "", ""),
+                    kind,
+                    expect: String::new(),
+                    size: None,
+                    found,
+                }],
+                ..Listing::default()
+            };
+            Ok(Listed::Here(listing, Vec::new(), None))
         };
         let versions = match versions(&self.archive, unit) {
             Ok(Some(v)) => v,
             Ok(None) => {
                 self.halt_if_gone()?;
-                return Ok((self.env.wanted)(unit).then(|| {
-                    (
-                        whole(Kind::Missing, "gone from the drive".into()),
-                        Vec::new(),
-                    )
-                }));
+                if !(self.env.wanted)(unit) {
+                    return Ok(Listed::Gone);
+                }
+                return whole(Kind::Missing, "gone from the drive".into());
             }
             Err(e) => {
                 self.halt_if_gone()?;
-                return Ok(Some((whole(Kind::Unreadable, e.to_string()), Vec::new())));
+                return whole(Kind::Unreadable, e.to_string());
             }
         };
+        match shape(unit) {
+            Shape::Repo => return self.list_repo(st, unit),
+            Shape::Git => return self.list_git(st, unit),
+            Shape::Versioned => {}
+        }
         let mut l = Listing::default();
         let (mut kept, mut entries) = (Vec::new(), Vec::new());
         for v in versions {
@@ -370,15 +689,15 @@ impl Run<'_> {
                     continue;
                 }
             };
-            entries.extend(lines.into_iter().map(|(rel, expect)| Entry {
+            entries.extend(lines.into_iter().map(|(rel, sum)| Entry {
                 at: at(unit, &v, &rel),
-                expect,
+                want: Want::Sha256(sum),
             }));
             kept.push(v);
         }
         entries.sort_by(|a, b| a.at.cmp(&b.at));
         l.versions = Some(kept);
-        Ok(Some((l, entries)))
+        Ok(Listed::Here(l, entries, None))
     }
 
     /// Whether the version `at` is in was pruned since it was listed.
@@ -387,79 +706,161 @@ impl Run<'_> {
         std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     }
 
-    /// Reads one file from the drive and compares it. `again` is the second look at a bad one,
-    /// which another name's hash answers only if that was a second look too.
-    fn look(&mut self, e: &Entry, again: bool) -> Result<Option<Finding>> {
-        let bad = |kind, size, found| {
-            Ok(Some(Finding {
-                at: e.at.clone(),
-                kind: if e.at.rel == "SET.toml" && e.at.unit != KIT {
-                    Kind::Record
-                } else {
-                    kind
-                },
-                expect: e.expect.clone(),
-                size,
-                found,
-            }))
-        };
-        let opened = platform::open_beneath(&self.archive, &e.at.path())
-            .and_then(|f| Ok((f.metadata()?.len(), platform::link_id(&f)?, f)));
-        let (len, id, mut f) = match opened {
+    /// Opens one file without following a link and gives it to `go` with its length. The outer
+    /// error is a stop.
+    fn read<R>(
+        &mut self,
+        at: &Pos,
+        go: impl FnOnce(&mut Reading<'_, '_>, u64) -> io::Result<R>,
+    ) -> Result<io::Result<R>> {
+        let opened = platform::open_beneath(&self.archive, &at.path())
+            .and_then(|f| Ok((f.metadata()?.len(), f)));
+        let (len, f) = match opened {
             Ok(o) => o,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return bad(Kind::Missing, None, "no such file".into());
-            }
-            Err(err) => return bad(Kind::Unreadable, None, err.to_string()),
+            Err(e) => return Ok(Err(e)),
         };
-        let here = (e.at.unit.clone(), e.at.rel.clone());
+        // Without it the bytes may come from memory; the read itself still stands.
+        if let Err(e) = platform::drop_cache(&f) {
+            tracing::debug!("drop cache of {}: {e}", at.path());
+        }
+        let mut r = Reading {
+            run: self,
+            at,
+            f,
+            stopped: false,
+        };
+        let out = go(&mut r, len);
+        if r.stopped {
+            return Err(anyhow!(Halt::Stopped));
+        }
+        Ok(out)
+    }
+
+    /// The sha256 of a file. `again` is the second look at a bad one, which another name's hash
+    /// answers only if that was a second look too.
+    fn sha256(&mut self, at: &Pos, again: bool) -> Result<io::Result<String>> {
+        let here = (at.unit.clone(), at.rel.clone());
         if self.seen_at != here {
             self.seen.clear();
             self.seen_at = here;
         }
-        let known = self
-            .seen
-            .iter()
-            .find(|s| Some(s.id) == id && s.len == len && (s.confirmed || !again));
-        let sum = if let Some(s) = known {
-            s.sum.clone()
-        } else {
-            // Without it the hash may come from memory; the read itself still stands.
-            if let Err(err) = platform::drop_cache(&f) {
-                tracing::debug!("drop cache of {}: {err}", e.at.path());
+        let mut buf = std::mem::take(&mut self.buf);
+        let sum = self.read(at, |r, len| {
+            let id = platform::link_id(&r.f)?;
+            let known = r
+                .run
+                .seen
+                .iter()
+                .find(|s| Some(s.id) == id && s.len == len && (s.confirmed || !again));
+            if let Some(s) = known {
+                return Ok(s.sum.clone());
             }
             let mut h = Sha256::new();
             loop {
-                if (self.env.stop)() {
-                    return Err(anyhow!(Halt::Stopped));
+                let n = r.read(&mut buf)?;
+                if n == 0 {
+                    break;
                 }
-                let n = match f.read(&mut self.buf) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => return bad(Kind::Unreadable, Some(len), err.to_string()),
-                };
-                h.update(&self.buf[..n]);
-                self.sum.read += n as u64;
-                self.round.read += n as u64;
-                self.tick(&e.at);
+                h.update(&buf[..n]);
             }
             let sum = hex(&h.finalize());
             if let Some(id) = id {
-                self.seen.retain(|s| s.id != id);
-                self.seen.push(Seen {
+                r.run.seen.retain(|s| s.id != id);
+                r.run.seen.push(Seen {
                     id,
                     len,
                     sum: sum.clone(),
                     confirmed: again,
                 });
             }
-            sum
+            Ok(sum)
+        });
+        self.buf = buf;
+        sum
+    }
+
+    /// Whether the index next to a good pack is whole and was made for another one. A damaged
+    /// index is a finding of its own.
+    fn other_index(&mut self, pack: &Pos, sum: ObjectId) -> Result<bool> {
+        let idx = Pos {
+            rel: pack.rel.replace(".pack", ".idx"),
+            ..pack.clone()
         };
-        if sum == e.expect {
-            return Ok(None);
+        let read = self.read(&idx, |r, len| check_index(r, len, &BTreeMap::new()))?;
+        Ok(read.is_ok_and(|i| i.pack != sum))
+    }
+
+    /// What is wrong with the refs: tips no listed pack holds. Nothing can be said while an
+    /// index cannot be read, which is a finding of its own.
+    fn tips(&mut self, at: &Pos, p: &Published) -> Result<Option<String>> {
+        let mut left = p.tips.clone();
+        for name in &p.packs {
+            let idx = Pos {
+                rel: pack_rel(name, "idx"),
+                ..at.clone()
+            };
+            let Ok(index) = self.read(&idx, |r, len| check_index(r, len, &p.tips))? else {
+                return Ok(None);
+            };
+            for id in index.held {
+                left.remove(&id);
+            }
         }
-        bad(Kind::Mismatch, Some(len), sum)
+        Ok(left.values().next().map(|name| {
+            let n = left.len();
+            format!("{n} objects its refs name are in no listed pack, {name} for one")
+        }))
+    }
+
+    /// Reads one file from the drive and holds it to what makes it good.
+    fn look(&mut self, e: &Entry, again: bool) -> Result<Option<Finding>> {
+        // What is wrong with it, or why it could not be read.
+        let res: io::Result<Option<String>> = match &e.want {
+            Want::Sha256(want) => self
+                .sha256(&e.at, again)?
+                .map(|sum| (sum != *want).then_some(sum)),
+            Want::Apk(q1, size) => self.read(&e.at, |r, len| {
+                if len != *size {
+                    return Ok(Some(format!("{len} bytes, not {size}")));
+                }
+                Ok((!apk_holds(r, q1)?)
+                    .then(|| "does not match the checksum its index gave".into()))
+            })?,
+            Want::Index => self.read(&e.at, |r, len| {
+                check_index(r, len, &BTreeMap::new()).map(|_| None)
+            })?,
+            Want::Pack => match self.read(&e.at, |r, len| check_pack(r, len))? {
+                Ok(sum) => Ok(self
+                    .other_index(&e.at, sum)?
+                    .then(|| "its index is for another pack".into())),
+                Err(err) => Err(err),
+            },
+            Want::Tips(p) => Ok(self.tips(&e.at, p)?),
+        };
+        let (kind, found) = match res {
+            Ok(None) => return Ok(None),
+            Ok(Some(found)) => (Kind::Mismatch, found),
+            Err(err) => match err.kind() {
+                io::ErrorKind::NotFound => (Kind::Missing, "no such file".into()),
+                io::ErrorKind::InvalidData => (Kind::Mismatch, err.to_string()),
+                _ => (Kind::Unreadable, err.to_string()),
+            },
+        };
+        let path = self.archive.join(e.at.path());
+        Ok(Some(Finding {
+            at: e.at.clone(),
+            kind: if e.at.rel == "SET.toml" && e.at.unit != KIT {
+                Kind::Record
+            } else {
+                kind
+            },
+            expect: match &e.want {
+                Want::Sha256(sum) => sum.clone(),
+                _ => String::new(),
+            },
+            size: std::fs::symlink_metadata(path).ok().map(|m| m.len()),
+            found,
+        }))
     }
 
     /// The verdict on one file. A bad one is read a second time from the drive, and only then
@@ -505,11 +906,40 @@ impl Run<'_> {
     }
 
     fn unit_inner(&mut self, unit: &str, listed: Option<&BTreeSet<Pos>>) -> Result<()> {
-        let st = self.file.load()?;
-        let Some((listing, entries)) = self.list(&st, unit)? else {
-            self.pending.push(Change::Forget(unit.into()));
-            return Ok(());
-        };
+        for _ in 0..=RELISTS {
+            let st = self.file.load()?;
+            match self.list(&st, unit)? {
+                Listed::Gone => {
+                    self.pending.push(Change::Forget(unit.into()));
+                    return Ok(());
+                }
+                Listed::Left(why) => {
+                    (self.env.say)(&format!("{unit}: {why}; left for the next run"));
+                    return Ok(());
+                }
+                Listed::Here(listing, entries, stamp) => {
+                    if self.pass(unit, listed, listing, &entries, stamp.as_ref())? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        (self.env.say)(&format!(
+            "{unit}: a mirror run keeps changing it; left for the next run"
+        ));
+        Ok(())
+    }
+
+    /// Reads what is due of a listed unit. `false` when something in it looked bad and a mirror
+    /// run has changed the tree meanwhile: it has to be listed again, and goes on at the cursor.
+    fn pass(
+        &mut self,
+        unit: &str,
+        listed: Option<&BTreeSet<Pos>>,
+        listing: Listing,
+        entries: &[Entry],
+        stamp: Option<&Stamp>,
+    ) -> Result<bool> {
         let unread: Vec<String> = listing.found.iter().map(|f| f.at.version.clone()).collect();
         let whole = listing.versions.is_some();
         self.pending.push(Change::Listed(unit.into(), listing));
@@ -519,6 +949,9 @@ impl Run<'_> {
                 match entries.binary_search_by(|e| e.at.cmp(p)) {
                     Ok(i) => {
                         let found = self.check(&entries[i])?;
+                        if found.is_some() && stamp.is_some_and(|s| self.moved(unit, s)) {
+                            return Ok(false);
+                        }
                         self.pending.push(Change::File(p.clone(), found));
                     }
                     // The version's list, still good, names no such file any more.
@@ -528,7 +961,7 @@ impl Run<'_> {
                     Err(_) => {}
                 }
             }
-            return Ok(());
+            return Ok(true);
         }
 
         if unit == KIT && whole {
@@ -544,7 +977,7 @@ impl Run<'_> {
             });
             self.sum.unlisted = extra.count() as u64;
         }
-        for e in &entries {
+        for e in entries {
             let due = self.cursor.as_ref().is_none_or(|c| e.at > *c)
                 && !(self.round.wrapped && self.round.start.as_ref().is_some_and(|s| e.at > *s));
             if !due {
@@ -553,6 +986,9 @@ impl Run<'_> {
             if !self.rechecked.contains(&e.at)
                 && let Some(bad) = self.check(e)?
             {
+                if stamp.is_some_and(|s| self.moved(unit, s)) {
+                    return Ok(false);
+                }
                 self.pending.push(Change::File(e.at.clone(), Some(bad)));
                 self.flush(true)?;
             }
@@ -566,7 +1002,7 @@ impl Run<'_> {
             self.pending
                 .push(Change::Checked(unit.into(), Timestamp::now()));
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Reads the listed findings again, then the ring once round from where it started.
@@ -576,12 +1012,12 @@ impl Run<'_> {
             self.halt_if_gone()?;
         }
         let public = at("public", "", "");
-        let found = err.map(|e| Finding {
+        let found = err.map(|found| Finding {
             at: public.clone(),
             kind: Kind::Unreadable,
             expect: String::new(),
             size: None,
-            found: e.to_string(),
+            found,
         });
         self.pending.push(Change::File(public, found));
         self.flush(true)?;
@@ -668,8 +1104,27 @@ fn run(env: &Env) -> Result<Summary> {
     Ok(run.sum)
 }
 
-/// Takes what a person says is right: a SHA256SUMS that changed since it was first seen, or a
-/// unit that is gone for good. A file that fails its version's sums is refused.
+/// How a damaged part of an in-place tree is replaced, `None` for the other units and for what
+/// no run of the mirror can mend.
+fn remedy(f: &Finding) -> Option<String> {
+    let set = f.at.unit.strip_prefix("public/")?.split('/').next()?;
+    let run = format!("run `preserver public {set}`");
+    let gone = f.kind == Kind::Missing;
+    Some(match shape(&f.at.unit) {
+        Shape::Versioned => return None,
+        _ if gone && f.at.rel.is_empty() => format!("{run} to fetch it again"),
+        Shape::Repo if f.at.rel.is_empty() => return None,
+        Shape::Repo if gone => format!("{run} to fetch it again"),
+        Shape::Repo if f.at.rel == LIVE => {
+            format!("delete it and {run}, which checks the whole tree and writes a new one")
+        }
+        Shape::Repo => format!("delete it and {run}"),
+        Shape::Git => format!("move {} aside and {run}, which fetches it again", f.at.unit),
+    })
+}
+
+/// Takes what a person says is right: a SHA256SUMS or live.tsv that changed since it was first
+/// seen, or a unit that is gone for good. A file that fails its recorded checksum is refused.
 fn accept(file: &StateFile, archive: &Path, path: &str) -> Result<String> {
     let path = path.trim_end_matches('/');
     let f = file
@@ -680,6 +1135,11 @@ fn accept(file: &StateFile, archive: &Path, path: &str) -> Result<String> {
         .with_context(|| format!("no finding is about {path}; see `preserver verify --list`"))?;
     let unit = &f.at.unit;
     let gone = f.at.rel.is_empty() && f.kind == Kind::Missing;
+    // The next run adds the key to a version's.
+    let mut record = Record {
+        key: String::new(),
+        sha256: f.found.clone(),
+    };
     if !gone {
         if f.at.rel.is_empty() {
             bail!(
@@ -687,7 +1147,16 @@ fn accept(file: &StateFile, archive: &Path, path: &str) -> Result<String> {
                 f.found
             );
         }
-        if f.at.rel != SUMS {
+        // A changed live.tsv is the one record of a tree that has something to compare with.
+        if let Some(how) = remedy(&f)
+            && (f.at.rel != LIVE || f.expect.is_empty())
+        {
+            bail!(
+                "{path} is damaged ({}): accepting it would only hide that. To mend it, {how}",
+                f.found
+            );
+        }
+        if f.at.rel != SUMS && f.at.rel != LIVE {
             bail!(
                 "{path} fails its version's SHA256SUMS ({}): accepting it would only hide the \
                  damage. Delete the file and mirror its set again, or delete the version",
@@ -701,8 +1170,16 @@ fn accept(file: &StateFile, archive: &Path, path: &str) -> Result<String> {
                 f.found
             );
         }
-        let now = read_meta(&archive.join(path)).with_context(|| path.to_string())?;
-        if hex(&Sha256::digest(&now)) != f.found {
+        let now = if f.at.rel == LIVE {
+            let (_, now, files) = read_live(archive, path).with_context(|| path.to_string())?;
+            files.with_context(|| path.to_string())?;
+            record.key = now.key;
+            now.sha256
+        } else {
+            let now = read_meta(&archive.join(path)).with_context(|| path.to_string())?;
+            hex(&Sha256::digest(&now))
+        };
+        if now != f.found {
             bail!("{path} changed again since it was reported; run `preserver verify` first");
         }
     }
@@ -714,21 +1191,15 @@ fn accept(file: &StateFile, archive: &Path, path: &str) -> Result<String> {
             st.forget(unit);
         } else {
             st.bad.retain(|b| b.at != f.at);
-            st.records.insert(
-                format!("{unit}/{}", f.at.version),
-                // The next run adds the key.
-                Record {
-                    key: String::new(),
-                    sha256: f.found.clone(),
-                },
-            );
+            st.records
+                .insert(format!("{unit}/{}", f.at.version), record);
         }
         Ok(())
     })?;
     Ok(if gone {
         format!("{path} is no longer expected on the drive")
     } else {
-        format!("{path} accepted; the next run holds the version's files to it")
+        format!("{path} accepted; the next run holds the files it lists to it")
     })
 }
 
@@ -741,14 +1212,15 @@ fn accept_between_runs(paths: &Paths, file: &StateFile, path: &str) -> Result<St
     accept(file, &paths.archive(), path)
 }
 
-const NOT_CHECKED: &str = "not checked: kit-extra/, and for now the repo trees, git mirrors and \
-                           personal archives\n";
+const NOT_CHECKED: &str = "not checked: kit-extra/, and for now the personal archives. The \
+                           indexes of a repo tree (repodata, dists, APKINDEX) are checked by \
+                           every mirror run, not here\n";
 
 fn findings(bad: &[Finding]) -> String {
     let mut bad: Vec<&Finding> = bad.iter().collect();
     bad.sort_by(|a, b| a.at.cmp(&b.at));
     let mut out = String::new();
-    for f in &bad {
+    for (i, f) in bad.iter().enumerate() {
         let _ = match f.kind {
             Kind::Missing => writeln!(out, "missing     {}", f.at.path()),
             Kind::Unreadable => writeln!(out, "unreadable  {}: {}", f.at.path(), f.found),
@@ -763,13 +1235,19 @@ fn findings(bad: &[Finding]) -> String {
                 f.expect
             ),
         };
+        // Once for a run of findings it mends.
+        let how =
+            remedy(f).filter(|how| bad.get(i + 1).and_then(|n| remedy(n)).as_ref() != Some(how));
+        if let Some(how) = how {
+            let _ = writeln!(out, "            {how}");
+        }
     }
     if !bad.is_empty() {
         out.push_str(
             "To replace a file of a set's newest version, delete it and run `preserver public \
              SET`; for the kit run `preserver kit`. A version whose SET.toml or SHA256SUMS is \
              damaged cannot be mended: delete it once a newer one is there. A SHA256SUMS you \
-             changed yourself, or a set you removed, is settled with `preserver verify --accept \
+             changed yourself, or a set or mirror you removed, is settled with `preserver verify --accept \
              PATH`.\n",
         );
     }
@@ -799,6 +1277,30 @@ fn fail_on(bad: &[Finding]) -> Result<()> {
     }
 }
 
+/// Whether the catalog, or for the models the config, has an enabled source for this unit.
+fn wanted(cat: &Catalog, models: bool, unit: &str) -> bool {
+    let Some(rest) = unit.strip_prefix("public/") else {
+        return cat.kit.is_some();
+    };
+    if rest == USER_MODELS {
+        return models;
+    }
+    let (set, source) = rest.split_once('/').unwrap_or((rest, ""));
+    let source = source.strip_prefix("git/").unwrap_or(source);
+    let source = source.strip_suffix(".git").unwrap_or(source);
+    let fits = |s: &&catalog::Source| match shape(unit) {
+        Shape::Versioned => !s.kind().in_place(),
+        Shape::Repo => s.kind() == catalog::Kind::Repo && s.name == source,
+        Shape::Git => s.kind() == catalog::Kind::Git && s.name == source,
+    };
+    cat.sets
+        .iter()
+        .filter(|s| s.name == set)
+        .flat_map(|s| &s.sources)
+        .filter(|s| s.on())
+        .any(|s| fits(&s))
+}
+
 /// `preserver verify`: runs here, `--list` prints what earlier runs found, `--accept` settles
 /// one finding. Fails while there are findings.
 pub(crate) fn cli(paths: &mut Paths, cfg: &Config, list: bool, path: Option<&str>) -> Result<()> {
@@ -814,14 +1316,7 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, list: bool, path: Option<&str
         return Ok(());
     }
     let cat = Catalog::embedded()?;
-    let wanted = |unit: &str| match unit.strip_prefix("public/") {
-        None => cat.kit.is_some(),
-        Some(USER_MODELS) => !cfg.models.is_empty(),
-        Some(set) => cat
-            .sets
-            .iter()
-            .any(|s| s.name == set && s.sources.iter().any(|s| s.on() && !s.kind().in_place())),
-    };
+    let wanted = |unit: &str| wanted(&cat, !cfg.models.is_empty(), unit);
     let stop = Arc::new(AtomicBool::new(false));
     #[cfg(target_os = "linux")]
     {
