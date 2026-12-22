@@ -12,6 +12,7 @@ use crate::config::DriveId;
 use crate::copy::exec::HashRead;
 use crate::kit;
 use crate::paths::Paths;
+use crate::public::versioned::plain_dirs;
 use crate::resolve::hex;
 use crate::{platform, status};
 use anyhow::{Context, Result, bail, ensure};
@@ -21,10 +22,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, Metadata};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const FORMAT: u32 = 1;
-pub(super) const UNITS: [&str; 2] = ["github-repos-personal", "local-personal"];
+pub(super) const GITHUB: &str = "github-repos-personal";
+pub(super) const LOCAL: &str = "local-personal";
+pub(super) const UNITS: [&str; 2] = [GITHUB, LOCAL];
 
 /// Length and mtime (ns): whether a file was written since, not what is in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,6 +48,15 @@ impl Stat {
         Self {
             size: m.len(),
             mtime_ns: ns.unwrap_or_default(),
+        }
+    }
+
+    pub(super) fn mtime(self) -> SystemTime {
+        let d = Duration::from_nanos(self.mtime_ns.unsigned_abs());
+        if self.mtime_ns < 0 {
+            UNIX_EPOCH - d
+        } else {
+            UNIX_EPOCH + d
         }
     }
 
@@ -268,6 +280,44 @@ impl Book {
             tracing::warn!("{e:#}");
         }
         Ok(())
+    }
+
+    /// Whether the path is as the check left it: `lost`, or a file nobody wrote since `r`.
+    pub(super) fn untouched(&self, rel: &str, r: &Record, lost: bool) -> bool {
+        match self.stat(rel) {
+            Ok(None) => lost,
+            Ok(Some(now)) => !lost && r.stat.same(now, self.fat),
+            Err(_) => false,
+        }
+    }
+
+    /// Renames `tmp`, which holds the bytes of the newest record `r`, over the damaged or `lost`
+    /// file. `false`, and nothing is touched, when a backup or a person wrote the file or its
+    /// record since: no writer that takes the lock is halfway through it here.
+    pub(super) fn put_back(&self, tmp: &Path, rel: &str, r: &Record, lost: bool) -> Result<bool> {
+        let _lock = status::lock(&self.lock)?;
+        let mut files = self.load()?;
+        if files.get(rel).and_then(|known| known.last()) != Some(r) || !self.untouched(rel, r, lost)
+        {
+            return Ok(false);
+        }
+        let dest = self.archive.join(rel);
+        let dirs: Vec<&Path> = dest
+            .ancestors()
+            .skip(1)
+            .take_while(|d| d.starts_with(&self.archive))
+            .collect();
+        plain_dirs(&dirs)?;
+        platform::private_dir_all(dirs[0])?;
+        std::fs::rename(tmp, &dest)?;
+        // A directory that went with the file is new in the one above it.
+        for d in dirs {
+            platform::sync_dir(d)?;
+        }
+        let stat = self.stat(rel)?.context("it is gone again")?;
+        files.insert(rel.into(), vec![Record::new(r.sha256.clone(), stat)]);
+        self.save(files)?;
+        Ok(true)
     }
 
     /// The hashes a file may have if nothing wrote it since it was recorded, by the rule `judge`

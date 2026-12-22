@@ -126,13 +126,33 @@ pub(crate) fn listed(paths: &Paths, drive: &DriveId) -> Vec<(String, String)> {
     out
 }
 
-/// As with every source enabled.
+/// The words with every source enabled, or with none.
+fn words(on: bool, bad: &[Finding]) -> String {
+    let tmp = TempDir::new();
+    let help = Help {
+        wanted: &|_| on,
+        paths: &paths(tmp.path()),
+    };
+    super::findings(&help, bad)
+}
+
 fn findings(bad: &[Finding]) -> String {
-    super::findings(&|_| true, bad)
+    words(true, bad)
+}
+
+fn accept_with(on: bool, file: &StateFile, archive: &Path, path: &str) -> Result<String> {
+    let tmp = TempDir::new();
+    let mut paths = paths(tmp.path());
+    paths.mnt = archive.parent().unwrap().to_path_buf();
+    let help = Help {
+        wanted: &|_| on,
+        paths: &paths,
+    };
+    super::accept(file, &help, path)
 }
 
 fn accept(file: &StateFile, archive: &Path, path: &str) -> Result<String> {
-    super::accept(file, archive, &|_| true, path)
+    accept_with(true, file, archive, path)
 }
 
 fn kinds(bad: &[Finding]) -> Vec<(String, Kind)> {
@@ -423,8 +443,6 @@ fn a_recheck_does_not_put_back_what_was_accepted_meanwhile() {
     assert!(st.units.is_empty());
 }
 
-/// A repair renames good files into place and takes their findings off the list while a run is
-/// between reading the old ones and saving what it saw.
 /// A drive that is failing: what a repair put there read back right once and is bad now.
 #[test]
 fn a_stop_between_two_looks_keeps_the_finding_of_a_replaced_file() {
@@ -454,6 +472,8 @@ fn a_stop_between_two_looks_keeps_the_finding_of_a_replaced_file() {
     }
 }
 
+/// A repair renames good files into place and takes their findings off the list while a run is
+/// between reading the old ones and saving what it saw.
 #[test]
 fn a_file_mended_while_a_run_holds_the_old_verdict_is_no_finding() {
     let set = "public/demo";
@@ -1023,11 +1043,11 @@ fn a_damaged_file_whose_source_is_off_is_not_offered_a_fetch() {
     let on = findings(&bad);
     assert!(on.contains("run `preserver public demo`"), "{on}");
     assert!(on.contains("verify --repair`"), "{on}");
-    let off = super::findings(&|_| false, &bad);
+    let off = words(false, &bad);
     assert!(off.contains("its source is off"), "{off}");
     assert!(!off.contains("preserver public"), "{off}");
     assert!(!off.contains("--repair"), "{off}");
-    let e = super::accept(&fx.file(), &fx.paths.archive(), &|_| false, &path).unwrap_err();
+    let e = accept_with(false, &fx.file(), &fx.paths.archive(), &path).unwrap_err();
     let e = e.to_string();
     assert!(
         e.contains("its source is off") && !e.contains("preserver public"),
@@ -2253,6 +2273,111 @@ fn a_bundle_written_while_verify_hashes_the_old_one_is_no_finding() {
         };
         assert_eq!(r.sha256, sha(b"evening"), "{n}");
         assert_eq!(fx.found(), [], "{n}");
+    }
+}
+
+/// The record and the mtime are the same before and after a repair, so only the file tells.
+#[test]
+fn an_archive_put_back_while_verify_reads_the_rotted_one_is_no_finding() {
+    for (n, lost) in (1..=8).flat_map(|n| [(n, false), (n, true)]) {
+        let fx = Fx::new();
+        fx.publish(BUNDLE, b"a bundle");
+        let record = fx.records(BUNDLE).remove(0);
+        let good = fx.path("good");
+        std::fs::copy(fx.path(BUNDLE), &good).unwrap();
+        let f = File::options().write(true).open(&good).unwrap();
+        f.set_modified(record.stat.mtime()).unwrap();
+        if lost {
+            std::fs::remove_file(fx.path(BUNDLE)).unwrap();
+        } else {
+            fx.rot(BUNDLE);
+        }
+        let mend = || {
+            let book = fx.book();
+            assert!(book.put_back(&good, BUNDLE, &record, lost).unwrap());
+        };
+        let asked = Cell::new(0);
+        let sum = fx.run_with(&|| true, &|| {
+            asked.set(asked.get() + 1);
+            if asked.get() == n {
+                mend();
+            }
+            false
+        });
+        if asked.get() < n {
+            assert_eq!(sum.unwrap().bad.len(), 1, "{n} {lost}");
+            continue;
+        }
+        assert_eq!(kinds(&sum.unwrap().bad), [], "{n} {lost}");
+        assert_eq!(fx.records(BUNDLE), [record]);
+        assert_eq!(fx.found(), [], "{n} {lost}");
+    }
+}
+
+#[test]
+fn personal_findings_name_what_is_left_to_do() {
+    let bad = |path: &str, kind: Kind, expect: &str| {
+        let (unit, rel) = path.split_once('/').unwrap();
+        Finding {
+            at: at(unit, "", rel),
+            kind,
+            expect: expect.into(),
+            size: None,
+            found: "x".into(),
+            tried: String::new(),
+        }
+    };
+    let month = "local-personal/docs/2026-12";
+    for (path, kind, expect, mends, words) in [
+        (BUNDLE, Kind::Mismatch, "a", true, "/github/o/r.refs, and"),
+        (BUNDLE, Kind::Unreadable, "a", true, "/github/o/r.refs, and"),
+        (
+            BUNDLE,
+            Kind::Missing,
+            "a",
+            true,
+            "if not, and no copy has it",
+        ),
+        (BUNDLE, Kind::Mismatch, "", false, "did not finish"),
+        (
+            BUNDLE,
+            Kind::Changed,
+            "a",
+            false,
+            "--accept github-repos-personal/o/r`",
+        ),
+        (
+            "github-repos-personal/identity.age",
+            Kind::Mismatch,
+            "a",
+            true,
+            "/personal/identity.age there",
+        ),
+        (
+            &format!("{month}/L0.tar.zst.age"),
+            Kind::Mismatch,
+            "a",
+            true,
+            "--local-only",
+        ),
+        (
+            &format!("{month}/D03.tar.zst.age"),
+            Kind::Mismatch,
+            "a",
+            true,
+            "that day's state",
+        ),
+    ] {
+        let f = [bad(path, kind, expect)];
+        let text = findings(&f);
+        assert!(text.contains(words), "{path} {kind:?}: {text}");
+        assert_eq!(text.contains("verify --repair`"), mends, "{text}");
+        let (jobs, rest) = repair::jobs(&Catalog::embedded().unwrap(), &f);
+        if mends {
+            assert_eq!((jobs, rest.len()), (vec![JobKind::Repair], 0));
+        } else {
+            assert_eq!((jobs, rest.len()), (vec![], 1), "{path} {kind:?}");
+        }
     }
 }
 

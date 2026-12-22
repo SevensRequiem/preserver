@@ -44,7 +44,7 @@ pub(crate) enum JobKind {
         full: bool,
     },
     /// `preserver verify --repair`: puts good files in the place of the damaged ones verify
-    /// found in the public sets and the kit.
+    /// found in the public sets, the kit and the personal archives.
     Repair,
 }
 

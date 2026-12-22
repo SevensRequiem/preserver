@@ -3,6 +3,9 @@
 use super::*;
 use crate::scrub::tests::{listed, verify};
 
+#[cfg(unix)]
+mod archives;
+
 const REPAIR: &str = "preserver/.state/repair";
 
 struct Fx {

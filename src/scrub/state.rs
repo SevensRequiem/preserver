@@ -100,6 +100,15 @@ impl Finding {
         self.of_one_file() && shape(&self.at.unit) == Shape::Repo
     }
 
+    /// A personal archive that rotted or was lost: the bytes of its newest record mend it, if a
+    /// copy has them. A rotted one without a hash is the file a backup did not get to replace,
+    /// and the newest record was never its.
+    pub(super) fn restorable(&self) -> bool {
+        self.of_one_file()
+            && shape(&self.at.unit) == Shape::Personal
+            && (self.kind != Kind::Mismatch || !self.expect.is_empty())
+    }
+
     fn of_one_file(&self) -> bool {
         !self.at.rel.is_empty()
             && matches!(self.kind, Kind::Mismatch | Kind::Missing | Kind::Unreadable)

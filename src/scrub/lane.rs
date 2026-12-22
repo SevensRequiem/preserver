@@ -6,7 +6,7 @@
 //! could not do its work is Failed.
 
 use super::state::{Pos, State, StateFile};
-use super::{Halt, Passed, Summary, baselines, findings, wanted};
+use super::{Halt, Help, Passed, Summary, baselines, findings, wanted};
 use crate::catalog::Catalog;
 use crate::config::{Config, DriveId};
 use crate::paths::Paths;
@@ -310,7 +310,11 @@ fn attempt(
         st.write(&file)?;
     }
     result.map(|()| {
-        let found = findings(&wanted, &sum.bad);
+        let help = Help {
+            wanted: &wanted,
+            paths,
+        };
+        let found = findings(&help, &sum.bad);
         (sum, found)
     })
 }

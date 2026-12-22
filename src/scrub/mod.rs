@@ -242,8 +242,10 @@ impl Sight {
         let now = Self::of(archive, self.at.clone()).file;
         match (&self.file, now) {
             (None, None) => true,
+            // A personal file written in place is still there: `overtaken` says what that means.
             (Some((then, was)), Some((f, stat))) => {
-                *was == stat && platform::same_file(then, &f).is_ok_and(|same| same)
+                (*was == stat || shape(&self.at.unit) == Shape::Personal)
+                    && platform::same_file(then, &f).is_ok_and(|same| same)
             }
             _ => false,
         }
@@ -278,8 +280,6 @@ struct Run<'a> {
     /// The stat of the personal file read last, taken before its bytes.
     stat: Option<Stat>,
     settle: Vec<Settle>,
-    /// The archive is on FAT, where mtimes shift with the time zone.
-    fat: bool,
     /// Set while the kit lock is held: locks are never nested, so nothing is saved until then.
     hold: bool,
     /// A run around the ring, the only thing that may move the cursor. A look at the findings of
@@ -559,8 +559,6 @@ impl<'a> Run<'a> {
             known: Records::new(),
             stat: None,
             settle: Vec::new(),
-            // Unknown is not FAT: a shifted mtime then reads as a change, which nothing repairs.
-            fat: platform::fs_type(&archive).is_ok_and(|t| t == "vfat"),
             archive,
             file,
             ring: round.is_some(),
@@ -1173,7 +1171,8 @@ impl<'a> Run<'a> {
             }
         }
         let known = self.known.get(&rel).map_or(&[][..], Vec::as_slice);
-        let kind = match personal::judge(known, &now, self.fat) {
+        let fat = self.book.fat;
+        let kind = match personal::judge(known, &now, fat) {
             Verdict::Good => return Ok(None),
             Verdict::Keep(keep) => {
                 if keep.is_none() {
@@ -1192,7 +1191,7 @@ impl<'a> Run<'a> {
         // Rot in the file the newest one was to replace: its hash is not what this one was, and
         // an older one is never what a file should be.
         let newest = known.last().filter(|r| {
-            kind != Kind::Mismatch || self.stat.is_some_and(|now| r.stat.same(now, self.fat))
+            kind != Kind::Mismatch || self.stat.is_some_and(|now| r.stat.same(now, fat))
         });
         Ok(Some(Finding {
             at: at.clone(),
@@ -1297,8 +1296,8 @@ impl<'a> Run<'a> {
             };
             self.doubted.insert(e.at.clone());
             // What is replaced in place, but for the kit, which has one for all of it.
-            let sight = (matches!(e.want, Want::Sha256(_) | Want::Apk(..)) && !self.hold)
-                .then(|| Sight::of(&self.archive, e.at.clone()));
+            let replaced = matches!(e.want, Want::Sha256(_) | Want::Apk(..) | Want::Personal);
+            let sight = (replaced && !self.hold).then(|| Sight::of(&self.archive, e.at.clone()));
             let Some(mut second) = self.look(e, true)? else {
                 tracing::warn!(
                     "{} read differently twice (first: {}): suspect the cable, the port or the RAM",
@@ -1700,37 +1699,77 @@ pub(crate) fn suspects(paths: &Paths, drive: &DriveId, unit: &str) -> Result<Has
     Ok(of_unit.map(|f| f.at.rel).collect())
 }
 
+/// What the words about a finding depend on.
+struct Help<'a> {
+    /// As in `Env`.
+    wanted: &'a dyn Fn(&str) -> bool,
+    paths: &'a Paths,
+}
+
+/// What a person can do about a personal file no copy has a good one of. None of it is done here:
+/// each gives something up.
+fn last_resort(paths: &Paths, f: &Finding) -> Option<String> {
+    let (dir, name) = f.at.rel.rsplit_once('/').unwrap_or(("", &f.at.rel));
+    Some(match (f.at.unit.as_str(), name) {
+        (personal::GITHUB, "identity.age" | "recipient.txt") if dir.is_empty() => {
+            format!("copy {} there", paths.personal.join(name).display())
+        }
+        (personal::GITHUB, n) if n.ends_with(".bundle.age") => {
+            let refs = paths.github.join(format!("{dir}.refs"));
+            format!(
+                "delete {}, and the next `preserver personal` writes a new bundle",
+                refs.display()
+            )
+        }
+        (personal::LOCAL, "L0.tar.zst.age") => format!(
+            "no differential of its month can be restored: move {}/{dir} aside, run `preserver \
+             personal --local-only`, then settle the old month with `preserver verify --accept`",
+            f.at.unit
+        ),
+        (personal::LOCAL, n) if n.ends_with(".tar.zst.age") => {
+            "only that day's state is lost: the next `preserver personal` writes a newer one".into()
+        }
+        _ => return None,
+    })
+}
+
+fn personal_remedy(paths: &Paths, f: &Finding) -> Option<String> {
+    // A month moved aside is one line, not one for each archive.
+    let dir = f.at.rel.rsplit_once('/').map(|(d, _)| d);
+    let what = dir.map_or_else(|| f.at.path(), |d| format!("{}/{d}", f.at.unit));
+    let settle = format!("if that was you, settle it with `preserver verify --accept {what}`");
+    let last = last_resort(paths, f);
+    match f.kind {
+        Kind::Changed => Some(settle),
+        Kind::Missing if f.at.rel.is_empty() => Some(format!(
+            "{settle}; if not, copy it back whole from a drive `preserver copy` wrote"
+        )),
+        Kind::Missing => Some(match last {
+            Some(last) => format!("{settle}; if not, and no copy has it, {last}"),
+            None => settle,
+        }),
+        Kind::Mismatch if f.expect.is_empty() => Some(
+            "the backup that was to replace it did not finish; put the file back from a drive \
+             `preserver copy` wrote"
+                .into(),
+        ),
+        Kind::Mismatch | Kind::Unreadable => last.map(|last| format!("if no copy has it, {last}")),
+        Kind::Record => None,
+    }
+}
+
 /// How a damaged part of an in-place tree is replaced or a personal finding settled, `None` for
-/// the other units and for what no run of the mirror can mend. `wanted` as in `Env`.
-fn remedy(wanted: &dyn Fn(&str) -> bool, f: &Finding) -> Option<String> {
+/// the other units and for what no run of the mirror can mend.
+fn remedy(help: &Help, f: &Finding) -> Option<String> {
     if shape(&f.at.unit) == Shape::Personal {
-        return match f.kind {
-            Kind::Missing | Kind::Changed => {
-                // A month moved aside is one line, not one for each archive.
-                let dir = f.at.rel.rsplit_once('/').map(|(d, _)| d);
-                let what = dir.map_or_else(|| f.at.path(), |d| format!("{}/{d}", f.at.unit));
-                Some(format!(
-                    "if that was you, settle it with `preserver verify --accept {what}`"
-                ))
-            }
-            Kind::Mismatch if f.expect.is_empty() => Some(
-                "the backup that was to replace it did not finish; put the file back from a drive \
-                 `preserver copy` wrote"
-                    .into(),
-            ),
-            Kind::Mismatch => Some(
-                "put back a file with the sha256 it was, from a drive `preserver copy` wrote"
-                    .into(),
-            ),
-            Kind::Unreadable | Kind::Record => None,
-        };
+        return personal_remedy(help.paths, f);
     }
     let lost = f.kind == Kind::Missing && f.at.version.is_empty() && f.at.rel.is_empty();
     if f.at.unit == KIT_INPUTS && lost {
         return Some("run `preserver kit` to fetch it again".into());
     }
     let set = f.at.unit.strip_prefix("public/")?.split('/').next()?;
-    if matches!(shape(&f.at.unit), Shape::Repo | Shape::Git) && !wanted(&f.at.unit) {
+    if matches!(shape(&f.at.unit), Shape::Repo | Shape::Git) && !(help.wanted)(&f.at.unit) {
         return Some(format!(
             "its source is off or not in the catalog, so nothing fetches it again; delete {} if \
              you no longer want it",
@@ -1756,12 +1795,8 @@ fn remedy(wanted: &dyn Fn(&str) -> bool, f: &Finding) -> Option<String> {
 
 /// Takes what a person says is right: a SHA256SUMS or live.tsv that changed since it was first
 /// seen, or a unit that is gone for good. A file that fails its recorded checksum is refused.
-fn accept(
-    file: &StateFile,
-    archive: &Path,
-    wanted: &dyn Fn(&str) -> bool,
-    path: &str,
-) -> Result<String> {
+fn accept(file: &StateFile, help: &Help, path: &str) -> Result<String> {
+    let archive = &help.paths.archive();
     let path = path.trim_end_matches('/');
     let f = file
         .load()?
@@ -1784,7 +1819,7 @@ fn accept(
             );
         }
         // A changed live.tsv is the one record of a tree that has something to compare with.
-        if let Some(how) = remedy(wanted, &f)
+        if let Some(how) = remedy(help, &f)
             && (f.at.rel != LIVE || f.expect.is_empty())
         {
             bail!(
@@ -1851,18 +1886,17 @@ fn accept_between_runs(paths: &Paths, drive: &DriveId, path: &str) -> Result<Str
         return personal::accept(&Book::new(paths, drive), &file, path);
     }
     let cat = Catalog::embedded()?;
-    accept(
-        &file,
-        &paths.archive(),
-        &|unit| wanted(&cat, true, unit),
-        path,
-    )
+    let help = Help {
+        wanted: &|unit| wanted(&cat, true, unit),
+        paths,
+    };
+    accept(&file, &help, path)
 }
 
 const NOT_CHECKED: &str = "not checked: kit-extra/. The indexes of a repo tree (repodata, dists, \
                            APKINDEX) are checked by every mirror run, not here\n";
 
-fn findings(wanted: &dyn Fn(&str) -> bool, bad: &[Finding]) -> String {
+fn findings(help: &Help, bad: &[Finding]) -> String {
     let mut bad: Vec<&Finding> = bad.iter().collect();
     bad.sort_by(|a, b| a.at.cmp(&b.at));
     let mut out = String::new();
@@ -1890,8 +1924,8 @@ fn findings(wanted: &dyn Fn(&str) -> bool, bad: &[Finding]) -> String {
             ),
         };
         // Once for a run of findings it mends.
-        let next = bad.get(i + 1).and_then(|n| remedy(wanted, n));
-        let how = remedy(wanted, f).filter(|how| next.as_ref() != Some(how));
+        let next = bad.get(i + 1).and_then(|n| remedy(help, n));
+        let how = remedy(help, f).filter(|how| next.as_ref() != Some(how));
         if let Some(how) = how {
             let _ = writeln!(out, "            {how}");
         }
@@ -1899,14 +1933,17 @@ fn findings(wanted: &dyn Fn(&str) -> bool, bad: &[Finding]) -> String {
             let _ = writeln!(out, "            not repaired: {}", f.tried);
         }
     }
-    if bad
-        .iter()
-        .any(|f| f.mendable() || f.payload() && wanted(&f.at.unit) || f.at.unit == KIT)
-    {
+    if bad.iter().any(|f| {
+        f.mendable()
+            || f.restorable()
+            || f.payload() && (help.wanted)(&f.at.unit)
+            || f.at.unit == KIT
+    }) {
         out.push_str(
             "`preserver verify --repair` mends the files of the public sets' versions and the \
-             kit, from another version, a mounted copy or upstream, and has the mirror job of a \
-             repo tree fetch its damaged files again.\n",
+             kit, from another version, a mounted copy or upstream, puts a personal archive back \
+             from a mounted copy, and has the mirror job of a repo tree fetch its damaged files \
+             again.\n",
         );
     }
     if !bad.is_empty() {
@@ -1919,7 +1956,7 @@ fn findings(wanted: &dyn Fn(&str) -> bool, bad: &[Finding]) -> String {
     out
 }
 
-fn listing(wanted: &dyn Fn(&str) -> bool, st: &State) -> String {
+fn listing(help: &Help, st: &State) -> String {
     let mut out = String::new();
     if st.units.is_empty() {
         out.push_str("nothing checked yet; run `preserver verify`\n");
@@ -1931,7 +1968,7 @@ fn listing(wanted: &dyn Fn(&str) -> bool, st: &State) -> String {
         );
         let _ = writeln!(out, "{unit:<32} {when}");
     }
-    out + &findings(wanted, &st.bad) + NOT_CHECKED
+    out + &findings(help, &st.bad) + NOT_CHECKED
 }
 
 fn fail_on(bad: &[Finding]) -> Result<()> {
@@ -1993,10 +2030,10 @@ pub(crate) fn cli(
 ) -> Result<()> {
     let file = StateFile::new(paths, &cfg.primary_uuid);
     let cat = Catalog::embedded()?;
-    let wanted = |unit: &str| wanted(&cat, !cfg.models.is_empty(), unit);
+    let wanted = &|unit: &str| wanted(&cat, !cfg.models.is_empty(), unit);
     if list {
         let st = file.load()?;
-        print!("{}", listing(&wanted, &st));
+        print!("{}", listing(&Help { wanted, paths }, &st));
         return fail_on(&st.bad);
     }
     if let Some(path) = path {
@@ -2017,7 +2054,7 @@ pub(crate) fn cli(
         lane::foreground(paths, id)?;
     }
     let bad = file.load()?.bad;
-    print!("{}{NOT_CHECKED}", findings(&wanted, &bad));
+    print!("{}{NOT_CHECKED}", findings(&Help { wanted, paths }, &bad));
     fail_on(&bad)
 }
 

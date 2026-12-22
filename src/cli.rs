@@ -159,9 +159,9 @@ pub enum Command {
         #[arg(long, value_name = "PATH")]
         accept: Option<String>,
         /// Mend what earlier runs found in the public sets and the kit, from another version, a
-        /// copy or upstream, and in repo trees, by their mirror jobs. A damaged file stays until a
-        /// good one is complete. Mounts the drives copies went to. Queued like the check; run
-        /// here, it exits with 1 while findings remain
+        /// copy or upstream, in the personal archives, from a copy only, and in repo trees, by
+        /// their mirror jobs. A damaged file stays until a good one is complete. Mounts the drives
+        /// copies went to. Queued like the check; run here, it exits with 1 while findings remain
         #[arg(long, conflicts_with_all = ["list", "accept"])]
         repair: bool,
     },
