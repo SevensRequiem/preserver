@@ -1,13 +1,18 @@
 //! Who gives way when one lane reads files another one's directory goes away under. A verify run
 //! reads the archive for hours, a repair reads the copies, and a publish, a mirror commit or a copy
 //! renames or deletes directories meanwhile. Windows does neither to a directory while anything
-//! below it is open, so the job would fail because something was reading.
+//! below it is open, and on FAT and exFAT it does not rename over an open file either, as a repair
+//! does. So the job would fail because something was reading.
 //!
 //! Two locks, and one rule on every OS. A reader holds `reads` shared while it has anything on a
 //! drive open. A mover takes `moves`, which announces it, then `reads`, which it gets once every
 //! reader is out. A reader asks before each chunk whether a mover is announced; then it closes all
 //! it has open, lets go of `reads` and comes back through `moves`, so behind the mover, and starts
 //! its file again. So a mover waits for a chunk or a listing, never for a file or a run.
+//!
+//! A chunk can take minutes on a dying drive, and another mover may be deleting a large tree, so a
+//! mover can be stopped while it waits. It takes the gate before it changes anything that a stop
+//! would leave half done.
 //!
 //! Lock order: `kit`, `moves`, `reads`, then the leaf locks (`verify-state`, `verify-personal`). A
 //! reader about to wait for the kit lock lets go first.
@@ -84,13 +89,17 @@ impl Gate {
             .is_ok_and(|f| matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock)))
     }
 
-    /// Keeps readers out while directories are renamed or deleted. Never while this thread reads.
-    pub(crate) fn moving(&self) -> Result<Moving> {
-        let moves = status::lock(&self.moves)?;
-        Ok(Moving {
-            _reads: status::lock(&self.reads)?,
+    /// Keeps readers out while the caller renames or deletes. Never while this thread reads. `None`
+    /// once `stop`, asked each second while there is anyone to wait for, says to give up.
+    pub(crate) fn moving(&self, stop: &dyn Fn() -> bool) -> Result<Option<Moving>> {
+        let Some(moves) = status::lock_or_stop(&self.moves, stop)? else {
+            return Ok(None);
+        };
+        let reads = status::lock_or_stop(&self.reads, stop)?;
+        Ok(reads.map(|reads| Moving {
+            _reads: reads,
             _moves: moves,
-        })
+        }))
     }
 }
 
@@ -141,7 +150,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|s| {
             s.spawn(|| {
-                let moving = gate.moving().unwrap();
+                let moving = gate.moving(&|| false).unwrap().unwrap();
                 tx.send("moved").unwrap();
                 // Readers come back only after this.
                 std::thread::sleep(Duration::from_millis(50));
@@ -158,5 +167,21 @@ mod tests {
             let _in = gate.enter(&|| false).unwrap().unwrap();
             assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["moved", "done"]);
         });
+    }
+
+    #[test]
+    fn a_stopped_mover_leaves_the_gate_as_it_was() {
+        let tmp = TempDir::new();
+        let gate = Gate::new(&paths(tmp.path()));
+        let reading = gate.enter(&|| true).unwrap();
+        assert!(gate.moving(&|| true).unwrap().is_none(), "a reader is in");
+        // It is announced no more. Waits, as below: a child another test spawns has the lock too,
+        // for a moment.
+        assert!(gate.enter(&|| false).unwrap().is_some());
+        drop(reading);
+        let moving = gate.moving(&|| false).unwrap();
+        assert!(gate.moving(&|| true).unwrap().is_none(), "a mover is in");
+        drop(moving);
+        assert!(gate.enter(&|| false).unwrap().is_some());
     }
 }

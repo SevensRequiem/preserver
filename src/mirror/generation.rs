@@ -12,7 +12,7 @@ use crate::copy::plan::{Limits, bad_windows_name};
 use crate::net::download::{Expect, Fetch};
 use crate::platform;
 use crate::public::versioned::{link_or_copy, plain_dirs, read_meta};
-use crate::queue::{Planned, Whole};
+use crate::queue::{Planned, Stopped, Whole};
 use crate::resolve::hex;
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
@@ -383,11 +383,19 @@ type Tick<'a> = &'a mut dyn FnMut() -> io::Result<()>;
 /// Swaps the staged generation in: `<stage>/meta/<path>` for every step and the staged
 /// `live.tsv`, then prunes what the new generation does not name. The journal is written
 /// first, so a crash at any point is finished by `recover`.
-pub(crate) fn commit_swap(tree: &Path, j: Journal) -> Result<()> {
+///
+/// `moving` waits until nobody reads the tree, and what it returns is held from before the journal
+/// until it is gone. It is asked once everything is hashed, and when it fails, as for a stop, the
+/// swap has not begun.
+pub(crate) fn commit_swap<G>(
+    tree: &Path,
+    j: Journal,
+    moving: impl FnOnce() -> Result<G>,
+) -> Result<()> {
     #[cfg(test)]
     if let Some(n) = crash::take(tree) {
         let mut calls = 0;
-        return commit_with(tree, j, true, &mut || {
+        return commit_with(tree, j, true, moving, &mut || {
             calls += 1;
             if calls > n {
                 Err(io::Error::other("crash"))
@@ -396,10 +404,16 @@ pub(crate) fn commit_swap(tree: &Path, j: Journal) -> Result<()> {
             }
         });
     }
-    commit_with(tree, j, true, &mut || Ok(()))
+    commit_with(tree, j, true, moving, &mut || Ok(()))
 }
 
-fn commit_with(tree: &Path, mut j: Journal, exch: bool, tick: Tick) -> Result<()> {
+fn commit_with<G>(
+    tree: &Path,
+    mut j: Journal,
+    exch: bool,
+    moving: impl FnOnce() -> Result<G>,
+    tick: Tick,
+) -> Result<()> {
     let jp = journal_path(tree);
     plain_dirs(&[&book(tree)])?;
     if fs::symlink_metadata(&jp).is_ok() {
@@ -409,25 +423,18 @@ fn commit_with(tree: &Path, mut j: Journal, exch: bool, tick: Tick) -> Result<()
         s.replace = blocked_ancestor(tree, &s.path)?.into_iter().collect();
     }
     j.check()?;
-    // The same precondition `roll` checks, but before the journal exists: a journal whose steps
-    // cannot roll forward would block every later commit and recover.
-    let meta = stage_dir(tree, &j.generation).join("meta");
-    for s in &j.steps {
-        if !exact(&meta, s)? && !exact(tree, s)? {
-            bail!(
-                "{:?}: neither the staged nor the live copy matches the swap, so it was not started",
-                s.path
-            );
-        }
-    }
+    // Before the journal exists: one whose steps cannot roll forward would block every later
+    // commit and recover.
+    let todo = to_swap(tree, &j, "the swap, so it was not started")?;
     let staged = stage_dir(tree, &j.generation).join("live.tsv");
     if read_header(&staged)?.map(|h| h.generation).as_ref() != Some(&j.generation) {
         bail!("{} is not for this generation", staged.display());
     }
+    let _moving = moving()?;
     tick()?;
     let text = serde_json::to_vec_pretty(&j)?;
     put(&jp, |w| w.write_all(&text))?;
-    roll(tree, &j, exch, tick)
+    roll(tree, &j, todo, exch, tick)
 }
 
 /// The shallowest ancestor of `path` in the tree that is not a plain directory. Deeper ones
@@ -446,12 +453,18 @@ fn blocked_ancestor(tree: &Path, path: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
-/// Finishes a swap a crash interrupted. `false` when there was none.
-pub(crate) fn recover(tree: &Path) -> Result<bool> {
-    recover_with(tree, true, &mut || Ok(()))
+/// Finishes a swap a crash interrupted. `false` when there was none. `moving` as in
+/// `commit_swap`, and not asked without one; when it fails, the journal stays for the next call.
+pub(crate) fn recover<G>(tree: &Path, moving: impl FnOnce() -> Result<G>) -> Result<bool> {
+    recover_with(tree, true, moving, &mut || Ok(()))
 }
 
-fn recover_with(tree: &Path, exch: bool, tick: Tick) -> Result<bool> {
+fn recover_with<G>(
+    tree: &Path,
+    exch: bool,
+    moving: impl FnOnce() -> Result<G>,
+    tick: Tick,
+) -> Result<bool> {
     let jp = journal_path(tree);
     match fs::symlink_metadata(&jp) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -463,15 +476,23 @@ fn recover_with(tree: &Path, exch: bool, tick: Tick) -> Result<bool> {
         serde_json::from_slice(&read_meta(&jp).with_context(|| jp.display().to_string())?)
             .with_context(|| jp.display().to_string())?;
     j.check()?;
-    roll(tree, &j, exch, tick)?;
+    let what = format!(
+        "the swap journal, so nothing was renamed; remove {} and {} to start this generation over",
+        stage_dir(tree, &j.generation).display(),
+        jp.display()
+    );
+    let todo = to_swap(tree, &j, &what)?;
+    let _moving = moving()?;
+    roll(tree, &j, todo, exch, tick)?;
     Ok(true)
 }
 
-/// Every step is checked against the journal before anything is renamed: a step whose staged
-/// copy matches is swapped, one whose live copy matches is done, anything else stops here.
-fn roll(tree: &Path, j: &Journal, exch: bool, tick: Tick) -> Result<()> {
-    let stage = stage_dir(tree, &j.generation);
-    let meta = stage.join("meta");
+/// The steps still to swap. Every one is checked against the journal before anything is renamed:
+/// one whose staged copy matches is to be swapped, one whose live copy matches is done, and for
+/// anything else the error says that neither matches `what`. Nothing but the job that asks writes
+/// to the stage or under a swap path, so this holds while it waits for readers.
+fn to_swap(tree: &Path, j: &Journal, what: &str) -> Result<Vec<usize>> {
+    let meta = stage_dir(tree, &j.generation).join("meta");
     let mut todo = Vec::new();
     for (i, s) in j.steps.iter().enumerate() {
         // After an exchange the staged name holds what was live, maybe a file that is replaced
@@ -482,14 +503,17 @@ fn roll(tree: &Path, j: &Journal, exch: bool, tick: Tick) -> Result<()> {
         } else if !exact(tree, s)? {
             staged?;
             bail!(
-                "{:?}: neither the staged nor the live copy matches the swap journal, so nothing \
-                 was renamed; remove {} and {} to start this generation over",
-                s.path,
-                stage.display(),
-                journal_path(tree).display()
+                "{:?}: neither the staged nor the live copy matches {what}",
+                s.path
             );
         }
     }
+    Ok(todo)
+}
+
+/// Swaps the steps `todo`, then installs live.tsv, prunes and drops the stage and the journal.
+fn roll(tree: &Path, j: &Journal, todo: Vec<usize>, exch: bool, tick: Tick) -> Result<()> {
+    let stage = stage_dir(tree, &j.generation);
     let live = live_path(tree);
     let staged_live = stage.join("live.tsv");
     // Also over a list of the same generation: prune goes by the live one, and a line that rotted
@@ -1660,8 +1684,9 @@ impl Gen {
     /// payload file must be there and the changed ones move from `incoming/` to the stage;
     /// then the journal, the swap, the new `live.tsv` and prune. When the generation is live
     /// already and the tree holds all of it, the stage is dropped. With anything to replace every
-    /// swap path goes along: prune spares only those the journal names.
-    pub(crate) fn commit(&mut self) -> Result<()> {
+    /// swap path goes along: prune spares only those the journal names. `moving` is for
+    /// `commit_swap`: nobody has a file of the stage open, so nobody is waited for until then.
+    pub(crate) fn commit<G>(&mut self, moving: impl FnOnce() -> Result<G>) -> Result<()> {
         if self.phase != Phase::Ready {
             bail!("the generation is not complete");
         }
@@ -1718,13 +1743,20 @@ impl Gen {
         if steps.is_empty() {
             remove_any(&stage)?;
         } else {
-            commit_swap(
-                &self.tree,
-                Journal {
-                    generation: self.generation.clone(),
-                    steps,
-                },
-            )?;
+            let j = Journal {
+                generation: self.generation.clone(),
+                steps,
+            };
+            let swapped = commit_swap(&self.tree, j, moving);
+            if swapped.as_ref().is_err_and(anyhow::Error::is::<Stopped>) {
+                // Back to where done.tsv says they are, or the next run fetches them again.
+                for w in self.want.iter().filter(|w| w.incoming) {
+                    let to = self.dest(w);
+                    fs::rename(rel_path(&meta, &w.entry.path), &to)
+                        .with_context(|| to.display().to_string())?;
+                }
+            }
+            swapped?;
         }
         self.done = None;
         for p in [done_path(&self.tree), want_path(&self.tree)] {
@@ -1910,6 +1942,15 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
     }
 
+    /// Nobody reads the tree.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "what `commit_swap` and `recover` ask"
+    )]
+    fn free() -> Result<()> {
+        Ok(())
+    }
+
     /// A tick that fails from call `n + 1` on: a crash before that operation.
     fn crash_after(n: usize) -> impl FnMut() -> io::Result<()> {
         let mut c = 0;
@@ -1936,18 +1977,18 @@ mod tests {
                     let tmp = TempDir::new();
                     let tree = tmp.path();
                     let (j, want) = setup(tree);
-                    if commit_with(tree, j.clone(), exch, &mut crash_after(n)).is_ok() {
+                    if commit_with(tree, j.clone(), exch, free, &mut crash_after(n)).is_ok() {
                         assert_eq!(snapshot(tree), want, "exch {exch}, no crash");
                         break true;
                     }
-                    let again = recover_with(tree, exch, &mut crash_after(m));
+                    let again = recover_with(tree, exch, free, &mut crash_after(m));
                     match again {
-                        Ok(false) => commit_swap(tree, j).unwrap(),
+                        Ok(false) => commit_swap(tree, j, free).unwrap(),
                         Ok(true) => {}
-                        Err(_) => assert!(recover(tree).unwrap()),
+                        Err(_) => assert!(recover(tree, free).unwrap()),
                     }
                     assert_eq!(snapshot(tree), want, "exch {exch}, crash {n} then {m}");
-                    assert!(!recover(tree).unwrap());
+                    assert!(!recover(tree, free).unwrap());
                     if again.is_ok() {
                         break false;
                     }
@@ -1962,16 +2003,41 @@ mod tests {
         }
     }
 
+    /// A stop comes before the journal, so nothing of the swap is there, or leaves the journal for
+    /// the next `recover`.
+    #[test]
+    fn a_swap_stopped_at_the_gate_can_still_be_done() {
+        let stop = || Err::<(), _>(anyhow!(Stopped));
+        let tmp = TempDir::new();
+        let tree = tmp.path();
+        let (j, want) = setup(tree);
+        let before = snapshot(tree);
+        assert!(
+            commit_swap(tree, j.clone(), stop)
+                .unwrap_err()
+                .is::<Stopped>()
+        );
+        assert_eq!(snapshot(tree), before);
+
+        // Killed half way through the swap.
+        assert!(commit_with(tree, j, true, free, &mut crash_after(3)).is_err());
+        let before = snapshot(tree);
+        assert!(recover(tree, stop).unwrap_err().is::<Stopped>());
+        assert_eq!(snapshot(tree), before);
+        assert!(recover(tree, free).unwrap());
+        assert_eq!(snapshot(tree), want);
+    }
+
     #[test]
     fn recover_refuses_tampered_staged_file() {
         for tamper in ["dists/trixie/main/Packages", "dists/trixie/extra"] {
             let tmp = TempDir::new();
             let tree = tmp.path();
             let (j, _) = setup(tree);
-            assert!(commit_with(tree, j, true, &mut crash_after(1)).is_err());
+            assert!(commit_with(tree, j, true, free, &mut crash_after(1)).is_err());
             put_file(&stage_dir(tree, NEW).join("meta"), tamper, b"evil");
             let before = snapshot(tree);
-            let err = recover(tree).unwrap_err().to_string();
+            let err = recover(tree, free).unwrap_err().to_string();
             assert!(
                 err.contains("neither the staged nor the live"),
                 "{tamper}: {err}"
@@ -1989,14 +2055,14 @@ mod tests {
             let (j, _) = setup(tree);
             put_file(&stage_dir(tree, NEW).join("meta"), stray, b"junk");
             let before = snapshot(tree);
-            let err = commit_swap(tree, j.clone()).unwrap_err().to_string();
+            let err = commit_swap(tree, j.clone(), free).unwrap_err().to_string();
             assert!(
                 err.contains("neither the staged nor the live"),
                 "{stray}: {err}"
             );
             assert!(!journal_path(tree).exists(), "{stray}");
             assert_eq!(snapshot(tree), before, "{stray}");
-            assert!(!recover(tree).unwrap(), "{stray}");
+            assert!(!recover(tree, free).unwrap(), "{stray}");
         }
     }
 
@@ -2062,7 +2128,7 @@ mod tests {
         let tree = tmp.path();
         fs::write(journal_path(tree), serde_json::to_vec(&bad).unwrap()).unwrap();
         let before = snapshot(tree);
-        assert!(recover(tree).is_err());
+        assert!(recover(tree, free).is_err());
         assert_eq!(snapshot(tree), before);
     }
 
@@ -2100,7 +2166,7 @@ mod tests {
                 step("links/idx", "links/idx", &[("links/idx", b"idx")]),
             ],
         };
-        commit_swap(tree, j).unwrap();
+        commit_swap(tree, j, free).unwrap();
         assert!(snapshot(outside).is_empty());
         let got = snapshot(tree);
         assert_eq!(got["dists/trixie/InRelease"], b"rel");
@@ -2367,7 +2433,7 @@ mod tests {
                     }
                 }
                 Next::Ready => {
-                    g.commit()?;
+                    g.commit(free)?;
                     return Ok(End::Committed);
                 }
                 Next::OverBudget { need, room } => return Ok(End::Over(need, room)),
@@ -2473,7 +2539,7 @@ mod tests {
             .collect();
         want.insert(0, tree.clone());
         assert_eq!(g.landed(), want);
-        g.commit().unwrap();
+        g.commit(free).unwrap();
         assert_eq!(visible(tree)["pool/d/e"], b"e");
     }
 
@@ -2954,7 +3020,7 @@ mod tests {
                 fs::remove_file(&link).unwrap();
                 fs::write(&link, b"not the list").unwrap();
             }
-            let err = g.commit().unwrap_err().to_string();
+            let err = g.commit(free).unwrap_err().to_string();
             assert!(
                 err.contains("not named") || err.contains("not a copy"),
                 "{planted}: {err}"

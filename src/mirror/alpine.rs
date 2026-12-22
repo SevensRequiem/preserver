@@ -1113,7 +1113,7 @@ pub(crate) mod tests {
                                 bail!("a download failed");
                             }
                         }
-                        Next::Ready => return g.commit(),
+                        Next::Ready => return g.commit(|| Ok(())),
                         Next::OverBudget { .. } => bail!("over budget"),
                     }
                 }

@@ -11,7 +11,7 @@ use crate::gate::Gate;
 use crate::mirror::generation::valid_path;
 use crate::net::download::{Expect, Fetch, part_expect};
 use crate::platform;
-use crate::queue::bad;
+use crate::queue::{Stopped, bad};
 use crate::resolve::{HF_BASE, Item, hex, url_base};
 use crate::verify::{SIDE_LIMIT, Verifier, side};
 use anyhow::{Context, Result, bail};
@@ -252,7 +252,7 @@ struct Slot {
 
 /// A set version being built.
 pub(crate) struct Staged {
-    set: Set,
+    pub(super) set: Set,
     /// The sources that resolved, in catalog order; `Slot::source` indexes it.
     sources: Vec<Source>,
     dir: PathBuf,
@@ -724,14 +724,13 @@ impl Staged {
     }
 
     /// Verifies every downloaded file and, only if all pass, makes the stage the newest
-    /// version and prunes to `keep`. A file that fails is deleted with its signature and sums
-    /// files, so the next run fetches them again; the rest of the stage is kept. Each such
-    /// file is added to `refused` for the bad-file ledger, unless it was already gone (a
-    /// vanished drive is no verdict on the file).
+    /// version; `prune` is the caller's next step. A file that fails is deleted with its
+    /// signature and sums files, so the next run fetches them again; the rest of the stage is
+    /// kept. Each such file is added to `refused` for the bad-file ledger, unless it was already
+    /// gone (a vanished drive is no verdict on the file).
     pub(crate) fn publish(
         self,
         verifier: &Verifier,
-        gate: &Gate,
         now: Timestamp,
         refused: &mut Vec<bad::Entry>,
     ) -> Result<String> {
@@ -826,13 +825,6 @@ impl Staged {
                 &crate::queue::trunc(&msg, 600),
             );
         }
-        // Never the version just published, even when a clock set back makes it sort below
-        // the others: the caller records it as the set's newest.
-        let others = version_dirs(&self.dir)
-            .into_iter()
-            .filter(|v| *v != version);
-        let old: Vec<String> = others.skip(self.set.keep.saturating_sub(1)).collect();
-        prune(&self.dir, &old, gate);
         Ok(version)
     }
 }
@@ -840,29 +832,42 @@ impl Staged {
 /// What a version on its way out is called in `.staging/`; a stage has a hex name.
 pub(crate) const PRUNED: &str = "pruned-";
 
-/// Deletes the versions `old` of the set in `dir`. Each is renamed into `.staging/` first, so
-/// a half-deleted version is never visible, and behind the `gate`, or a verify run could have a
-/// file of it open. The new version is published: what goes wrong here is no failure of it.
-fn prune(dir: &Path, old: &[String], gate: &Gate) {
+/// Deletes the versions of the set in `dir` that are more than `keep`, but never `newest`, the one
+/// just published, even when a clock set back makes it sort below the others. Each is renamed into
+/// `.staging/` first, so a half-deleted version is never visible, and behind the `gate`, or a
+/// verify run could have a file of it open. What goes wrong here is no failure of the new version;
+/// the error is a stop while it waited, with nothing renamed.
+pub(super) fn prune(
+    dir: &Path,
+    keep: usize,
+    newest: &str,
+    gate: &Gate,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), Stopped> {
     let staging = dir.join(".staging");
+    let others = version_dirs(dir).into_iter().filter(|v| v != newest);
+    let old: Vec<String> = others.skip(keep.saturating_sub(1)).collect();
     if !old.is_empty() {
-        let moving = gate.moving();
-        if let Err(e) = &moving {
-            tracing::warn!("prune {}: {e:#}", dir.display());
+        let moving = gate.moving(stop);
+        match &moving {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(Stopped),
+            Err(e) => tracing::warn!("prune {}: {e:#}", dir.display()),
         }
-        for v in old {
+        for v in &old {
             if let Err(e) = std::fs::rename(dir.join(v), staging.join(format!("{PRUNED}{v}"))) {
                 tracing::warn!("prune {}: {e}", dir.join(v).display());
             }
         }
     }
     clear_pruned(dir);
+    Ok(())
 }
 
 /// Deletes the pruned versions in `.staging/`, those an earlier run left there too, once the
 /// renames that took them out of sight are flushed. `.staging` has been checked to be a plain
 /// directory.
-pub(crate) fn clear_pruned(dir: &Path) {
+fn clear_pruned(dir: &Path) {
     let staging = dir.join(".staging");
     let gone: Vec<PathBuf> = std::fs::read_dir(&staging)
         .into_iter()

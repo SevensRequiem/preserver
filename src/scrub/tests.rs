@@ -618,7 +618,7 @@ fn a_run_lets_a_mover_through_between_two_chunks() {
                     let gate = Gate::new(&fx.paths);
                     let (inner, dir) = (gate.clone(), fx.path("public/demo"));
                     let thread = std::thread::spawn(move || {
-                        let _moving = inner.moving().unwrap();
+                        let _moving = inner.moving(&|| false).unwrap().unwrap();
                         assert_eq!(open_below(&dir), [""; 0]);
                         let aside = dir.with_file_name("aside");
                         std::fs::rename(&dir, &aside).unwrap();
@@ -1145,6 +1145,7 @@ impl Fx {
                 generation: id,
                 steps,
             },
+            || Ok(()),
         )
     }
 }
@@ -1336,7 +1337,7 @@ fn a_tree_whose_swap_is_not_finished_is_left_alone() {
                 .unwrap();
             assert_eq!(kinds(&sum.bad), [], "{known} {steps}");
             assert_eq!(fx.found(), [], "{known} {steps}");
-            generation::recover(&tree).unwrap();
+            generation::recover(&tree, || Ok(())).unwrap();
             assert_eq!(fx.found(), [], "{known} {steps}");
             assert!(fx.file().load().unwrap().units[TREE].is_some());
         }

@@ -450,6 +450,52 @@ fn a_version_is_pruned_only_once_nobody_reads_it() {
     assert!(new.len() == 1 && new != old, "{new:?}");
 }
 
+/// Asks every job there is for a pause or a cancel, as a person does while one waits.
+fn halt(store: &Store, pause: bool) -> bool {
+    for j in store.jobs().unwrap() {
+        store
+            .edit_control(Some(&j.id), |c| {
+                c.pause = pause;
+                c.cancel = !pause;
+            })
+            .unwrap();
+    }
+    true
+}
+
+fn halted(pause: bool) -> JobState {
+    if pause {
+        JobState::Paused
+    } else {
+        JobState::Canceled
+    }
+}
+
+/// The new version is out by then, and the next run does the prune, with nothing new upstream too.
+#[test]
+fn a_publish_waiting_for_a_reader_still_stops() {
+    for pause in [true, false] {
+        let env = Env::new();
+        let cat = catalog(1, vec![env.fixed("moving", "d/b.bin")]);
+        env.routes(&[("d/b.bin", &[1; 100])]);
+        assert_eq!(env.sync(&cat).state, JobState::Done);
+        env.routes(&[("d/b.bin", &[2; 100])]);
+        std::fs::remove_file(&env.paths.tofu).unwrap();
+        let stuck = Gate::new(&env.paths).enter(&|| false).unwrap();
+        let ask = || halt(&env.store, pause);
+        let (job, asked) = crate::gate::beside_a_reader(&env.paths, ask, || env.sync(&cat));
+        assert_eq!((job.state, job.error, asked), (halted(pause), None, true));
+        assert_eq!(env.status()["state"].as_str(), Some("ok"));
+        let both = version_dirs(&env.set_dir());
+        assert_eq!(both.len(), 2);
+
+        drop(stuck);
+        assert_eq!(env.sync(&cat).state, JobState::Done);
+        assert_eq!(env.status()["state"].as_str(), Some("unchanged"));
+        assert_eq!(version_dirs(&env.set_dir()), both[..1]);
+    }
+}
+
 #[test]
 fn keep_prunes_and_unchanged_files_are_hard_links() {
     let env = Env::new();
@@ -1604,6 +1650,54 @@ fn a_mirror_run_changes_its_tree_only_once_nobody_reads_it() {
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);
     assert!(asked);
     assert!(tree.join("new/a").exists() && !tree.join("old").exists());
+}
+
+/// Stopped before the swap, a run leaves the tree as it was and all it fetched; stopped before it
+/// finishes the swap of a killed one, the journal.
+#[test]
+fn a_mirror_run_waiting_for_a_reader_still_stops() {
+    for pause in [true, false] {
+        let mut env = Env::new();
+        env.walkers = SYNTH;
+        let old: [(&str, &[u8]); 2] = [("pool/a", b"old"), ("pool/gone", b"x")];
+        let cat = catalog(2, vec![publish_repo(&env, &old)]);
+        assert_eq!(env.sync(&cat).state, JobState::Done);
+        let new: [(&str, &[u8]); 2] = [("pool/a", b"new!"), ("pool/z", b"z")];
+        let cat = catalog(2, vec![publish_repo(&env, &new)]);
+        let tree = env.set_dir().join("r");
+        let journal = tree.join(".preserver/swap.json");
+        let read = |rel: &str| std::fs::read(tree.join(rel)).unwrap();
+        let stopped = |env: &Env| {
+            let _stuck = Gate::new(&env.paths).enter(&|| false).unwrap();
+            let ask = || halt(&env.store, pause);
+            let (job, asked) = crate::gate::beside_a_reader(&env.paths, ask, || env.sync(&cat));
+            assert_eq!((job.state, asked), (halted(pause), true));
+            job.error
+        };
+
+        assert_eq!(stopped(&env), None);
+        assert!(!journal.exists());
+        assert_eq!(
+            (read("pool/a"), read("pool/gone")),
+            (b"old".into(), b"x".into())
+        );
+
+        env.srv.clear_log();
+        mirror::generation::crash::arm(&tree, 3);
+        assert_eq!(env.sync(&cat).state, JobState::Failed);
+        assert_eq!(paths_hit(&env), ["repo/dists/s/Release"]);
+        assert!(journal.exists());
+        stopped(&env);
+        assert!(journal.exists());
+
+        let job = env.sync(&cat);
+        assert_eq!((job.state, job.error), (JobState::Done, None));
+        assert!(!journal.exists() && !tree.join("pool/gone").exists());
+        assert_eq!(
+            (read("pool/a"), read("pool/z")),
+            (b"new!".into(), b"z".into())
+        );
+    }
 }
 
 #[test]

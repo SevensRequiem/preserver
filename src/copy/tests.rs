@@ -1427,6 +1427,64 @@ fn a_version_on_the_target_goes_only_once_nobody_reads_it() {
     }
 }
 
+/// A reader may hang on a dying drive. The version it reads stays whole, and the next run does
+/// what is left, also when the new version was in place already.
+#[test]
+fn a_copy_waiting_for_a_reader_still_pauses_and_cancels() {
+    for (in_place, pause) in [(false, true), (false, false), (true, true), (true, false)] {
+        let what = format!("in place: {in_place}, pause: {pause}");
+        let f = Fake::new();
+        *f.fstype.lock().unwrap() = "vfat".into();
+        big(&f, "2026-11-01", 1);
+        assert_eq!(f.copy(&["keys"]).state, JobState::Done);
+        std::fs::remove_dir_all(f.primary().join("preserver/public/keys/2026-11-01")).unwrap();
+        big(&f, "2026-11-14", 2);
+        if in_place {
+            *f.capacity.lock().unwrap() = Some(du(&f.target()) + 100_000);
+        }
+        let stuck = f.gate().enter(&|| false).unwrap();
+        let id = f.job(f.dir_target(), &["keys"]).id;
+        let ask = || {
+            f.store
+                .edit_control(Some(&id), |c| {
+                    c.pause = pause;
+                    c.cancel = !pause;
+                })
+                .is_ok()
+        };
+        let run = || {
+            f.with_env(|env| work(&f.store, env, Pass::FRESH)).unwrap();
+            f.store.job(&id).unwrap()
+        };
+        let paths = crate::testutil::paths(f.tmp.path());
+        let (job, asked) = crate::gate::beside_a_reader(&paths, ask, run);
+        let halted = if pause {
+            JobState::Paused
+        } else {
+            JobState::Canceled
+        };
+        assert_eq!(
+            (job.state, job.error, asked),
+            (halted, None, true),
+            "{what}"
+        );
+        let keys = f.dst().join("public/keys");
+        assert!(keys.join("2026-11-01/gnu-keyring/a.gpg").exists(), "{what}");
+
+        drop(stuck);
+        let job = if pause {
+            f.store
+                .edit_control(Some(&id), |c| c.pause = false)
+                .unwrap();
+            run()
+        } else {
+            f.copy(&["keys"])
+        };
+        assert_eq!((job.state, job.error), (JobState::Done, None), "{what}");
+        assert_eq!(version_dirs(&keys), ["2026-11-14"], "{what}");
+    }
+}
+
 #[test]
 fn a_stage_without_a_version_counts_as_room_and_goes_with_a_dropped_set() {
     for (extra, kept) in [(150_000, true), (50_000, false)] {

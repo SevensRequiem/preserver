@@ -7,7 +7,7 @@ pub(crate) mod versioned;
 
 use crate::catalog::{Catalog, Kind, Set, Source};
 use crate::config::{Config, DriveId, USER_MODELS};
-use crate::gate::Gate;
+use crate::gate::{Gate, Moving};
 use crate::git::http::Remote;
 use crate::git::mirror::{Trust, Via, refs_state, update};
 use crate::keys;
@@ -354,7 +354,7 @@ impl Public<'_> {
     ) -> Result<Work<'_>> {
         let (name, base) = match &job.kind {
             JobKind::Mirror { set, source } => {
-                return self.plan_mirror(job, set, source, root, ok);
+                return self.plan_mirror(job, set, source, root, ok, stop);
             }
             JobKind::Repair => return self.plan_repair(job, root, stop),
             kind => Self::versioned_dir(kind, root).context("not a public job")?,
@@ -383,9 +383,11 @@ impl Public<'_> {
         // staging cleanup and the downloads out of the set.
         let dir = base.join(name);
         versioned::plain_dirs(&[&root.join("preserver"), &base, &dir, &dir.join(".staging")])?;
-        // Before the budget: where files are copies, what a crash left of a prune takes room
-        // that could refuse the set run after run.
-        versioned::clear_pruned(&dir);
+        // Before the budget: where files are copies, what a crash or a stop left of a prune takes
+        // room that could refuse the set run after run.
+        let newest = versioned::version_dirs(&dir).into_iter().next();
+        let newest = newest.unwrap_or_default();
+        versioned::prune(&dir, set.keep, &newest, &Gate::new(self.paths), stop)?;
         let allowed = match self.budget(set, &dir, root) {
             Ok(n) => n,
             Err(e) => {
@@ -543,6 +545,7 @@ impl Public<'_> {
         source: &str,
         root: &Path,
         ok: &[usize],
+        stop: &Stop<'_>,
     ) -> Result<Work<'_>> {
         let id = format!("{set}/{source}");
         let skip = |detail: &str| {
@@ -553,7 +556,7 @@ impl Public<'_> {
             return skip("source no longer in the catalog");
         };
         if src.kind() != Kind::Git {
-            return self.plan_repo(job, set, src, root, ok);
+            return self.plan_repo(job, set, src, root, ok, stop);
         }
         let set_dir = Self::public_dir(root).join(set);
         let repo = set_dir.join("git").join(format!("{source}.git"));
@@ -659,6 +662,7 @@ impl Public<'_> {
         src: &Source,
         root: &Path,
         ok: &[usize],
+        stop: &Stop<'_>,
     ) -> Result<Work<'_>> {
         let set_dir = Self::public_dir(root).join(set);
         let tree = set_dir.join(&src.name);
@@ -682,11 +686,7 @@ impl Public<'_> {
                 &tree,
             ])?;
             std::fs::create_dir_all(&tree).with_context(|| tree.display().to_string())?;
-            // Only when there is one: a verify run starts its file again for it.
-            if std::fs::symlink_metadata(mirror::generation::journal_path(&tree)).is_ok() {
-                let _moving = Gate::new(self.paths).moving()?;
-                mirror::generation::recover(&tree)?;
-            }
+            mirror::generation::recover(&tree, || self.moving(stop))?;
             let ctx = Ctx {
                 dl: self.resolver.dl,
                 keys: self.verifier.keys,
@@ -751,6 +751,21 @@ impl Public<'_> {
         }
     }
 
+    /// Keeps the readers out of what this renames; the error is a stop when it is `Stopped`.
+    fn moving(&self, stop: &dyn Fn() -> bool) -> Result<Moving> {
+        Ok(Gate::new(self.paths).moving(stop)?.ok_or(Stopped)?)
+    }
+
+    /// The state of a job whose last step gave up because Pause or Cancel asked it to.
+    fn halted(&self, job: &Job) -> JobState {
+        let store = Store::new(self.paths.queue.clone());
+        match halt_requested(&store, &job.id) {
+            Some(Halt::Cancel) => JobState::Canceled,
+            // Queued again by the worker when it was taken back meanwhile.
+            _ => JobState::Paused,
+        }
+    }
+
     /// Called by the worker when a job stops. A job whose downloads all arrived is verified
     /// and published here; a verification failure turns it into a failed job.
     pub(crate) fn settle(&self, job: &mut Job, root: &Path, ok: &[usize]) {
@@ -780,9 +795,16 @@ impl Public<'_> {
             JobState::Done => {
                 let Some(staged) = staged else { return };
                 let mut refused = Vec::new();
-                let gate = Gate::new(self.paths);
-                match staged.publish(&self.verifier, &gate, Timestamp::now(), &mut refused) {
-                    Ok(version) => self.record(set, "ok", &version, &notes),
+                let mut pruned = Ok(());
+                let keep = staged.set.keep;
+                match staged.publish(&self.verifier, Timestamp::now(), &mut refused) {
+                    Ok(version) => {
+                        self.record(set, "ok", &version, &notes);
+                        let store = Store::new(self.paths.queue.clone());
+                        let stop = || halt_requested(&store, &job.id).is_some();
+                        let gate = Gate::new(self.paths);
+                        pruned = versioned::prune(&base.join(set), keep, &version, &gate, &stop);
+                    }
                     Err(e) => {
                         let msg = format!("{e:#}");
                         self.record(set, "failed", "", &msg);
@@ -812,6 +834,11 @@ impl Public<'_> {
                     && let Err(e) = index::write(self.cat, &root.join("preserver"))
                 {
                     tracing::warn!("index: {e:#}");
+                }
+                // The version is out; the next run of the job does the rest.
+                if pruned.is_err() {
+                    job.state = self.halted(job);
+                    return;
                 }
             }
             JobState::Failed => {
@@ -999,9 +1026,13 @@ impl Public<'_> {
         }
         if let Some(mut g) = g {
             if job.state == JobState::Done && g.ready() {
-                if let Err(e) = self.commit_repo(set, source, root, &mut g) {
-                    job.state = JobState::Failed;
-                    job.error = Some(format!("{e:#}"));
+                match self.commit_repo(&job.id, set, source, root, &mut g) {
+                    Ok(()) => {}
+                    Err(e) if e.is::<Stopped>() => job.state = self.halted(job),
+                    Err(e) => {
+                        job.state = JobState::Failed;
+                        job.error = Some(format!("{e:#}"));
+                    }
                 }
             } else if let Err(e) = g.land(ok) {
                 let msg = format!("done ledger: {e:#}");
@@ -1026,14 +1057,19 @@ impl Public<'_> {
     }
 
     /// Swaps a finished generation in and records it: `MIRRORS.toml`, the status line and the
-    /// archive index.
-    fn commit_repo(&self, set: &str, source: &str, root: &Path, g: &mut Gen) -> Result<()> {
+    /// archive index. The error is `Stopped` when `job` was stopped before the swap began.
+    fn commit_repo(
+        &self,
+        job: &str,
+        set: &str,
+        source: &str,
+        root: &Path,
+        g: &mut Gen,
+    ) -> Result<()> {
         let set_dir = Self::public_dir(root).join(set);
         let tree = set_dir.join(source);
-        {
-            let _moving = Gate::new(self.paths).moving()?;
-            g.commit()?;
-        }
+        let store = Store::new(self.paths.queue.clone());
+        g.commit(|| self.moving(&|| halt_requested(&store, job).is_some()))?;
         // The swap has landed: a failure below must not turn the job into a failed one.
         if let Err(e) = self.record_repo(set, source, root, &set_dir, &tree) {
             tracing::warn!("{set}/{source}: committed, bookkeeping failed: {e:#}");

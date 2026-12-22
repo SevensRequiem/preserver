@@ -2168,7 +2168,7 @@ mod tests {
         let other = gate.enter(&|| false).unwrap().unwrap();
         std::thread::scope(|s| {
             s.spawn(|| {
-                let _moving = gate.moving().unwrap();
+                let _moving = gate.moving(&|| false).unwrap().unwrap();
                 std::fs::remove_file(&f.reuse[0]).unwrap();
             });
             while !gate.wanted() {

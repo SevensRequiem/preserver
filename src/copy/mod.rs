@@ -649,7 +649,7 @@ fn execute(
         say_kept(why);
     }
     for d in plan.deletes.iter().filter(|d| *d != "kit") {
-        exec::delete_set(&dst, d, env.gate)?;
+        exec::delete_set(&ctx, &dst, d)?;
     }
     // The kit goes before the rest of personal, whose room the plan may have counted on it.
     let mut early = Vec::new();

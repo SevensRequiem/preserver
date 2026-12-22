@@ -336,37 +336,51 @@ pub(crate) fn copy_personal(
 }
 
 /// Moves a directory out of sight in one rename, then deletes it. std's `remove_dir_all`
-/// does not follow links. With a `gate` it waits for a repair that reads it; nothing reads a
-/// target's kit.
-fn retire(dir: &Path, to: &Path, gate: Option<&Gate>) -> Result<()> {
+/// does not follow links. With a `ctx` it waits at the gate for a repair that reads it, until the
+/// job is stopped; nothing reads a target's kit.
+fn retire(dir: &Path, to: &Path, ctx: Option<&Ctx>) -> Result<()> {
     if std::fs::symlink_metadata(dir).is_err() {
         return Ok(());
     }
     if std::fs::symlink_metadata(to).is_ok() {
         std::fs::remove_dir_all(to).with_context(|| to.display().to_string())?;
     }
-    move_aside(dir, to, gate)?;
+    move_aside(dir, to, ctx)?;
     std::fs::remove_dir_all(to).with_context(|| to.display().to_string())
 }
 
-fn retire_version(set_dir: &Path, v: &str, gate: &Gate) -> Result<()> {
+fn retire_version(ctx: &Ctx, set_dir: &Path, v: &str) -> Result<()> {
     let to = set_dir.join(".staging").join(format!(".old~{v}"));
-    retire(&set_dir.join(v), &to, Some(gate))
+    retire(&set_dir.join(v), &to, Some(ctx))
 }
 
-fn move_aside(dir: &Path, to: &Path, gate: Option<&Gate>) -> Result<()> {
-    let _moving = gate.map(Gate::moving).transpose()?;
+/// Removes every version but `keep`.
+fn retire_others(ctx: &Ctx, set_dir: &Path, keep: &str) -> Result<()> {
+    for v in version_dirs(set_dir) {
+        if v != keep {
+            ensure_dir(set_dir, ".staging")?;
+            retire_version(ctx, set_dir, &v)?;
+        }
+    }
+    Ok(())
+}
+
+fn move_aside(dir: &Path, to: &Path, ctx: Option<&Ctx>) -> Result<()> {
+    let _moving = match ctx {
+        Some(ctx) => Some(ctx.gate.moving(ctx.stop)?.ok_or(Halted)?),
+        None => None,
+    };
     std::fs::rename(dir, to).with_context(|| dir.display().to_string())
 }
 
 /// Removes a set the plan dropped, in one rename first so no half-deleted version is seen.
-pub(crate) fn delete_set(archive: &Path, name: &str, gate: &Gate) -> Result<()> {
+pub(crate) fn delete_set(ctx: &Ctx, archive: &Path, name: &str) -> Result<()> {
     let dir = archive.join("public").join(name);
     plain_dirs(&[&dir])?;
     retire(
         &dir,
         &archive.join("public").join(format!(".removing~{name}")),
-        Some(gate),
+        Some(ctx),
     )
 }
 
@@ -454,7 +468,8 @@ pub(crate) fn copy_set(
     plain_dirs(&[set_dir, &stage_root])?;
     if step.action == Action::Unchanged {
         clear_other_stages(&stage_root, "");
-        return Ok(());
+        // A run stopped once the new version was in place left the old one.
+        return retire_others(ctx, set_dir, &step.version);
     }
     let stage_name = format!("{}~{}", step.version, step.variant);
     let stage = stage_root.join(&stage_name);
@@ -468,7 +483,7 @@ pub(crate) fn copy_set(
     let reuse_from = match &old {
         Some(o) if in_place => {
             plain_dirs(&[o])?;
-            move_aside(o, &retired, Some(ctx.gate))?;
+            move_aside(o, &retired, Some(ctx))?;
             Some(retired.clone())
         }
         Some(o) if links => Some(o.clone()),
@@ -546,15 +561,10 @@ pub(crate) fn copy_set(
     ])?;
 
     let dest = set_dir.join(&step.version);
-    retire_version(set_dir, &step.version, ctx.gate)?;
+    retire_version(ctx, set_dir, &step.version)?;
     std::fs::rename(&stage, &dest).with_context(|| dest.display().to_string())?;
     platform::sync_dir(set_dir)?;
-    for v in version_dirs(set_dir) {
-        if v != step.version {
-            retire_version(set_dir, &v, ctx.gate)?;
-        }
-    }
-    Ok(())
+    retire_others(ctx, set_dir, &step.version)
 }
 
 /// Replaces a small file the copy owns: created exclusively, so a planted link is never
