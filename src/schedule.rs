@@ -210,10 +210,15 @@ fn try_tick(paths: &Paths, now: &Zoned, public_queued: &mut Option<Timestamp>) -
         return Ok(());
     }
     // Every set, also when some have not finished: `enqueue` reuses a set's waiting job and
-    // retries a stopped one. A set a person paused stays paused.
+    // retries a stopped one. A set a person paused stays paused. A former primary's mirror job is
+    // not reused, so a paused one says nothing about this drive.
     let paused: Vec<&JobKind> = jobs
         .iter()
-        .filter(|j| j.state == JobState::Paused)
+        .filter(|j| {
+            j.state == JobState::Paused
+                && (!matches!(j.kind, JobKind::Mirror { .. })
+                    || j.drive.matches(cfg.primary_uuid.as_str()))
+        })
         .map(|j| &j.kind)
         .collect();
     let cat = Catalog::embedded()?;

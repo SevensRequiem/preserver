@@ -355,9 +355,15 @@ mod tests {
         assert_eq!(JobKind::Repair.lane(), Lane::Download);
         // What is damaged on one drive says nothing of another.
         let other: DriveId = "4567-EF01".parse().unwrap();
-        let queue = |drive| store.enqueue(&JobKind::Repair, drive, 0, false).unwrap();
-        let first = queue(&drive);
-        assert_ne!(queue(&other), first);
-        assert_eq!(queue(&drive), first);
+        let mirror = JobKind::Mirror {
+            set: "s".into(),
+            source: "x".into(),
+        };
+        for kind in [JobKind::Repair, mirror] {
+            let queue = |drive| store.enqueue(&kind, drive, 0, false).unwrap();
+            let first = queue(&drive);
+            assert_ne!(queue(&other), first);
+            assert_eq!(queue(&drive), first);
+        }
     }
 }
