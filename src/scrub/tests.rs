@@ -18,6 +18,7 @@ struct Fx {
     paths: Paths,
     drive: DriveId,
     unwanted: RefCell<Vec<String>>,
+    said: RefCell<Vec<String>>,
 }
 
 impl Fx {
@@ -30,6 +31,7 @@ impl Fx {
             paths,
             drive: "0123-ABCD".parse().unwrap(),
             unwanted: RefCell::new(Vec::new()),
+            said: RefCell::new(Vec::new()),
         }
     }
 
@@ -66,7 +68,7 @@ impl Fx {
             wanted: &|u| !self.unwanted.borrow().iter().any(|x| x == u),
             here,
             stop,
-            say: &|_| {},
+            say: &|line| self.said.borrow_mut().push(line.into()),
         })
     }
 
@@ -1121,6 +1123,32 @@ fn a_damaged_git_mirror_being_fetched_again_is_only_missing() {
     assert!(!shown.contains("aside"), "{shown}");
     fx.mirror();
     assert_eq!(fx.found(), []);
+}
+
+#[test]
+fn a_git_mirror_that_vanishes_while_it_is_listed_keeps_its_findings() {
+    let fx = Fx::new();
+    let pack = fx.git_mirror();
+    fx.flip(&pack, 20);
+    assert_eq!(fx.found(), one(&pack, Kind::Mismatch));
+    let bad = || kinds(&fx.file().load().unwrap().bad);
+    // What a listing sees of a drive pulled after it found the directory.
+    std::fs::remove_dir_all(fx.path(GIT)).unwrap();
+    std::fs::create_dir(fx.path(GIT)).unwrap();
+    let e = fx.run_with(&|| false, &|| false).unwrap_err();
+    assert_eq!(e.downcast_ref(), Some(&Halt::NoDrive));
+    assert_eq!(bad(), one(&pack, Kind::Mismatch));
+
+    // The drive is there and the mirror goes: `here` is first asked inside the listing. The
+    // ring then finds it gone.
+    let here = || {
+        let _ = std::fs::remove_dir(fx.path(GIT));
+        true
+    };
+    fx.run_with(&here, &|| false).unwrap();
+    assert_eq!(bad(), [(GIT.into(), Kind::Missing), (pack, Kind::Mismatch)]);
+    let left = format!("{GIT}: it was removed while it was read; left for the next run");
+    assert!(fx.said.borrow().contains(&left));
 }
 
 #[test]

@@ -581,6 +581,12 @@ impl Run<'_> {
             }
             // A known one too: it was moved aside and is being fetched again.
             Ok(None) => {
+                // A drive pulled or a mirror removed meanwhile reads the same, and settles
+                // nothing.
+                self.halt_if_gone()?;
+                if self.pruned(&at(unit, "", "")) {
+                    return Ok(Listed::Left("it was removed while it was read"));
+                }
                 // What was found in the one moved aside is settled except that the mirror is
                 // not back yet. Its remedy, to move it aside, would now undo the fetch.
                 let old = st.bad.iter().filter(|f| f.at.unit == unit);
