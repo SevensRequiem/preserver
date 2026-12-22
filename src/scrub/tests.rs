@@ -416,6 +416,35 @@ fn a_recheck_does_not_put_back_what_was_accepted_meanwhile() {
 
 /// A repair renames good files into place and takes their findings off the list while a run is
 /// between reading the old ones and saving what it saw.
+/// A drive that is failing: what a repair put there read back right once and is bad now.
+#[test]
+fn a_stop_between_two_looks_keeps_the_finding_of_a_replaced_file() {
+    // Asked before the file, before its bytes and before its end, then again for the second look.
+    for n in 1..=5 {
+        let fx = Fx::new();
+        fx.version("public/demo", V1, &[("s/a.bin", b"a")]);
+        let path = format!("public/demo/{V1}/s/a.bin");
+        fx.rot(&path);
+        assert_eq!(fx.found(), one(&path, Kind::Mismatch));
+        let placed = BTreeSet::from([at("public/demo", V1, "s/a.bin")]);
+        let units = ["public/demo".to_string()];
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() >= n
+        };
+        let e = recheck_placed(&fx.paths, &fx.drive, &units, &placed, &|| true, &stop).unwrap_err();
+        assert!(e.is::<crate::queue::Stopped>());
+        let left = kinds(&fx.file().load().unwrap().bad);
+        let want = if n > 3 {
+            one(&path, Kind::Mismatch)
+        } else {
+            vec![]
+        };
+        assert_eq!(left, want, "stopped at {n}");
+    }
+}
+
 #[test]
 fn a_file_mended_while_a_run_holds_the_old_verdict_is_no_finding() {
     let set = "public/demo";

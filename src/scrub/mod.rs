@@ -262,6 +262,8 @@ struct Run<'a> {
     into_file: u64,
     /// Listed findings read again: at the start of a run, so not once more in the ring.
     rechecked: BTreeSet<Pos>,
+    /// Files that read bad once in this run. A stop may come before the second look.
+    doubted: BTreeSet<Pos>,
     seen: Vec<Seen>,
     /// The unit and path `seen` is about.
     seen_at: (String, String),
@@ -567,6 +569,7 @@ impl<'a> Run<'a> {
             total: 0,
             into_file: 0,
             rechecked: BTreeSet::new(),
+            doubted: BTreeSet::new(),
             seen: Vec::new(),
             seen_at: (String::new(), String::new()),
             pending: Vec::new(),
@@ -1292,6 +1295,7 @@ impl<'a> Run<'a> {
             let Some(first) = self.look(e, false)? else {
                 return Ok(None);
             };
+            self.doubted.insert(e.at.clone());
             // What is replaced in place, but for the kit, which has one for all of it.
             let sight = (matches!(e.want, Want::Sha256(_) | Want::Apk(..)) && !self.hold)
                 .then(|| Sight::of(&self.archive, e.at.clone()));
@@ -1637,6 +1641,7 @@ pub(crate) fn recheck(
 
 /// `recheck` after files were `placed`, each read back against its recorded hash before that. A
 /// stop takes those it did not get to off the list too, or the next repair would fetch them again.
+/// One that just read bad stays on it, though the stop kept its second look back.
 fn recheck_placed(
     paths: &Paths,
     drive: &DriveId,
@@ -1673,7 +1678,9 @@ fn recheck_placed(
         }
     }
     if matches!(&looked, Err(e) if matches!(e.downcast_ref(), Some(Halt::Stopped))) {
-        let unread = placed.difference(&run.rechecked);
+        let unread = placed
+            .iter()
+            .filter(|at| !run.rechecked.contains(at) && !run.doubted.contains(at));
         run.pending
             .extend(unread.map(|at| Change::File(at.clone(), None)));
     }
