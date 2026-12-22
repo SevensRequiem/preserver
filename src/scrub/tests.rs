@@ -2675,7 +2675,8 @@ fn personal_findings_name_what_is_left_to_do() {
         ),
     ] {
         let f = [bad(path, kind, expect)];
-        let text = findings(&f);
+        // Windows prints the host paths with both separators.
+        let text = findings(&f).replace('\\', "/");
         assert!(text.contains(words), "{path} {kind:?}: {text}");
         assert_eq!(text.contains("verify --repair`"), mends, "{text}");
         let (jobs, rest) = repair::jobs(&Catalog::embedded().unwrap(), &f);
