@@ -1721,6 +1721,19 @@ fn wanted(cat: &Catalog, models: bool, unit: &str) -> bool {
         .any(|s| fits(&s))
 }
 
+/// How a command ends whose job another process runs. Queueing is success, but `--foreground`
+/// promises a verdict, and exit status 0 would pass for a clean one.
+fn handed_over(foreground: bool) -> Result<()> {
+    if foreground {
+        bail!(
+            "another run holds the lane, so nothing was done here: the job is queued behind it, \
+             and 'preserver verify --list' shows what it finds"
+        );
+    }
+    println!("'preserver verify --list' shows what it finds");
+    Ok(())
+}
+
 /// `preserver verify`: queues a full run for the daemon or runs it here, `--list` prints what
 /// earlier runs found, `--accept` settles one finding. A run here and `--list` fail while there
 /// are findings.
@@ -1749,8 +1762,7 @@ pub(crate) fn cli(
         Ok(vec![store.enqueue(&kind, &cfg.primary_uuid, 0, tidy)?])
     })?;
     let Some((_lock, ids)) = queued else {
-        println!("'preserver verify --list' shows what it finds");
-        return Ok(());
+        return handed_over(foreground);
     };
     for id in &ids {
         lane::foreground(paths, id)?;

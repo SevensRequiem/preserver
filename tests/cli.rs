@@ -360,6 +360,27 @@ fn with_the_daemon_running_kit_only_queues_one_job() {
 }
 
 #[test]
+fn a_foreground_verify_that_only_queued_is_no_clean_result() {
+    let (root, cmd) = personal_setup("verifybusy", false);
+    // The test plays the run in progress by holding its lane.
+    let lock = std::fs::File::create(root.join("run/preserver-verify-queue.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let out = cmd().args(["verify", "--foreground"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stderr(&out).contains("nothing was done here"),
+        "{}",
+        stderr(&out)
+    );
+    // Without the flag queueing is what was asked for.
+    let out = cmd().arg("verify").output().unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = cmd().args(["queue", "list"]).output().unwrap();
+    let list = stdout(&out);
+    assert_eq!(list.matches("  verify").count(), 1, "{list}");
+}
+
+#[test]
 fn personal_without_init_fails() {
     let root = fresh_dir("noinit");
     write_config(&root);

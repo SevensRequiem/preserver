@@ -147,7 +147,8 @@ pub enum Command {
     /// stopped run (Ctrl-C) goes on where it was. The daemon also reads a quarter of the
     /// archive each week by itself, unless [verify] in config.toml says otherwise.
     Verify {
-        /// Run here even when the daemon runs, instead of queueing for it
+        /// Run here even when the daemon runs, instead of queueing for it; when a run is in
+        /// progress already, queue this one and exit with 1
         #[arg(long, conflicts_with_all = ["list", "accept"])]
         foreground: bool,
         /// Print the findings of earlier runs and when each part was last checked
