@@ -945,10 +945,15 @@ impl Run<'_> {
             }
             Verdict::Bad(kind) => kind,
         };
+        // Rot in the file the newest one was to replace: its hash is not what this one was, and
+        // an older one is never what a file should be.
+        let newest = known.last().filter(|r| {
+            kind != Kind::Mismatch || self.stat.is_some_and(|now| r.stat.same(now, self.fat))
+        });
         Ok(Some(Finding {
             at: at.clone(),
             kind,
-            expect: known.last().map_or_else(String::new, |r| r.sha256.clone()),
+            expect: newest.map_or_else(String::new, |r| r.sha256.clone()),
             size: self.stat.map(|s| s.size),
             found: match now {
                 Ok(r) => r.sha256,
@@ -1317,6 +1322,11 @@ fn remedy(f: &Finding) -> Option<String> {
                     "if that was you, settle it with `preserver verify --accept {what}`"
                 ))
             }
+            Kind::Mismatch if f.expect.is_empty() => Some(
+                "the backup that was to replace it did not finish; put the file back from a drive \
+                 `preserver copy` wrote"
+                    .into(),
+            ),
             Kind::Mismatch => Some(
                 "put back a file with the sha256 it was, from a drive `preserver copy` wrote"
                     .into(),

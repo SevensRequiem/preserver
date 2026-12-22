@@ -1461,6 +1461,24 @@ fn a_crash_while_an_archive_is_published_is_no_finding() {
     assert_eq!(fx.records(first), []);
 }
 
+#[test]
+fn rot_in_a_file_that_was_not_replaced_is_damage() {
+    let fx = Fx::new();
+    fx.publish(BUNDLE, b"morning");
+    fx.crash(BUNDLE, b"the evening's");
+    fx.rot(BUNDLE);
+    let bad = fx.run().bad;
+    assert_eq!(kinds(&bad), one(BUNDLE, Kind::Mismatch));
+    assert_eq!(bad[0].expect, "", "neither hash is one to repair it with");
+    let text = findings(&bad);
+    assert!(text.contains("did not finish"), "{text}");
+    let e = fx.accept("github-repos-personal/o/r").unwrap_err();
+    assert!(e.to_string().contains("1 damaged"), "{e}");
+    assert_eq!(fx.records(BUNDLE).len(), 2);
+    fx.rot(BUNDLE);
+    assert_eq!(fx.found(), []);
+}
+
 /// The process died between the rename and the last save, so the only record is a pending one.
 #[test]
 fn a_drive_pulled_during_a_run_drops_no_record() {

@@ -50,7 +50,7 @@ impl Stat {
 
     /// Whether nothing wrote the file since. FAT keeps mtimes to 2 s and in local time, so
     /// there a mount under another time zone shifts them by whole quarters of an hour.
-    fn same(self, now: Self, fat: bool) -> bool {
+    pub(super) fn same(self, now: Self, fat: bool) -> bool {
         const S: u64 = 1_000_000_000;
         const QUARTER: u64 = 15 * 60 * S;
         // From UTC-12 to UTC+14.
@@ -112,7 +112,8 @@ pub(super) fn judge(known: &[Record], now: &io::Result<Record>, fat: bool) -> Ve
         [r] if r.sha256 == now.sha256 && !r.pending && r.stat.same(now.stat, fat) => Verdict::Good,
         [] => Verdict::Keep(Some(now.clone())),
         _ if known.iter().any(|r| r.sha256 == now.sha256) => Verdict::Keep(Some(now.clone())),
-        [.., newest] if newest.stat.same(now.stat, fat) => Verdict::Bad(Kind::Mismatch),
+        // Also the older file, still in place after a crash before the rename.
+        _ if known.iter().any(|r| r.stat.same(now.stat, fat)) => Verdict::Bad(Kind::Mismatch),
         _ => Verdict::Bad(Kind::Changed),
     }
 }
