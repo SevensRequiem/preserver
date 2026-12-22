@@ -215,7 +215,7 @@ fn run_job(paths: &Paths, store: &Store, env: &Env, mut job: Job) -> Result<()> 
         tracing::warn!("verify findings: {e:#}");
     }
     job.state = match result {
-        Ok(sum) => {
+        Ok((sum, found)) => {
             job.progress.bytes_done = job.progress.bytes_total;
             say(&format!("{} files, {} read", sum.files, gb(sum.read)));
             if sum.unlisted > 0 {
@@ -227,7 +227,7 @@ fn run_job(paths: &Paths, store: &Store, env: &Env, mut job: Job) -> Result<()> 
             for line in baselines(&sum) {
                 say(&line);
             }
-            for line in findings(&sum.bad).lines() {
+            for line in found.lines() {
                 log.borrow_mut().line(line);
             }
             JobState::Done
@@ -255,7 +255,7 @@ fn run_job(paths: &Paths, store: &Store, env: &Env, mut job: Job) -> Result<()> 
     store.save(&mut job)
 }
 
-/// The run itself, under the `verify` lock.
+/// The run itself, under the `verify` lock, and its findings in words.
 fn attempt(
     paths: &mut Paths,
     store: &Store,
@@ -264,12 +264,13 @@ fn attempt(
     stop: &dyn Fn() -> bool,
     say: &dyn Fn(&str),
     progress: &dyn Fn(&Passed),
-) -> Result<Summary> {
+) -> Result<(Summary, String)> {
     let JobKind::Verify { full } = job.kind else {
         bail!("not a verify job");
     };
     let cfg = Config::load(&paths.cfg)?;
     let cat = Catalog::embedded()?;
+    let wanted = |unit: &str| wanted(&cat, !cfg.models.is_empty(), unit);
     let ids: BTreeSet<String> = store.jobs()?.into_iter().map(|j| j.id).collect();
     // `--accept` holds it for as long as it reads a file. Waited for here, since `status::job`
     // would fail the run.
@@ -291,7 +292,7 @@ fn attempt(
             drive: &job.drive,
             id: &job.id,
             full,
-            wanted: &|unit| wanted(&cat, !cfg.models.is_empty(), unit),
+            wanted: &wanted,
             here: &|| (env.drive)(&job.drive) == mounted,
             stop,
             say,
@@ -308,7 +309,10 @@ fn attempt(
         st.error.clear();
         st.write(&file)?;
     }
-    result.map(|()| sum)
+    result.map(|()| {
+        let found = findings(&wanted, &sum.bad);
+        (sum, found)
+    })
 }
 
 /// One notification for the findings no notification was raised for yet, whichever way the run

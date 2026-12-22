@@ -525,17 +525,11 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, foreground: bool) -> Result<(
         println!("no findings to repair; 'preserver verify' looks for damage");
         return Ok(());
     }
-    let (jobs, rest) = jobs(&Catalog::embedded()?, &bad);
+    let cat = Catalog::embedded()?;
+    let wanted = |unit: &str| wanted(&cat, !cfg.models.is_empty(), unit);
+    let (jobs, rest) = jobs(&cat, &bad);
     if !rest.is_empty() {
-        print!("Not for --repair:\n{}", findings(&rest));
-    }
-    let off: BTreeSet<&str> = rest
-        .iter()
-        .filter(|f| f.payload())
-        .map(|f| f.at.unit.as_str())
-        .collect();
-    for unit in off {
-        println!("{unit}: its source is off or not in the catalog, so nothing fetches it again");
+        print!("Not for --repair:\n{}", findings(&wanted, &rest));
     }
     if jobs.is_empty() {
         return fail_on(&bad);
@@ -553,7 +547,7 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, foreground: bool) -> Result<(
     };
     let ran = public::run_here(paths, cfg, &store, &ids);
     let bad = file.load()?.bad;
-    print!("{}", findings(&bad));
+    print!("{}", findings(&wanted, &bad));
     ran?;
     fail_on(&bad)
 }

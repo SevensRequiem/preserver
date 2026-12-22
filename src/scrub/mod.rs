@@ -1701,8 +1701,8 @@ pub(crate) fn suspects(paths: &Paths, drive: &DriveId, unit: &str) -> Result<Has
 }
 
 /// How a damaged part of an in-place tree is replaced or a personal finding settled, `None` for
-/// the other units and for what no run of the mirror can mend.
-fn remedy(f: &Finding) -> Option<String> {
+/// the other units and for what no run of the mirror can mend. `wanted` as in `Env`.
+fn remedy(wanted: &dyn Fn(&str) -> bool, f: &Finding) -> Option<String> {
     if shape(&f.at.unit) == Shape::Personal {
         return match f.kind {
             Kind::Missing | Kind::Changed => {
@@ -1730,6 +1730,13 @@ fn remedy(f: &Finding) -> Option<String> {
         return Some("run `preserver kit` to fetch it again".into());
     }
     let set = f.at.unit.strip_prefix("public/")?.split('/').next()?;
+    if matches!(shape(&f.at.unit), Shape::Repo | Shape::Git) && !wanted(&f.at.unit) {
+        return Some(format!(
+            "its source is off or not in the catalog, so nothing fetches it again; delete {} if \
+             you no longer want it",
+            f.at.unit
+        ));
+    }
     let run = if set == USER_MODELS {
         // No catalog set: it comes along with the others.
         "run `preserver public`".to_string()
@@ -1749,7 +1756,12 @@ fn remedy(f: &Finding) -> Option<String> {
 
 /// Takes what a person says is right: a SHA256SUMS or live.tsv that changed since it was first
 /// seen, or a unit that is gone for good. A file that fails its recorded checksum is refused.
-fn accept(file: &StateFile, archive: &Path, path: &str) -> Result<String> {
+fn accept(
+    file: &StateFile,
+    archive: &Path,
+    wanted: &dyn Fn(&str) -> bool,
+    path: &str,
+) -> Result<String> {
     let path = path.trim_end_matches('/');
     let f = file
         .load()?
@@ -1772,11 +1784,11 @@ fn accept(file: &StateFile, archive: &Path, path: &str) -> Result<String> {
             );
         }
         // A changed live.tsv is the one record of a tree that has something to compare with.
-        if let Some(how) = remedy(&f)
+        if let Some(how) = remedy(wanted, &f)
             && (f.at.rel != LIVE || f.expect.is_empty())
         {
             bail!(
-                "{path} is damaged ({}): accepting it would only hide that. To mend it, {how}",
+                "{path} is damaged ({}): accepting it would only hide that; {how}",
                 f.found
             );
         }
@@ -1838,13 +1850,19 @@ fn accept_between_runs(paths: &Paths, drive: &DriveId, path: &str) -> Result<Str
     if personal::UNITS.iter().any(|u| path == *u || below(path, u)) {
         return personal::accept(&Book::new(paths, drive), &file, path);
     }
-    accept(&file, &paths.archive(), path)
+    let cat = Catalog::embedded()?;
+    accept(
+        &file,
+        &paths.archive(),
+        &|unit| wanted(&cat, true, unit),
+        path,
+    )
 }
 
 const NOT_CHECKED: &str = "not checked: kit-extra/. The indexes of a repo tree (repodata, dists, \
                            APKINDEX) are checked by every mirror run, not here\n";
 
-fn findings(bad: &[Finding]) -> String {
+fn findings(wanted: &dyn Fn(&str) -> bool, bad: &[Finding]) -> String {
     let mut bad: Vec<&Finding> = bad.iter().collect();
     bad.sort_by(|a, b| a.at.cmp(&b.at));
     let mut out = String::new();
@@ -1872,8 +1890,8 @@ fn findings(bad: &[Finding]) -> String {
             ),
         };
         // Once for a run of findings it mends.
-        let how =
-            remedy(f).filter(|how| bad.get(i + 1).and_then(|n| remedy(n)).as_ref() != Some(how));
+        let next = bad.get(i + 1).and_then(|n| remedy(wanted, n));
+        let how = remedy(wanted, f).filter(|how| next.as_ref() != Some(how));
         if let Some(how) = how {
             let _ = writeln!(out, "            {how}");
         }
@@ -1883,7 +1901,7 @@ fn findings(bad: &[Finding]) -> String {
     }
     if bad
         .iter()
-        .any(|f| f.mendable() || f.payload() || f.at.unit == KIT)
+        .any(|f| f.mendable() || f.payload() && wanted(&f.at.unit) || f.at.unit == KIT)
     {
         out.push_str(
             "`preserver verify --repair` mends the files of the public sets' versions and the \
@@ -1901,7 +1919,7 @@ fn findings(bad: &[Finding]) -> String {
     out
 }
 
-fn listing(st: &State) -> String {
+fn listing(wanted: &dyn Fn(&str) -> bool, st: &State) -> String {
     let mut out = String::new();
     if st.units.is_empty() {
         out.push_str("nothing checked yet; run `preserver verify`\n");
@@ -1913,7 +1931,7 @@ fn listing(st: &State) -> String {
         );
         let _ = writeln!(out, "{unit:<32} {when}");
     }
-    out + &findings(&st.bad) + NOT_CHECKED
+    out + &findings(wanted, &st.bad) + NOT_CHECKED
 }
 
 fn fail_on(bad: &[Finding]) -> Result<()> {
@@ -1974,9 +1992,11 @@ pub(crate) fn cli(
     path: Option<&str>,
 ) -> Result<()> {
     let file = StateFile::new(paths, &cfg.primary_uuid);
+    let cat = Catalog::embedded()?;
+    let wanted = |unit: &str| wanted(&cat, !cfg.models.is_empty(), unit);
     if list {
         let st = file.load()?;
-        print!("{}", listing(&st));
+        print!("{}", listing(&wanted, &st));
         return fail_on(&st.bad);
     }
     if let Some(path) = path {
@@ -1997,7 +2017,7 @@ pub(crate) fn cli(
         lane::foreground(paths, id)?;
     }
     let bad = file.load()?.bad;
-    print!("{}{NOT_CHECKED}", findings(&bad));
+    print!("{}{NOT_CHECKED}", findings(&wanted, &bad));
     fail_on(&bad)
 }
 

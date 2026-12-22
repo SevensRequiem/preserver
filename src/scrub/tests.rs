@@ -126,6 +126,15 @@ pub(crate) fn listed(paths: &Paths, drive: &DriveId) -> Vec<(String, String)> {
     out
 }
 
+/// As with every source enabled.
+fn findings(bad: &[Finding]) -> String {
+    super::findings(&|_| true, bad)
+}
+
+fn accept(file: &StateFile, archive: &Path, path: &str) -> Result<String> {
+    super::accept(file, archive, &|_| true, path)
+}
+
 fn kinds(bad: &[Finding]) -> Vec<(String, Kind)> {
     let mut out: Vec<_> = bad.iter().map(|f| (f.at.path(), f.kind)).collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1000,6 +1009,30 @@ fn rot_in_a_repo_tree_is_found_by_either_checksum() {
     fx.unwanted.borrow_mut().push(TREE.into());
     assert_eq!(fx.found(), []);
     assert!(fx.file().load().unwrap().units.is_empty());
+}
+
+#[test]
+fn a_damaged_file_whose_source_is_off_is_not_offered_a_fetch() {
+    let fx = Fx::new();
+    fx.repo(&[("p/a", b"a")]);
+    assert_eq!(fx.found(), []);
+    let path = format!("{TREE}/p/a");
+    fx.rot(&path);
+    let bad = fx.run().bad;
+    assert_eq!(kinds(&bad), one(&path, Kind::Mismatch));
+    let on = findings(&bad);
+    assert!(on.contains("run `preserver public demo`"), "{on}");
+    assert!(on.contains("verify --repair`"), "{on}");
+    let off = super::findings(&|_| false, &bad);
+    assert!(off.contains("its source is off"), "{off}");
+    assert!(!off.contains("preserver public"), "{off}");
+    assert!(!off.contains("--repair"), "{off}");
+    let e = super::accept(&fx.file(), &fx.paths.archive(), &|_| false, &path).unwrap_err();
+    let e = e.to_string();
+    assert!(
+        e.contains("its source is off") && !e.contains("preserver public"),
+        "{e}"
+    );
 }
 
 #[test]
