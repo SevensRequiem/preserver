@@ -20,10 +20,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    BusTypeUsb, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
-    GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetVolumeInformationW,
-    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW, GetVolumePathNamesForVolumeNameW,
+    BY_HANDLE_FILE_INFORMATION, BusTypeUsb, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileIdInfo, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose,
+    GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW, GetVolumePathNamesForVolumeNameW,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -517,6 +519,32 @@ fn volume_name(dir: &Path) -> io::Result<String> {
     Ok(drives::from_wide(&name))
 }
 
+/// Which file on which volume `f` is, to compare with another handle while both are open: the
+/// 128-bit id of NTFS and `ReFS`, else the 64-bit index. FAT and exFAT have only the index, the
+/// place of the directory entry: it changes when the file is renamed and is given out again when
+/// it is deleted, but no two files have the same one at the same time. An id of all zeros or all
+/// ones is how a filesystem says that it has none.
+pub(super) fn file_id(f: &File) -> Option<(u64, u128)> {
+    let mut info = FILE_ID_INFO::default();
+    let size = u32::try_from(size_of::<FILE_ID_INFO>()).ok()?;
+    // SAFETY: the handle is open for as long as `f` is borrowed; `info` is a writable
+    // FILE_ID_INFO, which is what this class fills in, and `size` is its length.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(f.as_raw_handle(), FileIdInfo, (&raw mut info).cast(), size)
+    };
+    let id = u128::from_le_bytes(info.FileId.Identifier);
+    if ok != 0 && id != 0 && id != u128::MAX {
+        return Some((info.VolumeSerialNumber, id));
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open for as long as `f` is borrowed; `info` is writable.
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &raw mut info) } == 0 {
+        return None;
+    }
+    let index = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+    (index != 0 && index != u64::MAX).then(|| (info.dwVolumeSerialNumber.into(), index.into()))
+}
+
 /// `name` is a volume GUID path ending in `\`; without the `\` it opens the volume itself.
 fn flush_volume(name: &str) -> io::Result<()> {
     OpenOptions::new()
@@ -541,6 +569,29 @@ mod tests {
             // SAFETY: the mount point is NUL-terminated and ends in `\`, as the call requires.
             unsafe { DeleteVolumeMountPointW(self.0.as_ptr()) };
         }
+    }
+
+    /// NTFS gives a file made under a name just freed the old one's creation time.
+    #[test]
+    fn a_file_renamed_over_an_open_one_is_another_with_the_same_creation_time() {
+        use crate::platform::same_file;
+        use std::os::windows::fs::FileTimesExt;
+        let tmp = TempDir::new();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        std::fs::write(&a, b"bad").unwrap();
+        std::fs::write(&b, b"mended").unwrap();
+        let old = File::open(&a).unwrap();
+        assert!(same_file(&old, &File::open(&a).unwrap()).unwrap());
+
+        let created = old.metadata().unwrap().created().unwrap();
+        let times = std::fs::FileTimes::new().set_created(created);
+        let new = File::options().write(true).open(&b).unwrap();
+        new.set_times(times).unwrap();
+        drop(new);
+        std::fs::rename(&b, &a).unwrap();
+        let new = File::open(&a).unwrap();
+        assert_eq!(new.metadata().unwrap().created().unwrap(), created);
+        assert!(!same_file(&old, &new).unwrap());
     }
 
     #[test]

@@ -170,9 +170,13 @@ pub(crate) fn link_id(_f: &File) -> io::Result<Option<(u64, u64)>> {
     Ok(None)
 }
 
-/// By the creation time: std does not give the file index. The caller compares length and
-/// mtime too.
+/// By volume and file id, read from both handles while both are open. A filesystem that has none
+/// (some network redirectors) leaves the creation time, which says less: a file made within 15 s
+/// under a name just freed gets the old one's. The caller compares length and mtime too.
 pub(crate) fn same_file(a: &File, b: &File) -> io::Result<bool> {
+    if let (Some(a), Some(b)) = (volumes::file_id(a), volumes::file_id(b)) {
+        return Ok(a == b);
+    }
     Ok(a.metadata()?.created()? == b.metadata()?.created()?)
 }
 
