@@ -7,7 +7,9 @@
 //! (`lane.rs`): a full one goes once round, a rotating one reads a quarter of the archive.
 //!
 //! A mirror run may change a tree or a git mirror at any time: no lock is shared with it. Its
-//! commit is recognised instead (`Stamp`), and only damage in a tree that stood still counts.
+//! commit is recognised instead (`Stamp`), and only damage in a tree that stood still counts. A
+//! repair may put a good file in the place of a bad one: a verdict counts only while the file it
+//! is about is still there (`Sight`).
 
 pub(crate) mod lane;
 pub(crate) mod personal;
@@ -217,6 +219,37 @@ struct Seen {
     confirmed: bool,
 }
 
+/// What stood at a path before it was read. A repair or a kit assembly may put a good file there
+/// at any time, and the verdict on the old one is worth nothing then.
+struct Sight {
+    at: Pos,
+    /// `None` when it could not be opened. Kept open, or its inode number could pass to another.
+    file: Option<(File, Stat)>,
+}
+
+impl Sight {
+    fn of(archive: &Path, at: Pos) -> Self {
+        let file = platform::open_beneath(archive, &at.path())
+            .and_then(|f| Ok((Stat::of(&f.metadata()?), f)))
+            .map(|(stat, f)| (f, stat));
+        Self {
+            at,
+            file: file.ok(),
+        }
+    }
+
+    fn holds(&self, archive: &Path) -> bool {
+        let now = Self::of(archive, self.at.clone()).file;
+        match (&self.file, now) {
+            (None, None) => true,
+            (Some((then, was)), Some((f, stat))) => {
+                *was == stat && platform::same_file(then, &f).is_ok_and(|same| same)
+            }
+            _ => false,
+        }
+    }
+}
+
 struct Run<'a> {
     env: &'a Env<'a>,
     archive: PathBuf,
@@ -233,6 +266,9 @@ struct Run<'a> {
     /// The unit and path `seen` is about.
     seen_at: (String, String),
     pending: Vec<Change>,
+    /// What the pending bad verdict is about; for `kit/`, whose verdicts are saved together, its
+    /// SHA256SUMS, which every assembly makes anew.
+    sight: Option<Sight>,
     book: Book,
     /// The records as they were when a personal tree was listed; `check` brings one up to date
     /// before it calls a file bad.
@@ -534,6 +570,7 @@ impl<'a> Run<'a> {
             seen: Vec::new(),
             seen_at: (String::new(), String::new()),
             pending: Vec::new(),
+            sight: None,
             hold: false,
             saved: Instant::now(),
             buf: vec![0; CHUNK],
@@ -553,9 +590,13 @@ impl<'a> Run<'a> {
     /// once the last save is `SAVE_EVERY` ago. The personal records go first: the cursor must
     /// not pass a file that got none. On a drive that went away none may have been written, so
     /// the run goes back to the cursor saved last and ends.
-    fn flush(&mut self, now: bool) -> Result<()> {
+    ///
+    /// `false` when what the bad verdict was about has been replaced and the verdict dropped. That
+    /// is looked at under the lock: whoever replaces a file takes its finding off the list
+    /// afterwards, under the same lock, so either this sees the new file or that sees the finding.
+    fn flush(&mut self, now: bool) -> Result<bool> {
         if self.hold || (self.pending.is_empty() && !now && self.saved.elapsed() < SAVE_EVERY) {
-            return Ok(());
+            return Ok(true);
         }
         let mut gone = false;
         if !self.settle.is_empty() {
@@ -567,7 +608,21 @@ impl<'a> Run<'a> {
         if gone {
             pending.retain(|c| !matches!(c, Change::Checked(..)));
         }
+        let sight = self.sight.take();
+        let mut holds = true;
         let failing = self.file.edit(|st| {
+            if let Some(s) = sight.filter(|s| !s.holds(&self.archive)) {
+                holds = false;
+                pending.retain(|c| match c {
+                    _ if s.at.unit == KIT => c.unit() != KIT,
+                    Change::File(at, Some(_)) => *at != s.at,
+                    _ => true,
+                });
+            }
+            if !self.ring {
+                // One a person accepted as gone meanwhile: `--accept` waits for a run only.
+                pending.retain(|c| st.units.contains_key(c.unit()));
+            }
             for c in pending {
                 st.apply(c);
             }
@@ -594,7 +649,7 @@ impl<'a> Run<'a> {
         if gone {
             return Err(anyhow!(Halt::NoDrive));
         }
-        Ok(())
+        Ok(holds)
     }
 
     fn tick(&self, at: &Pos) {
@@ -1237,6 +1292,9 @@ impl<'a> Run<'a> {
             let Some(first) = self.look(e, false)? else {
                 return Ok(None);
             };
+            // What is replaced in place, but for the kit, which has one for all of it.
+            let sight = (matches!(e.want, Want::Sha256(_) | Want::Apk(..)) && !self.hold)
+                .then(|| Sight::of(&self.archive, e.at.clone()));
             let Some(mut second) = self.look(e, true)? else {
                 tracing::warn!(
                     "{} read differently twice (first: {}): suspect the cable, the port or the RAM",
@@ -1251,8 +1309,48 @@ impl<'a> Run<'a> {
                 turn += 1;
                 continue;
             }
-            return Ok((!pruned).then_some(second));
+            if pruned {
+                return Ok(None);
+            }
+            if sight.is_some() {
+                self.sight = sight;
+            }
+            return Ok(Some(second));
         }
+    }
+
+    /// Checks one file and saves the verdict at once; that on a good one only if it is `listed`.
+    /// `false` when it looked bad and `moved` says why.
+    fn judge(
+        &mut self,
+        unit: &str,
+        listed: bool,
+        e: &Entry,
+        stamp: Option<&Stamp>,
+    ) -> Result<bool> {
+        for _ in 0..=RELISTS {
+            let found = self.check(e)?;
+            if found.is_none() && !listed {
+                return Ok(true);
+            }
+            if found.is_some() && self.moved(unit, stamp) {
+                if !self.hold {
+                    self.sight = None;
+                }
+                return Ok(false);
+            }
+            self.pending.push(Change::File(e.at.clone(), found));
+            if self.flush(true)? {
+                return Ok(true);
+            }
+            // The replaced file's inode number is free for another now.
+            self.seen.clear();
+        }
+        (self.env.say)(&format!(
+            "{}: it keeps being replaced; left for the next run",
+            e.at.path()
+        ));
+        Ok(true)
     }
 
     /// Goes through one unit: the findings in `listed`, or the part of the ring that is due.
@@ -1266,11 +1364,18 @@ impl<'a> Run<'a> {
             None
         };
         self.hold = lock.is_some();
+        if self.hold {
+            self.sight = Some(Sight::of(&self.archive, at(KIT, "", SUMS)));
+        }
         let done = self.unit_inner(unit, listed);
         drop(lock);
         self.hold = false;
         done?;
-        self.flush(false)
+        if !self.flush(false)? {
+            (self.env.say)("kit: it was built again meanwhile; left for the next run");
+        }
+        self.sight = None;
+        Ok(())
     }
 
     fn unit_inner(&mut self, unit: &str, listed: Option<&BTreeSet<Pos>>) -> Result<()> {
@@ -1317,11 +1422,9 @@ impl<'a> Run<'a> {
             for p in listed.iter().filter(|p| p.unit == unit) {
                 match entries.binary_search_by(|e| e.at.cmp(p)) {
                     Ok(i) => {
-                        let found = self.check(&entries[i])?;
-                        if found.is_some() && self.moved(unit, stamp) {
+                        if !self.judge(unit, true, &entries[i], stamp)? {
                             return Ok(false);
                         }
-                        self.pending.push(Change::File(p.clone(), found));
                     }
                     // The version's list, still good, names no such file any more.
                     Err(_) if whole && !unread.contains(&p.version) => {
@@ -1356,14 +1459,8 @@ impl<'a> Run<'a> {
             if self.spent() {
                 return Ok(true);
             }
-            if !self.rechecked.contains(&e.at)
-                && let Some(bad) = self.check(e)?
-            {
-                if self.moved(unit, stamp) {
-                    return Ok(false);
-                }
-                self.pending.push(Change::File(e.at.clone(), Some(bad)));
-                self.flush(true)?;
+            if !self.rechecked.contains(&e.at) && !self.judge(unit, false, e, stamp)? {
+                return Ok(false);
             }
             // By its length and not by what was read: a second look is no headway.
             let len = std::fs::symlink_metadata(self.archive.join(e.at.path())).map(|m| m.len());

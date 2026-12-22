@@ -361,6 +361,137 @@ fn nothing_is_accepted_while_a_run_would_put_it_back() {
     );
 }
 
+/// `recheck` holds no lock `--accept` waits for: what was accepted while it read must stay so.
+#[test]
+fn a_recheck_does_not_put_back_what_was_accepted_meanwhile() {
+    let set = "public/demo";
+    let units = [set.to_string()];
+    let sums = "public/demo/2026-12-01/SHA256SUMS";
+    let b = "public/demo/2026-12-08-2/s/b.bin";
+    let new = || {
+        let fx = Fx::new();
+        for v in [V1, V2] {
+            fx.version(set, v, &[("s/a.bin", b"a"), ("s/b.bin", b"b")]);
+        }
+        assert_eq!(fx.found(), []);
+        fx.rot(b);
+        fx
+    };
+
+    // A changed list, accepted while the damaged file is read.
+    let fx = new();
+    let text = std::fs::read_to_string(fx.path(sums)).unwrap();
+    std::fs::write(fx.path(sums), format!("{text}{}  s/c.bin\n", sha(b"c"))).unwrap();
+    let mut both = one(sums, Kind::Record);
+    both.push((b.into(), Kind::Mismatch));
+    assert_eq!(fx.found(), both);
+    let asked = Cell::new(false);
+    let stop = || {
+        if !asked.replace(true) {
+            accept_between_runs(&fx.paths, &fx.drive, sums).unwrap();
+        }
+        false
+    };
+    recheck(&fx.paths, &fx.drive, &units, &|| true, &stop).unwrap();
+    assert!(asked.get());
+    assert_eq!(
+        kinds(&fx.file().load().unwrap().bad),
+        one(b, Kind::Mismatch)
+    );
+
+    // The whole set, accepted as gone once the recheck has seen that it is.
+    let fx = new();
+    fx.run();
+    std::fs::remove_dir_all(fx.path(set)).unwrap();
+    fx.run();
+    let here = || {
+        let _ = accept_between_runs(&fx.paths, &fx.drive, set);
+        true
+    };
+    recheck(&fx.paths, &fx.drive, &units, &here, &|| false).unwrap();
+    let st = fx.file().load().unwrap();
+    assert_eq!(st.bad, []);
+    assert!(st.units.is_empty());
+}
+
+/// A repair renames good files into place and takes their findings off the list while a run is
+/// between reading the old ones and saving what it saw.
+#[test]
+fn a_file_mended_while_a_run_holds_the_old_verdict_is_no_finding() {
+    let set = "public/demo";
+    let (a, b) = (
+        "public/demo/2026-12-01/s/a.bin",
+        "public/demo/2026-12-01/s/b.bin",
+    );
+    for listed in [false, true] {
+        for gone in [false, true] {
+            // `here` is asked once for each file that was bad twice.
+            for during in [1, 2] {
+                let fx = Fx::new();
+                fx.version(set, V1, &[("s/a.bin", b"a"), ("s/b.bin", b"b")]);
+                assert_eq!(fx.found(), []);
+                if gone {
+                    std::fs::remove_file(fx.path(a)).unwrap();
+                } else {
+                    fx.rot(a);
+                }
+                fx.rot(b);
+                if listed {
+                    assert_eq!(fx.run().bad.len(), 2);
+                }
+                let asked = Cell::new(0);
+                let here = || {
+                    asked.set(asked.get() + 1);
+                    if asked.get() == during {
+                        std::fs::write(fx.path("good"), b"a").unwrap();
+                        std::fs::rename(fx.path("good"), fx.path(a)).unwrap();
+                        let units = [set.to_string()];
+                        recheck(&fx.paths, &fx.drive, &units, &|| true, &|| false).unwrap();
+                    }
+                    true
+                };
+                let sum = fx.run_with(&here, &|| false).unwrap();
+                assert_eq!(
+                    kinds(&sum.bad),
+                    one(b, Kind::Mismatch),
+                    "listed {listed}, gone {gone}, during {during}"
+                );
+            }
+        }
+    }
+}
+
+/// The kit's verdicts are saved once its lock is free, and an assembly may be waiting for that.
+#[test]
+fn a_kit_built_again_before_its_verdicts_are_saved_has_no_findings() {
+    let fx = Fx::new();
+    let files: [(&str, &[u8]); 2] = [("README.txt", b"read me"), ("KIT.toml", b"format = 3\n")];
+    fx.tree(KIT, &files);
+    fx.tree("kit-new", &files);
+    assert_eq!(fx.found(), []);
+    fx.rot("kit/README.txt");
+    let assembly = RefCell::new(None);
+    let here = || {
+        assembly.borrow_mut().get_or_insert_with(|| {
+            // Holds the run back between the kit's lock and the save.
+            let state = status::lock(&fx.paths.lock_file("verify-state")).unwrap();
+            let (kit, new) = (fx.path(KIT), fx.path("kit-new"));
+            let lock = fx.paths.lock_file("kit");
+            std::thread::spawn(move || {
+                let _kit = status::lock(&lock).unwrap();
+                std::fs::rename(&kit, kit.with_file_name("kit-old")).unwrap();
+                std::fs::rename(new, kit).unwrap();
+                drop(state);
+            })
+        });
+        true
+    };
+    let sum = fx.run_with(&here, &|| false).unwrap();
+    assembly.into_inner().unwrap().join().unwrap();
+    assert_eq!(sum.bad, []);
+    assert_eq!(fx.found(), []);
+}
+
 #[test]
 fn a_version_pruned_or_a_drive_pulled_while_reading_is_no_finding() {
     let fx = Fx::new();

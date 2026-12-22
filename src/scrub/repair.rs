@@ -9,7 +9,8 @@
 //!
 //! It is a job of the download lane (`Public::plan` and `settle`), whose `queue` lock keeps a
 //! publish, a prune and a kit assembly away. Verify runs beside it: both change the findings
-//! only through `StateFile::edit`.
+//! only through `StateFile::edit`, in which verify looks whether the bad file it read is still
+//! the one in place. So the findings are read again after the renames, never before.
 
 use super::state::{Change, Kind, Pos, StateFile};
 use super::{CHUNK, KIT, KIT_INPUTS, fail_on, findings, handed_over, plain_dir, recheck};

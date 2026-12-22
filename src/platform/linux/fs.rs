@@ -137,6 +137,13 @@ pub(crate) fn link_id(f: &File) -> io::Result<Option<(u64, u64)>> {
     Ok((m.nlink() > 1).then(|| (m.dev(), m.ino())))
 }
 
+/// Whether two open files are one. Both have to be open: FAT and exFAT make inode numbers up,
+/// and give a file another once nothing holds it.
+pub(crate) fn same_file(a: &File, b: &File) -> io::Result<bool> {
+    let (a, b) = (a.metadata()?, b.metadata()?);
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
 /// Swaps two paths in one step (`RENAME_EXCHANGE`). `Ok(false)` when the filesystem cannot,
 /// so the caller renames one aside instead.
 pub(crate) fn exchange(a: &Path, b: &Path) -> io::Result<bool> {

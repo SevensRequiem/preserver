@@ -191,6 +191,15 @@ pub(super) enum Change {
     Checked(String, Timestamp),
 }
 
+impl Change {
+    pub(super) fn unit(&self) -> &str {
+        match self {
+            Self::Listed(unit, _) | Self::Forget(unit) | Self::Checked(unit, _) => unit,
+            Self::File(at, _) => &at.unit,
+        }
+    }
+}
+
 fn version_of<'a>(record: &'a str, unit: &str) -> Option<&'a str> {
     record
         .rsplit_once('/')
@@ -206,7 +215,14 @@ impl State {
 
     pub(super) fn apply(&mut self, change: Change) {
         match change {
-            Change::Listed(unit, l) => {
+            Change::Listed(unit, mut l) => {
+                // A list accepted since it was read (`--accept` beside a `recheck`) is the
+                // record now.
+                l.found.retain(|f| {
+                    let id = format!("{}/{}", f.at.unit, f.at.version);
+                    let now = self.records.get(&id);
+                    f.kind != Kind::Record || now.is_none_or(|r| r.sha256 != f.found)
+                });
                 let gone = |v: &str| {
                     l.versions
                         .as_ref()

@@ -170,6 +170,12 @@ pub(crate) fn link_id(_f: &File) -> io::Result<Option<(u64, u64)>> {
     Ok(None)
 }
 
+/// By the creation time: std does not give the file index. The caller compares length and
+/// mtime too.
+pub(crate) fn same_file(a: &File, b: &File) -> io::Result<bool> {
+    Ok(a.metadata()?.created()? == b.metadata()?.created()?)
+}
+
 /// Removes `rel` under `base`, a file or with `dir` an empty directory, after checking that
 /// `base` and every directory on the way is a plain directory (no symlink, no junction).
 pub(crate) fn remove_beneath(base: &Path, rel: &str, dir: bool) -> io::Result<()> {
