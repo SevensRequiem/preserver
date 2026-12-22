@@ -265,6 +265,52 @@ fn a_crash_before_the_rename_leaves_the_old_file_and_no_second_download() {
     assert_eq!(std::fs::read(new.join("src/a.bin")).unwrap(), A);
 }
 
+/// Killed or stopped after a rename and before the finding went, a repair is not done over.
+#[test]
+fn a_file_an_earlier_run_mended_is_not_fetched_again() {
+    let fx = Fx::new();
+    let new = fx.sync();
+    let a = new.join("src/a.bin");
+    let b = new.join("other/b.bin");
+    rot(&a);
+    assert_eq!(fx.verify().len(), 1);
+    std::fs::write(&a, A).unwrap();
+    let job = fx.repair();
+    fx.healed(&job);
+    assert!(fx.env.srv.hits().is_empty());
+
+    // The same beside one that is still damaged, which alone is fetched.
+    rot(&a);
+    rot(&b);
+    assert_eq!(fx.verify().len(), 2);
+    std::fs::write(&a, A).unwrap();
+    let job = fx.repair();
+    fx.healed(&job);
+    let hits = fx.env.srv.hits();
+    assert!(hits.iter().all(|h| h.path == "d/b.bin"), "{hits:?}");
+
+    rot(&a);
+    assert_eq!(fx.verify().len(), 1);
+    write(&fx.env.paths.mnt.join(REPAIR).join(sha_hex(A)), A);
+    // Stopped as soon as the good file is in place, so while it is read once more.
+    let env = crate::scrub::repair::Env {
+        paths: &fx.env.paths,
+        drive: &fx.drive,
+        locate: &|_| DriveAt::Mounted(fx.env.paths.mnt.clone()),
+        stop: &|| std::fs::read(&a).unwrap() == A,
+    };
+    let up = crate::scrub::repair::Upstream {
+        allowed: &|_| true,
+        side: &|_, _| Ok(None),
+    };
+    let (rep, fetches) = crate::scrub::repair::plan(&env, GB, &up).unwrap();
+    assert!(fetches.is_empty());
+    let stopped = crate::scrub::repair::settle(&env, rep, &[], "job").err();
+    assert!(stopped.unwrap().is::<Stopped>());
+    assert_eq!(fx.left(), []);
+    assert_eq!(fx.verify(), NONE);
+}
+
 /// A part goes only for a candidate that is good, else a large file starts over each night.
 #[test]
 fn a_started_download_is_kept_until_a_copy_proves_good() {
@@ -296,7 +342,7 @@ fn a_started_download_is_kept_until_a_copy_proves_good() {
     };
     let fetches = planned();
     assert_eq!(fetches[0].sidecar(), side);
-    assert!(!fetches[0].url.is_empty());
+    assert_ne!(fetches[0].url, "");
     assert_eq!(fetches[0].reuse, Vec::<PathBuf>::new());
     assert!(part.is_file() && side.is_file());
 

@@ -260,7 +260,7 @@ struct Run<'a> {
     total: u64,
     /// Read of the file that is open.
     into_file: u64,
-    /// Listed findings were read at the start of the run, not again in the ring.
+    /// Listed findings read again: at the start of a run, so not once more in the ring.
     rechecked: BTreeSet<Pos>,
     seen: Vec<Seen>,
     /// The unit and path `seen` is about.
@@ -1425,6 +1425,7 @@ impl<'a> Run<'a> {
                         if !self.judge(unit, true, &entries[i], stamp)? {
                             return Ok(false);
                         }
+                        self.rechecked.insert(p.clone());
                     }
                     // The version's list, still good, names no such file any more.
                     Err(_) if whole && !unread.contains(&p.version) => {
@@ -1631,6 +1632,19 @@ pub(crate) fn recheck(
     here: &dyn Fn() -> bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<()> {
+    recheck_placed(paths, drive, units, &BTreeSet::new(), here, stop)
+}
+
+/// `recheck` after files were `placed`, each read back against its recorded hash before that. A
+/// stop takes those it did not get to off the list too, or the next repair would fetch them again.
+fn recheck_placed(
+    paths: &Paths,
+    drive: &DriveId,
+    units: &[String],
+    placed: &BTreeSet<Pos>,
+    here: &dyn Fn() -> bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<()> {
     let file = StateFile::new(paths, drive);
     let listed: BTreeSet<Pos> = file
         .load()?
@@ -1657,6 +1671,11 @@ pub(crate) fn recheck(
         if looked.is_ok() && listed.iter().any(|p| p.unit == *unit) {
             looked = run.unit(unit, Some(&listed));
         }
+    }
+    if matches!(&looked, Err(e) if matches!(e.downcast_ref(), Some(Halt::Stopped))) {
+        let unread = placed.difference(&run.rechecked);
+        run.pending
+            .extend(unread.map(|at| Change::File(at.clone(), None)));
     }
     if !run.pending.is_empty() {
         run.flush(true)?;

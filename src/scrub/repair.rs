@@ -13,7 +13,7 @@
 //! the one in place. So the findings are read again after the renames, never before.
 
 use super::state::{Change, Kind, Pos, StateFile};
-use super::{CHUNK, KIT, KIT_INPUTS, fail_on, findings, handed_over, plain_dir, recheck};
+use super::{CHUNK, KIT, KIT_INPUTS, fail_on, findings, handed_over, plain_dir, recheck_placed};
 use crate::config::{Config, DriveId};
 use crate::copy::exec::ensure_dir;
 use crate::mirror::generation::remove_any;
@@ -68,6 +68,9 @@ struct Mend {
 #[derive(Default)]
 pub(crate) struct Repair {
     files: Vec<Mend>,
+    /// The listed files that turned out good: an earlier run replaced them and was killed before
+    /// it could take them off the list.
+    good: BTreeSet<Pos>,
     /// The damaged files nothing can be planned for, and why.
     left: BTreeMap<Pos, String>,
     /// Copy targets that are not at hand.
@@ -179,6 +182,10 @@ pub(crate) fn plan(env: &Env, free: u64, up: &Upstream) -> Result<(Repair, Vec<F
         });
         let why = match version.as_ref().map(|v| v.lines.get(&f.at.rel)) {
             Some(Some(sum)) => {
+                if holds(&archive.join(f.at.path()), sum, env.stop)? {
+                    rep.good.insert(f.at.clone());
+                    continue;
+                }
                 sums.entry(sum.clone()).or_default().push(f.at.clone());
                 continue;
             }
@@ -212,34 +219,10 @@ pub(crate) fn plan(env: &Env, free: u64, up: &Upstream) -> Result<(Repair, Vec<F
         });
     }
 
-    // A copy.toml that does not load is no reason to leave the primary damaged.
-    let copies = copy::archives(env.paths, env.locate).unwrap_or_else(|e| {
-        tracing::warn!("repair: the copies are not looked at: {e:#}");
-        copy::Copies::default()
-    });
-    rep.away = copies.away;
-    let mut sets = set_dirs(&archive.join("public"));
-    sets.push(archive.join(KIT_INPUTS));
-    for a in &copies.here {
-        sets.extend(set_dirs(&a.join("public")));
-    }
-    // A version that links a damaged file has the same damage, whether it was read yet or not.
-    let paths: Vec<String> = st.bad.iter().map(|f| f.at.path()).collect();
-    let inode = |f: &std::fs::File| platform::link_id(f).ok().flatten();
-    let inodes: HashSet<(u64, u64)> = paths
-        .iter()
-        .filter_map(|p| inode(&platform::open_beneath(&archive, p).ok()?))
-        .collect();
-    let paths: HashSet<PathBuf> = paths.iter().map(|p| archive.join(p)).collect();
-    let mut held: HashMap<String, Vec<PathBuf>> = HashMap::new();
-    for (sum, path) in holders(&sets, &want) {
-        let bad = paths.contains(&path)
-            || platform::open_regular(&path)
-                .is_ok_and(|f| inode(&f).is_some_and(|id| inodes.contains(&id)));
-        if !bad {
-            held.entry(sum).or_default().push(path);
-        }
-    }
+    let bad = st.bad.iter().filter(|f| !rep.good.contains(&f.at));
+    let bad: Vec<String> = bad.map(|f| f.at.path()).collect();
+    let (mut held, away) = candidates(env, &archive, &bad, &want);
+    rep.away = away;
 
     let mut fetches = Vec::new();
     for m in rep.files.iter_mut().filter(|m| want.contains(&m.sum)) {
@@ -274,6 +257,43 @@ pub(crate) fn plan(env: &Env, free: u64, up: &Upstream) -> Result<(Repair, Vec<F
         fetches.push(f);
     }
     Ok((rep, fetches))
+}
+
+/// The files on the primary and the mounted copies that are listed with one of the hashes in
+/// `want`, but for the `bad` ones, and the copies that are not at hand.
+fn candidates(
+    env: &Env,
+    archive: &Path,
+    bad: &[String],
+    want: &HashSet<String>,
+) -> (HashMap<String, Vec<PathBuf>>, Vec<String>) {
+    // A copy.toml that does not load is no reason to leave the primary damaged.
+    let copies = copy::archives(env.paths, env.locate).unwrap_or_else(|e| {
+        tracing::warn!("repair: the copies are not looked at: {e:#}");
+        copy::Copies::default()
+    });
+    let mut sets = set_dirs(&archive.join("public"));
+    sets.push(archive.join(KIT_INPUTS));
+    for a in &copies.here {
+        sets.extend(set_dirs(&a.join("public")));
+    }
+    // A version that links a damaged file has the same damage, whether it was read yet or not.
+    let inode = |f: &std::fs::File| platform::link_id(f).ok().flatten();
+    let inodes: HashSet<(u64, u64)> = bad
+        .iter()
+        .filter_map(|p| inode(&platform::open_beneath(archive, p).ok()?))
+        .collect();
+    let paths: HashSet<PathBuf> = bad.iter().map(|p| archive.join(p)).collect();
+    let mut held: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for (sum, path) in holders(&sets, want) {
+        let bad = paths.contains(&path)
+            || platform::open_regular(&path)
+                .is_ok_and(|f| inode(&f).is_some_and(|id| inodes.contains(&id)));
+        if !bad {
+            held.entry(sum).or_default().push(path);
+        }
+    }
+    (held, copies.away)
 }
 
 /// Where upstream may have the file, or empty: for a file of a set what its SET.toml says, for a
@@ -398,7 +418,7 @@ pub(crate) fn settle(env: &Env, rep: Repair, ok: &[usize], job: &str) -> Result<
     let dir = archive.join(DIR);
     let file = StateFile::new(env.paths, env.drive);
     let mut left = rep.left;
-    let mut placed = BTreeSet::new();
+    let mut placed = rep.good;
     let mut stopped = Ok(());
     for m in &rep.files {
         if m.fetch.is_none_or(|i| ok.contains(&i)) {
@@ -411,10 +431,13 @@ pub(crate) fn settle(env: &Env, rep: Repair, ok: &[usize], job: &str) -> Result<
             left.extend(m.to.iter().map(|at| (at.clone(), why.clone())));
         }
     }
-    if !rep.files.is_empty() {
+    if !(rep.files.is_empty() && placed.is_empty()) {
+        // What a killed run replaced may not be on the disk yet either.
         let new: Vec<PathBuf> = placed.iter().map(|at| archive.join(at.path())).collect();
         let mut changed = platform::with_parents(&archive, new.iter().map(PathBuf::as_path));
-        changed.push(dir.clone());
+        if !rep.files.is_empty() {
+            changed.push(dir.clone());
+        }
         platform::sync_paths(&archive, &changed)?;
         // Not when it still holds the start of a download.
         let _ = std::fs::remove_dir(&dir);
@@ -437,7 +460,7 @@ pub(crate) fn settle(env: &Env, rep: Repair, ok: &[usize], job: &str) -> Result<
         .collect();
     let units: Vec<String> = units.into_iter().collect();
     let here = || matches!((env.locate)(env.drive), DriveAt::Mounted(p) if p == env.paths.mnt);
-    recheck(env.paths, env.drive, &units, &here, env.stop)?;
+    recheck_placed(env.paths, env.drive, &units, &placed, &here, env.stop)?;
 
     file.edit(|st| {
         let inputs = st.bad.iter().any(|f| f.at.unit == KIT_INPUTS);
