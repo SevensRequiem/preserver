@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 const FORMAT: u32 = 1;
 pub(super) const GITHUB: &str = "github-repos-personal";
 pub(super) const LOCAL: &str = "local-personal";
-pub(super) const UNITS: [&str; 2] = [GITHUB, LOCAL];
+pub(crate) const UNITS: [&str; 2] = [GITHUB, LOCAL];
 
 /// Length and mtime (ns): whether a file was written since, not what is in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,7 +180,7 @@ impl Write for Tee {
 }
 
 /// Whether `path` is below the directory `dir`, both relative to the archive.
-pub(super) fn below(path: &str, dir: &str) -> bool {
+pub(crate) fn below(path: &str, dir: &str) -> bool {
     path.strip_prefix(dir).is_some_and(|r| r.starts_with('/'))
 }
 

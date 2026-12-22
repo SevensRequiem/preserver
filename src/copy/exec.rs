@@ -267,8 +267,8 @@ pub(crate) const PERSONAL_TMP: &str = ".state/personal.copying";
 /// Personal files are only added and replaced, never deleted: the target may be the last
 /// copy of something the primary has lost. So a file that rotted on the primary replaces nothing
 /// either: one nothing wrote since it was recorded in `book` has to hold what the record says, or
-/// it is named in `damaged` and the rest goes on. So is one that cannot be read, while `here`
-/// says the primary is still mounted. Returns `(rel, sha256)` per file written.
+/// it goes into `damaged` with what is wrong and the rest goes on. So does one that cannot be read,
+/// while `here` says the primary is still mounted. Returns `(rel, sha256)` per file written.
 pub(crate) fn copy_personal(
     ctx: &Ctx,
     src: &Path,
@@ -276,7 +276,7 @@ pub(crate) fn copy_personal(
     files: &[FileEnt],
     book: Option<&Book>,
     here: &dyn Fn() -> bool,
-    damaged: &mut Vec<String>,
+    damaged: &mut Vec<(String, String)>,
 ) -> Result<Vec<(String, String)>> {
     let mut written = Vec::new();
     let mut check = Vec::new();
@@ -302,23 +302,27 @@ pub(crate) fn copy_personal(
                 Err(e) if e.is::<Rotted>() => {}
                 Err(e) if e.is::<Unread>() && here() => {
                     tracing::warn!("copy: {e:#}");
-                    break None;
+                    let why = e.downcast_ref().map(|Unread(_, io)| io.to_string());
+                    break Err(why.unwrap_or_default());
                 }
-                r => break Some(r?),
+                r => break Ok(r?),
             }
             // A backup may have replaced it, or be about to, since the records were read.
-            let Some(b) = book else { break None };
-            let now = b.sums(&f.rel, &b.now(&f.rel)?.0);
+            let now = match book {
+                Some(b) => b.sums(&f.rel, &b.now(&f.rel)?.0),
+                None => want.clone(),
+            };
             if now == want {
-                break None;
+                break Err("not the bytes its backup recorded".to_string());
             }
             want = now;
         };
-        if let Some(h) = h {
-            check.push((to, h.clone()));
-            written.push((f.rel.clone(), h));
-        } else {
-            damaged.push(f.rel.clone());
+        match h {
+            Ok(h) => {
+                check.push((to, h.clone()));
+                written.push((f.rel.clone(), h));
+            }
+            Err(why) => damaged.push((f.rel.clone(), why)),
         }
     }
     if !check.is_empty() {

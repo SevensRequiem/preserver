@@ -746,11 +746,33 @@ fn execute(
     let changed = platform::with_parents(&root, listed.iter().map(PathBuf::as_path));
     platform::sync_paths(&root, &changed)?;
     let mut failed = Vec::new();
-    if !damaged.is_empty() {
-        let names: Vec<&str> = damaged.iter().take(5).map(String::as_str).collect();
+    // Verify reads the archives only: nothing says what a person's file should hold.
+    let (archives, own): (Vec<_>, Vec<_>) = damaged.iter().partition(|(rel, _)| {
+        crate::scrub::personal::UNITS
+            .iter()
+            .any(|u| crate::scrub::personal::below(rel, u))
+    });
+    for (files, fix) in [
+        (
+            archives,
+            "run 'preserver verify', then 'preserver verify --repair'",
+        ),
+        (
+            own,
+            "preserver does not know what they held: fix or replace them on the primary by hand",
+        ),
+    ] {
+        if files.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = files
+            .iter()
+            .take(5)
+            .map(|(rel, why)| format!("{rel} ({why})"))
+            .collect();
         failed.push(format!(
-            "{} personal files are damaged or unreadable on the primary and were not copied, so the target keeps what it had of them: {}; run 'preserver verify', then 'preserver verify --repair'",
-            damaged.len(),
+            "{} personal files are damaged or unreadable on the primary and were not copied, so the target keeps what it had of them: {}; {fix}",
+            files.len(),
             names.join(", ")
         ));
     }

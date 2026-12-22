@@ -390,7 +390,7 @@ fn a_bundle_written_while_the_copy_runs_is_not_taken_for_rot() {
         &mut damaged,
     )
     .unwrap();
-    assert_eq!(damaged, Vec::<String>::new());
+    assert_eq!(damaged, []);
     assert_eq!(done[0].1, hex(&Sha256::digest(b"evening, longer")));
     assert_eq!(read(&dst.join(BUNDLE)), "evening, longer");
 }
@@ -423,7 +423,13 @@ fn a_file_the_primary_cannot_read_does_not_stop_the_rest() {
         exec::copy_personal(&ctx, src, &dst, &files, Some(&book), &|| here, &mut damaged)
             .map(|written| (written.len(), damaged))
     };
-    assert_eq!(copy(true).unwrap(), (1, vec!["mem".to_string()]));
+    let (written, damaged) = copy(true).unwrap();
+    assert_eq!(written, 1);
+    let [(rel, why)] = &damaged[..] else {
+        panic!("{damaged:?}")
+    };
+    assert_eq!(rel, "mem");
+    assert!(why.contains("os error 5"), "{why}");
     assert_eq!(read(&dst.join("mem")), "the last good copy");
     assert!(dst.join("cmdline").exists());
     assert!(!dst.join(exec::PERSONAL_TMP).exists());
@@ -437,20 +443,40 @@ fn a_file_that_cannot_be_opened_is_named_and_the_rest_is_copied() {
     const LOCKED: &str = "github-repos-personal/o/r/2026-11-01.bundle.age";
     let f = Fake::new();
     f.back_up(LOCKED, b"a bundle");
-    let from = f.primary().join("preserver").join(LOCKED);
-    let mode = |m| std::os::unix::fs::PermissionsExt::from_mode(m);
-    std::fs::set_permissions(&from, mode(0o000)).unwrap();
-    if std::fs::File::open(&from).is_ok() {
+    let src = f.primary().join("preserver");
+    write(&src.join(OWN), b"a person's");
+    let from = [src.join(LOCKED), src.join(OWN)];
+    let mode = |m| {
+        for p in &from {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(m);
+            std::fs::set_permissions(p, mode).unwrap();
+        }
+    };
+    mode(0o000);
+    if std::fs::File::open(&from[0]).is_ok() {
         return; // root reads anything
+    const OWN: &str = "kit-extra/notes.txt";
     }
     let job = f.copy(&["personal", "specs"]);
     assert_eq!(job.state, JobState::Failed);
     let error = job.error.unwrap();
-    assert!(error.contains(LOCKED), "{error}");
+    // Verify and its repair never read a person's own files.
+    let (archive, own) = error.split_once("--repair'; ").unwrap();
+    for (part, rel) in [(archive, LOCKED), (own, OWN)] {
+        let named = format!(
+            "1 personal files are damaged or unreadable on the primary and were not copied, so the target keeps what it had of them: {rel} (Permission denied"
+        );
+        assert!(part.contains(&named), "{error}");
+    }
+    assert!(archive.contains("run 'preserver verify'"), "{error}");
+    assert!(
+        !own.contains("verify") && own.contains("by hand"),
+        "{error}"
+    );
     assert!(f.dst().join("public/specs/2026-11-01").is_dir());
     assert!(!f.dst().join(LOCKED).exists());
-    std::fs::set_permissions(&from, mode(0o600)).unwrap();
-    let job = f.copy(&["personal", "specs"]);
+    mode(0o600);
+    let job = f.copy(&["personal", "kit", "specs"]);
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);
 }
 
