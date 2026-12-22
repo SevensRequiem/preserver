@@ -67,18 +67,11 @@ impl TestKey {
         format!("{:X}", self.secret.secret_subkeys[0].key.fingerprint())
     }
 
-    /// A binary detached signature by the primary key.
+    /// A binary detached signature by the primary key, dated like the key: a signature carries
+    /// its second, and the same bytes signed again a second later would be another file.
     pub(crate) fn sign(&self, data: &[u8]) -> Vec<u8> {
-        DetachedSignature::sign_binary_data(
-            OsRng,
-            &self.secret.primary_key,
-            &Password::empty(),
-            HashAlgorithm::Sha256,
-            data,
-        )
-        .unwrap()
-        .to_bytes()
-        .unwrap()
+        let created = self.secret.primary_key.created_at();
+        self.sign_at(data, created.as_secs(), None)
     }
 
     pub(crate) fn sign_armored(&self, data: &[u8]) -> String {
