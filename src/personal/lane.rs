@@ -221,8 +221,8 @@ fn run_job(paths: &Paths, store: &Store, env: &Env, mut job: Job) -> Result<()> 
         let (tx, rx) = mpsc::channel::<()>();
         let worker = s.spawn(|| {
             let r = status::job(&mut paths, name, |p| match transport {
-                Some(t) => github::run(p, &cfg, t, &session, &hooks),
-                None => local::run(p, &cfg, &hooks),
+                Some(t) => github::run(p, &job.drive, &cfg, t, &session, &hooks),
+                None => local::run(p, &job.drive, &cfg, &hooks),
             });
             drop(tx);
             r

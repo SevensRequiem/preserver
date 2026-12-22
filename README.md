@@ -35,7 +35,7 @@ preserver copy usb-label -t 24:00:00  # keep doing it daily whenever it's plugge
 preserver queue list                # jobs and their progress
 preserver queue retry ID
 preserver restore FILE.bundle.age DIR
-preserver verify                    # read public sets, mirrors and the kit back, report damage
+preserver verify                    # read the archive back, report damage
 preserver-gui                       # settings, progress, the same actions as the tray
 ```
 

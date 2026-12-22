@@ -3,12 +3,13 @@
 //! lets a restore apply deletions, and the level 0's copy in the state dir is the index the
 //! differentials compare against.
 
-use crate::config::{Config, LocalFolder};
+use crate::config::{Config, DriveId, LocalFolder};
 use crate::crypt::{self, Identities};
 use crate::paths::Paths;
 use crate::personal::restore::check_target;
 use crate::personal::{Hooks, Stopped};
 use crate::platform;
+use crate::scrub::personal::{Book, Record, Tee};
 use age::x25519;
 use anyhow::{Context, Result, anyhow, bail};
 use ruzstd::decoding::StreamingDecoder;
@@ -377,16 +378,17 @@ impl<T: Write> Write for Held<'_, T> {
 }
 
 /// Streams tar -> zstd -> age into `tmp` and syncs it. The tar side runs on its own thread
-/// because the zstd encoder pulls from a reader. Returns the indexes of the entries left out.
+/// because the zstd encoder pulls from a reader. Returns the indexes of the entries left out
+/// and the file's record.
 fn write_archive(
     recipients: &[x25519::Recipient],
     tmp: &Path,
     root: &Path,
     manifest: &[u8],
     entries: &[&Found],
-) -> Result<Vec<usize>> {
+) -> Result<(Vec<usize>, Record)> {
     remove_stale(tmp)?;
-    let mut sealed = crypt::encrypt(recipients, BufWriter::new(platform::private_file_new(tmp)?))?;
+    let mut sealed = crypt::encrypt(recipients, Tee::create(tmp)?)?;
     let (reader, writer) = io::pipe()?;
     let error = RefCell::new(None);
     let tarred = std::thread::scope(|s| {
@@ -410,17 +412,13 @@ fn write_archive(
     }
     // Checked before the archive is completed: a tar that stopped early still ends as a valid zstd frame.
     let left_out = tarred?;
-    sealed
-        .finish()?
-        .into_inner()
-        .map_err(io::IntoInnerError::into_error)?
-        .sync_all()?;
-    Ok(left_out)
+    Ok((left_out, sealed.finish()?.finish()?))
 }
 
 /// Writes one archive of `entries` to `dest`, visible only once it is complete and synced.
 /// `before_rename` runs in between, for state that must exist before the archive does.
 fn publish(
+    book: &Book,
     recipients: &[x25519::Recipient],
     dest: &Path,
     root: &Path,
@@ -429,14 +427,11 @@ fn publish(
     before_rename: impl FnOnce(&[usize]) -> Result<()>,
 ) -> Result<()> {
     let tmp = tmp_name(dest);
-    let done = write_archive(recipients, &tmp, root, manifest, entries).and_then(|left_out| {
-        before_rename(&left_out)?;
-        std::fs::rename(&tmp, dest)?;
-        if let Some(dir) = dest.parent() {
-            platform::sync_dir(dir)?;
-        }
-        Ok(())
-    });
+    let done =
+        write_archive(recipients, &tmp, root, manifest, entries).and_then(|(left_out, r)| {
+            before_rename(&left_out)?;
+            book.publish(&tmp, dest, r)
+        });
     if done.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -471,6 +466,7 @@ fn month_dir(paths: &Paths, folder: &LocalFolder, month: &str) -> PathBuf {
 /// A level 0 is taken each month; every later run that month is a differential against it.
 fn backup_folder(
     paths: &Paths,
+    book: &Book,
     recipients: &[x25519::Recipient],
     folder: &LocalFolder,
     now: &jiff::Zoned,
@@ -488,7 +484,8 @@ fn backup_folder(
 
     if !l0.exists() {
         let manifest = manifest_bytes(&id, None, found.iter());
-        publish(recipients, &l0, &folder.path, &manifest, &all, |left_out| {
+        let src = &folder.path;
+        publish(book, recipients, &l0, src, &manifest, &all, |left_out| {
             // The index is written first and synced: a level 0 without it could never get a differential.
             let archived = found
                 .iter()
@@ -528,20 +525,29 @@ fn backup_folder(
         .collect();
     let dest = dir.join(format!("D{:02}.tar.zst.age", next_differential(&dir)?));
     let manifest = manifest_bytes(&id, Some(&base.id), found.iter());
-    publish(recipients, &dest, &folder.path, &manifest, &changed, |_| {
-        Ok(())
-    })
+    let src = &folder.path;
+    publish(
+        book,
+        recipients,
+        &dest,
+        src,
+        &manifest,
+        &changed,
+        |_| Ok(()),
+    )
 }
 
 /// Backs up every folder. One failing folder does not stop the rest; a stop does, between
 /// folders.
 fn backup_all(
     paths: &Paths,
+    drive: &DriveId,
     recipients: &[x25519::Recipient],
     folders: &[LocalFolder],
     now: &jiff::Zoned,
     hooks: &Hooks,
 ) -> Result<()> {
+    let book = Book::new(paths, drive);
     let mut failed = Vec::new();
     let mut stopped = false;
     let mut made = Vec::new();
@@ -552,7 +558,7 @@ fn backup_all(
             break;
         }
         (hooks.on_item)(n, folders.len(), &folder.name);
-        if let Err(e) = backup_folder(paths, recipients, folder, now) {
+        if let Err(e) = backup_folder(paths, &book, recipients, folder, now) {
             tracing::error!(folder = folder.name, "local backup: {e:#}");
             failed.push(folder.name.as_str());
         }
@@ -582,13 +588,14 @@ fn backup_all(
     Ok(())
 }
 
-/// `paths.mnt` is the primary the caller located.
-pub(crate) fn run(paths: &Paths, cfg: &Config, hooks: &Hooks) -> Result<()> {
+/// `paths.mnt` is where the caller located `drive`, the primary.
+pub(crate) fn run(paths: &Paths, drive: &DriveId, cfg: &Config, hooks: &Hooks) -> Result<()> {
     if cfg.local.is_empty() {
         return Ok(());
     }
     let recipients = crypt::read_recipients(&paths.personal.join("recipient.txt"))?;
-    backup_all(paths, &recipients, &cfg.local, &jiff::Zoned::now(), hooks)
+    let now = jiff::Zoned::now();
+    backup_all(paths, drive, &recipients, &cfg.local, &now, hooks)
 }
 
 type Entries<'a> = tar::Entries<'a, Box<dyn Read>>;
@@ -824,6 +831,10 @@ mod tests {
         folder: LocalFolder,
     }
 
+    fn drive() -> DriveId {
+        "0123-ABCD".parse().unwrap()
+    }
+
     fn setup() -> Setup {
         let tmp = TempDir::new();
         let paths = paths(tmp.path());
@@ -845,13 +856,13 @@ mod tests {
 
     impl Setup {
         fn backup(&self, when: &str) {
-            backup_folder(
-                &self.paths,
-                &self.recipients,
-                &self.folder,
-                &when.parse().unwrap(),
-            )
-            .unwrap();
+            self.try_backup(when).unwrap();
+        }
+
+        fn try_backup(&self, when: &str) -> Result<()> {
+            let book = Book::new(&self.paths, &drive());
+            let when = when.parse().unwrap();
+            backup_folder(&self.paths, &book, &self.recipients, &self.folder, &when)
         }
 
         fn archive(&self, month: &str, name: &str) -> PathBuf {
@@ -1097,7 +1108,7 @@ mod tests {
         }
         std::fs::write(dir.join("D99.tar.zst.age"), "").unwrap();
         assert!(next_differential(&dir).is_err());
-        assert!(backup_folder(&s.paths, &s.recipients, &s.folder, &DAY2.parse().unwrap()).is_err());
+        assert!(s.try_backup(DAY2).is_err());
     }
 
     #[test]
@@ -1106,8 +1117,7 @@ mod tests {
         s.write("a.txt", "one", 1_000);
         s.backup(DAY1);
         std::fs::remove_file(s.paths.local_state.join("docs/2026-11.L0.idx")).unwrap();
-        let err =
-            backup_folder(&s.paths, &s.recipients, &s.folder, &DAY2.parse().unwrap()).unwrap_err();
+        let err = s.try_backup(DAY2).unwrap_err();
         assert!(format!("{err:#}").contains("move"), "{err:#}");
         assert!(!s.archive("2026-11", "D01").exists());
     }
@@ -1130,6 +1140,7 @@ mod tests {
         ];
         let err = backup_all(
             &s.paths,
+            &drive(),
             &s.recipients,
             &folders,
             &DAY1.parse().unwrap(),
@@ -1164,8 +1175,7 @@ mod tests {
         if File::open(s.folder.path.join("secret")).is_ok() {
             return; // root reads anything
         }
-        let err =
-            backup_folder(&s.paths, &s.recipients, &s.folder, &DAY1.parse().unwrap()).unwrap_err();
+        let err = s.try_backup(DAY1).unwrap_err();
         assert!(format!("{err:#}").contains("secret"), "{err:#}");
         assert_eq!(
             std::fs::read_dir(s.paths.local_dest().join("docs/2026-11"))

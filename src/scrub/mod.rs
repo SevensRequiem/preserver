@@ -2,11 +2,13 @@
 //! writes nothing on the drive; what it knows and finds is in the host's state directory
 //! (`state.rs`). The files form one ring ordered by unit, path and version with one persistent
 //! cursor, so a stopped run goes on where it was and no unit can starve another. A unit is a
-//! set with all its versions, the kit's inputs, the kit, a repo tree or a git mirror.
+//! set with all its versions, the kit's inputs, the kit, a repo tree, a git mirror or a
+//! personal tree, whose hashes are on the host only (`personal.rs`).
 //!
 //! A mirror run may change a tree or a git mirror at any time: no lock is shared with it. Its
 //! commit is recognised instead (`Stamp`), and only damage in a tree that stood still counts.
 
+pub(crate) mod personal;
 mod state;
 
 use crate::catalog::{self, Catalog};
@@ -26,6 +28,7 @@ use crate::status;
 use anyhow::{Context, Result, anyhow, bail};
 use gix::ObjectId;
 use jiff::Timestamp;
+use personal::{Book, Records, Settle, Stat, Verdict, below};
 use sha2::{Digest, Sha256};
 use state::{Change, Finding, Kind, Listing, MAX_FINDINGS, Pos, Record, Round, State, StateFile};
 use std::collections::{BTreeMap, BTreeSet};
@@ -86,6 +89,8 @@ struct Summary {
     read: u64,
     /// Files in `kit/` its SHA256SUMS does not list.
     unlisted: u64,
+    /// Personal files that had no record and got one: nothing is known of what they were.
+    baseline: u64,
     bad: Vec<Finding>,
 }
 
@@ -100,6 +105,8 @@ enum Want {
     Index,
     /// Every branch and tag is in the index of a listed pack.
     Tips(Rc<Published>),
+    /// What the host recorded when it was written.
+    Personal,
 }
 
 struct Entry {
@@ -116,9 +123,14 @@ enum Shape {
     Repo,
     /// `public/<set>/git/<source>.git`
     Git,
+    /// `github-repos-personal` and `local-personal`
+    Personal,
 }
 
 fn shape(unit: &str) -> Shape {
+    if personal::UNITS.contains(&unit) {
+        return Shape::Personal;
+    }
     match unit.strip_prefix("public/").map(|u| u.matches('/').count()) {
         Some(1) => Shape::Repo,
         Some(2) => Shape::Git,
@@ -196,6 +208,15 @@ struct Run<'a> {
     /// The unit and path `seen` is about.
     seen_at: (String, String),
     pending: Vec<Change>,
+    book: Book,
+    /// The records as they were when a personal tree was listed; `check` brings one up to date
+    /// before it calls a file bad.
+    known: Records,
+    /// The stat of the personal file read last, taken before its bytes.
+    stat: Option<Stat>,
+    settle: Vec<Settle>,
+    /// The archive is on FAT, where mtimes shift with the time zone.
+    fat: bool,
     /// Set while the kit lock is held: locks are never nested, so nothing is saved until then.
     hold: bool,
     saved: Instant,
@@ -237,7 +258,7 @@ fn plain_dir(dir: &Path) -> io::Result<bool> {
 /// The versions of a unit, or `None` when it is gone: its directory, or every version in it
 /// (a prune always leaves one). A version is known by its name alone: one that lost its
 /// SET.toml, or is no directory any more, is damaged, not absent. The kit and every in-place
-/// tree is its own one version, without a name.
+/// or personal tree is its own one version, without a name.
 fn versions(archive: &Path, unit: &str) -> io::Result<Option<Vec<String>>> {
     let mut dir = archive.to_path_buf();
     // From the top: looking at the unit would follow a link above it.
@@ -290,6 +311,7 @@ fn present(archive: &Path) -> (BTreeSet<String>, Option<String>) {
     let there = |unit: &str| !matches!(versions(archive, unit), Ok(None));
     let mut out: BTreeSet<String> = [KIT, KIT_INPUTS]
         .into_iter()
+        .chain(personal::UNITS)
         .filter(|u| there(u))
         .map(String::from)
         .collect();
@@ -375,6 +397,17 @@ fn pack_rel(pack: &str, ext: &str) -> String {
     format!("objects/pack/{stem}{ext}")
 }
 
+fn hash_all(r: &mut impl Read, buf: &mut [u8]) -> io::Result<String> {
+    let mut h = Sha256::new();
+    loop {
+        let n = r.read(buf)?;
+        if n == 0 {
+            return Ok(hex(&h.finalize()));
+        }
+        h.update(&buf[..n]);
+    }
+}
+
 impl Run<'_> {
     fn halt_if_gone(&self) -> Result<()> {
         if (self.env.here)() {
@@ -385,10 +418,14 @@ impl Run<'_> {
     }
 
     /// Saves what is pending with the cursor; without anything pending only when `now`, or
-    /// once the last save is `SAVE_EVERY` ago.
+    /// once the last save is `SAVE_EVERY` ago. The personal records go first: the cursor must
+    /// not pass a file that got none.
     fn flush(&mut self, now: bool) -> Result<()> {
         if self.hold || (self.pending.is_empty() && !now && self.saved.elapsed() < SAVE_EVERY) {
             return Ok(());
+        }
+        if !self.settle.is_empty() {
+            self.sum.baseline += self.book.settle(std::mem::take(&mut self.settle))?;
         }
         let pending = std::mem::take(&mut self.pending);
         let failing = self.file.edit(|st| {
@@ -650,7 +687,43 @@ impl Run<'_> {
         }
     }
 
+    /// Lists a personal tree: the files in it and the recorded ones.
+    fn list_personal(&mut self, unit: &str) -> Result<Listed> {
+        let (mut rels, errs) = personal::walk(&self.archive.join(unit));
+        let mut found = Vec::new();
+        if !errs.is_empty() {
+            self.halt_if_gone()?;
+            found.push(Finding {
+                at: at(unit, "", ""),
+                kind: Kind::Unreadable,
+                expect: String::new(),
+                size: None,
+                found: errs.join("; "),
+            });
+        }
+        let known = self.known.keys();
+        rels.extend(known.filter_map(|k| Some(k.strip_prefix(unit)?.strip_prefix('/')?.into())));
+        let mut entries: Vec<Entry> = rels
+            .iter()
+            .map(|rel| Entry {
+                at: at(unit, "", rel),
+                want: Want::Personal,
+            })
+            .collect();
+        entries.sort_by(|a, b| a.at.cmp(&b.at));
+        let listing = Listing {
+            versions: Some(vec![String::new()]),
+            records: Vec::new(),
+            found,
+        };
+        Ok(Listed::Here(listing, entries, None))
+    }
+
     fn list(&mut self, st: &State, unit: &str) -> Result<Listed> {
+        let personal = shape(unit) == Shape::Personal;
+        if personal {
+            self.known = self.book.load()?;
+        }
         let whole = |kind, found: String| {
             let listing = Listing {
                 found: vec![Finding {
@@ -668,7 +741,15 @@ impl Run<'_> {
             Ok(Some(v)) => v,
             Ok(None) => {
                 self.halt_if_gone()?;
-                if !(self.env.wanted)(unit) {
+                if personal {
+                    if !self.known.keys().any(|k| below(k, unit)) {
+                        return Ok(Listed::Gone);
+                    }
+                    // One finding for the tree, none for the files that went with it.
+                    let old = st.bad.iter().filter(|f| f.at.unit == unit);
+                    let old = old.map(|f| Change::File(f.at.clone(), None));
+                    self.pending.extend(old);
+                } else if !(self.env.wanted)(unit) {
                     return Ok(Listed::Gone);
                 }
                 return whole(Kind::Missing, "gone from the drive".into());
@@ -681,6 +762,7 @@ impl Run<'_> {
         match shape(unit) {
             Shape::Repo => return self.list_repo(st, unit),
             Shape::Git => return self.list_git(st, unit),
+            Shape::Personal => return self.list_personal(unit),
             Shape::Versioned => {}
         }
         let mut l = Listing::default();
@@ -784,15 +866,7 @@ impl Run<'_> {
             if let Some(s) = known {
                 return Ok(s.sum.clone());
             }
-            let mut h = Sha256::new();
-            loop {
-                let n = r.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                h.update(&buf[..n]);
-            }
-            let sum = hex(&h.finalize());
+            let sum = hash_all(r, &mut buf)?;
             if let Some(id) = id {
                 r.run.seen.retain(|s| s.id != id);
                 r.run.seen.push(Seen {
@@ -841,6 +915,63 @@ impl Run<'_> {
         }))
     }
 
+    /// Reads one personal file and holds it to its records.
+    fn look_personal(&mut self, at: &Pos) -> Result<Option<Finding>> {
+        let rel = at.path();
+        let mut buf = std::mem::take(&mut self.buf);
+        self.stat = None;
+        let now = self.read(at, |r, _| {
+            let stat = Stat::of(&r.f.metadata()?);
+            r.run.stat = Some(stat);
+            Ok(personal::Record::new(hash_all(r, &mut buf)?, stat))
+        });
+        self.buf = buf;
+        let now = now?;
+        let known = self.known.get(&rel).map_or(&[][..], Vec::as_slice);
+        let kind = match personal::judge(known, &now, self.fat) {
+            Verdict::Good => return Ok(None),
+            Verdict::Keep(keep) => {
+                self.settle.push(Settle {
+                    was: known.to_vec(),
+                    stat: self.stat,
+                    keep,
+                    rel,
+                });
+                return Ok(None);
+            }
+            Verdict::Bad(kind) => kind,
+        };
+        Ok(Some(Finding {
+            at: at.clone(),
+            kind,
+            expect: known.last().map_or_else(String::new, |r| r.sha256.clone()),
+            size: self.stat.map(|s| s.size),
+            found: match now {
+                Ok(r) => r.sha256,
+                Err(_) if kind == Kind::Missing => "no such file".into(),
+                Err(e) => e.to_string(),
+            },
+        }))
+    }
+
+    /// Whether a bad personal file has to be read again: a backup recorded it anew, or
+    /// something is writing it. No backup is halfway through it when this looks.
+    fn overtaken(&mut self, bad: &mut Finding, turn: u32) -> Result<bool> {
+        let rel = bad.at.path();
+        let (records, stat) = self.book.now(&rel)?;
+        let known = self.known.entry(rel).or_default();
+        if *known != records {
+            *known = records;
+            return Ok(true);
+        }
+        if bad.kind == Kind::Unreadable || stat == self.stat {
+            return Ok(false);
+        }
+        // Still being written: whatever is in it is not rot.
+        bad.kind = Kind::Changed;
+        Ok(turn < RELISTS)
+    }
+
     /// Reads one file from the drive and holds it to what makes it good.
     fn look(&mut self, e: &Entry, again: bool) -> Result<Option<Finding>> {
         // What is wrong with it, or why it could not be read.
@@ -865,6 +996,7 @@ impl Run<'_> {
                 Err(err) => Err(err),
             },
             Want::Tips(p) => Ok(self.tips(&e.at, p)?),
+            Want::Personal => return self.look_personal(&e.at),
         };
         let (kind, found) = match res {
             Ok(None) => return Ok(None),
@@ -902,19 +1034,26 @@ impl Run<'_> {
         }
         self.tick(&e.at);
         self.sum.files += 1;
-        let Some(first) = self.look(e, false)? else {
-            return Ok(None);
-        };
-        let Some(second) = self.look(e, true)? else {
-            tracing::warn!(
-                "{} read differently twice (first: {}): suspect the cable, the port or the RAM",
-                e.at.path(),
-                first.found
-            );
-            return Ok(None);
-        };
-        self.halt_if_gone()?;
-        Ok((e.at.version.is_empty() || !self.pruned(&e.at)).then_some(second))
+        let mut turn = 0;
+        loop {
+            let Some(first) = self.look(e, false)? else {
+                return Ok(None);
+            };
+            let Some(mut second) = self.look(e, true)? else {
+                tracing::warn!(
+                    "{} read differently twice (first: {}): suspect the cable, the port or the RAM",
+                    e.at.path(),
+                    first.found
+                );
+                return Ok(None);
+            };
+            self.halt_if_gone()?;
+            if matches!(e.want, Want::Personal) && self.overtaken(&mut second, turn)? {
+                turn += 1;
+                continue;
+            }
+            return Ok((e.at.version.is_empty() || !self.pruned(&e.at)).then_some(second));
+        }
     }
 
     /// Goes through one unit: the findings in `listed`, or the part of the ring that is due.
@@ -1060,6 +1199,10 @@ impl Run<'_> {
 
         let st = self.file.load()?;
         units.extend(st.units.into_keys());
+        // A tree lost before the first run that would have seen it.
+        let recorded = self.book.load()?;
+        let lost = |u: &&str| recorded.keys().any(|k| below(k, u));
+        units.extend(personal::UNITS.into_iter().filter(lost).map(String::from));
         let listed: BTreeSet<Pos> = st.bad.into_iter().map(|f| f.at).collect();
         for unit in units
             .iter()
@@ -1088,6 +1231,13 @@ impl Run<'_> {
     }
 }
 
+fn baseline(n: u64) -> String {
+    format!(
+        "personal archives: baseline recorded for {n} files; what was wrong with them before \
+         this run is not known"
+    )
+}
+
 fn run(env: &Env) -> Result<Summary> {
     let archive = env.paths.archive();
     if !archive.is_dir() {
@@ -1109,6 +1259,12 @@ fn run(env: &Env) -> Result<Summary> {
     }
     let mut run = Run {
         env,
+        book: Book::new(env.paths, env.drive),
+        known: Records::new(),
+        stat: None,
+        settle: Vec::new(),
+        // Unknown is not FAT: a shifted mtime then reads as a change, which nothing repairs.
+        fat: platform::fs_type(&archive).is_ok_and(|t| t == "vfat"),
         archive,
         file,
         round: round.unwrap_or_else(|| Round {
@@ -1129,6 +1285,9 @@ fn run(env: &Env) -> Result<Summary> {
     if let Err(e) = run.go() {
         if e.is::<Halt>() {
             run.flush(true)?;
+            if run.sum.baseline > 0 {
+                (env.say)(&baseline(run.sum.baseline));
+            }
         }
         return Err(e);
     }
@@ -1140,14 +1299,31 @@ fn run(env: &Env) -> Result<Summary> {
     Ok(run.sum)
 }
 
-/// How a damaged part of an in-place tree is replaced, `None` for the other units and for what
-/// no run of the mirror can mend.
+/// How a damaged part of an in-place tree is replaced or a personal finding settled, `None` for
+/// the other units and for what no run of the mirror can mend.
 fn remedy(f: &Finding) -> Option<String> {
+    if shape(&f.at.unit) == Shape::Personal {
+        return match f.kind {
+            Kind::Missing | Kind::Changed => {
+                // A month moved aside is one line, not one for each archive.
+                let dir = f.at.rel.rsplit_once('/').map(|(d, _)| d);
+                let what = dir.map_or_else(|| f.at.path(), |d| format!("{}/{d}", f.at.unit));
+                Some(format!(
+                    "if that was you, settle it with `preserver verify --accept {what}`"
+                ))
+            }
+            Kind::Mismatch => Some(
+                "put back a file with the sha256 it was, from a drive `preserver copy` wrote"
+                    .into(),
+            ),
+            Kind::Unreadable | Kind::Record => None,
+        };
+    }
     let set = f.at.unit.strip_prefix("public/")?.split('/').next()?;
     let run = format!("run `preserver public {set}`");
     let gone = f.kind == Kind::Missing;
     Some(match shape(&f.at.unit) {
-        Shape::Versioned => return None,
+        Shape::Versioned | Shape::Personal => return None,
         _ if gone && f.at.rel.is_empty() => format!("{run} to fetch it again"),
         Shape::Repo if f.at.rel.is_empty() => return None,
         Shape::Repo if gone => format!("{run} to fetch it again"),
@@ -1241,16 +1417,20 @@ fn accept(file: &StateFile, archive: &Path, path: &str) -> Result<String> {
 
 /// `accept` under the lock a run holds. A run goes on from what it knew when it read the state,
 /// and would put back what is settled meanwhile.
-fn accept_between_runs(paths: &Paths, file: &StateFile, path: &str) -> Result<String> {
+fn accept_between_runs(paths: &Paths, drive: &DriveId, path: &str) -> Result<String> {
     let Some(_lock) = status::try_lock(&paths.lock_file("verify"))? else {
         bail!("a verify run is in progress and would undo this; try again when it has ended");
     };
-    accept(file, &paths.archive(), path)
+    let file = StateFile::new(paths, drive);
+    let path = path.trim_end_matches('/');
+    if personal::UNITS.iter().any(|u| path == *u || below(path, u)) {
+        return personal::accept(&Book::new(paths, drive), &file, path);
+    }
+    accept(&file, &paths.archive(), path)
 }
 
-const NOT_CHECKED: &str = "not checked: kit-extra/, and for now the personal archives. The \
-                           indexes of a repo tree (repodata, dists, APKINDEX) are checked by \
-                           every mirror run, not here\n";
+const NOT_CHECKED: &str = "not checked: kit-extra/. The indexes of a repo tree (repodata, dists, \
+                           APKINDEX) are checked by every mirror run, not here\n";
 
 fn findings(bad: &[Finding]) -> String {
     let mut bad: Vec<&Finding> = bad.iter().collect();
@@ -1260,6 +1440,14 @@ fn findings(bad: &[Finding]) -> String {
         let _ = match f.kind {
             Kind::Missing => writeln!(out, "missing     {}", f.at.path()),
             Kind::Unreadable => writeln!(out, "unreadable  {}: {}", f.at.path(), f.found),
+            Kind::Changed => writeln!(
+                out,
+                "changed     {}: changed by something that did not record it\n            \
+                 sha256 {}, was {}",
+                f.at.path(),
+                f.found,
+                f.expect
+            ),
             Kind::Mismatch | Kind::Record if f.expect.is_empty() => {
                 writeln!(out, "damaged     {}: {}", f.at.path(), f.found)
             }
@@ -1328,6 +1516,8 @@ fn wanted(cat: &Catalog, models: bool, unit: &str) -> bool {
         Shape::Versioned => !s.kind().in_place(),
         Shape::Repo => s.kind() == catalog::Kind::Repo && s.name == source,
         Shape::Git => s.kind() == catalog::Kind::Git && s.name == source,
+        // Never asked: its records say what is wanted.
+        Shape::Personal => false,
     };
     cat.sets
         .iter()
@@ -1348,7 +1538,7 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, list: bool, path: Option<&str
     }
     if let Some(path) = path {
         paths.mount(&cfg.primary_uuid)?;
-        println!("{}", accept_between_runs(paths, &file, path)?);
+        println!("{}", accept_between_runs(paths, &cfg.primary_uuid, path)?);
         return Ok(());
     }
     let cat = Catalog::embedded()?;
@@ -1381,6 +1571,9 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, list: bool, path: Option<&str
             "kit: {} files its SHA256SUMS does not list were not checked",
             sum.unlisted
         );
+    }
+    if sum.baseline > 0 {
+        println!("{}", baseline(sum.baseline));
     }
     print!("{}{NOT_CHECKED}", findings(&sum.bad));
     fail_on(&sum.bad)

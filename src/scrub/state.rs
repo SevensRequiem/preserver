@@ -62,6 +62,8 @@ pub(super) enum Kind {
     Mismatch,
     Missing,
     Unreadable,
+    /// A personal archive written since by something that did not record it.
+    Changed,
     /// SHA256SUMS or SET.toml, a repo tree's live.tsv or a git mirror's list of packs or refs
     /// is gone or not what it was.
     Record,
@@ -255,7 +257,7 @@ impl StateFile {
 }
 
 /// Unlike `platform::write_private`, durable: a crash leaves the old file or the new one.
-fn save(path: &Path, data: &[u8]) -> io::Result<()> {
+pub(super) fn save(path: &Path, data: &[u8]) -> io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     platform::private_dir_all(dir)?;
     let tmp = path.with_extension("json.tmp");

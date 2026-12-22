@@ -398,7 +398,7 @@ struct Listed {
 /// files, Spotlight and Trash folders, Explorer's thumbnails and folder settings. They are no
 /// one's files, and no listed name can be one of them: `valid_path` refuses a leading dot, and
 /// a listed name wins over this check.
-fn litter(name: &str) -> bool {
+pub(crate) fn litter(name: &str) -> bool {
     name.starts_with("._")
         || [
             ".DS_Store",

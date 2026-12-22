@@ -309,7 +309,7 @@ fn nothing_is_accepted_while_a_run_would_put_it_back() {
     let mut paths = fx.paths.clone();
     status::job(&mut paths, "verify", |_| {
         fx.run_with(&|| true, &|| {
-            let res = accept_between_runs(&fx.paths, &fx.file(), "public/demo");
+            let res = accept_between_runs(&fx.paths, &fx.drive, "public/demo");
             accepted.borrow_mut().push(res.map_err(|e| e.to_string()));
             false
         })
@@ -1291,6 +1291,392 @@ fn only_enabled_sources_are_wanted_back() {
     assert!(!wanted(&cat, false, "public/none/git/x.git"));
     assert!(!wanted(&cat, false, "public/user-models"));
     assert!(wanted(&cat, true, "public/user-models"));
+}
+
+const BUNDLE: &str = "github-repos-personal/o/r/2026-12-01.bundle.age";
+
+impl Fx {
+    fn book(&self) -> Book {
+        Book::new(&self.paths, &self.drive)
+    }
+
+    fn records(&self, rel: &str) -> Vec<personal::Record> {
+        self.book().load().unwrap().remove(rel).unwrap_or_default()
+    }
+
+    /// Writes an archive to its temporary name.
+    fn staged(&self, rel: &str, data: &[u8]) -> (PathBuf, personal::Record) {
+        let dest = self.path(rel);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let tmp = dest.with_extension("age.tmp");
+        let mut tee = personal::Tee::create(&tmp).unwrap();
+        io::Write::write_all(&mut tee, data).unwrap();
+        (tmp, tee.finish().unwrap())
+    }
+
+    fn publish(&self, rel: &str, data: &[u8]) {
+        let (tmp, record) = self.staged(rel, data);
+        self.book().publish(&tmp, &self.path(rel), record).unwrap();
+    }
+
+    /// What `publish` saves before the rename, which a crash then ends.
+    fn crash(&self, rel: &str, data: &[u8]) -> PathBuf {
+        let (tmp, record) = self.staged(rel, data);
+        let pending = personal::Record {
+            pending: true,
+            ..record
+        };
+        let add = |files: &mut Records| {
+            files.entry(rel.into()).or_default().push(pending);
+            Ok(())
+        };
+        self.book().edit(add).unwrap();
+        tmp
+    }
+
+    fn shift(&self, rel: &str, secs: u64) {
+        let f = File::options().write(true).open(self.path(rel)).unwrap();
+        let mtime = f.metadata().unwrap().modified().unwrap();
+        f.set_modified(mtime + Duration::from_secs(secs)).unwrap();
+    }
+
+    fn accept(&self, path: &str) -> Result<String> {
+        accept_between_runs(&self.paths, &self.drive, path)
+    }
+
+    fn back_up(&self, day: i8) {
+        let repo = crate::personal::github::Repo {
+            name: "o/r".into(),
+            url: format!("file://{}", self.src().display()),
+        };
+        let wrote = crate::personal::github::backup_all(
+            &self.paths,
+            &self.drive,
+            &crate::personal::github::Link::File,
+            &[age::x25519::Identity::generate().to_public()],
+            &[repo],
+            jiff::civil::date(2026, 12, day),
+            &crate::personal::Hooks::NONE,
+        );
+        assert_eq!(wrote.unwrap(), 1);
+    }
+}
+
+/// Through the jobs' own writers.
+#[test]
+fn rot_in_every_personal_archive_is_found_by_the_hash_taken_when_it_was_written() {
+    let fx = Fx::new();
+    std::fs::create_dir(fx.src()).unwrap();
+    git(&fx.src(), &["init", "-q", "-b", "main"]);
+    fx.commit("a", b"a");
+    fx.back_up(1);
+
+    let quoted = |p: PathBuf| toml::Value::String(p.display().to_string());
+    let cfg = format!(
+        "owners = [\"o\"]\nprimary_uuid = \"0123-ABCD\"\n[[local]]\nname = \"docs\"\npath = {}\n",
+        quoted(fx.src())
+    );
+    let recipient = age::x25519::Identity::generate().to_public().to_string();
+    let key = fx.paths.personal.join("recipient.txt");
+    platform::write_private(&key, recipient.as_bytes()).unwrap();
+    let cfg_file = fx.paths.cfg.join("config.toml");
+    platform::write_private(&cfg_file, cfg.as_bytes()).unwrap();
+    let cfg = Config::load(&fx.paths.cfg).unwrap();
+    for _ in 0..2 {
+        crate::personal::local::run(&fx.paths, &fx.drive, &cfg, &crate::personal::Hooks::NONE)
+            .unwrap();
+    }
+
+    let (files, errs) = personal::walk(&fx.paths.archive());
+    assert_eq!(errs, Vec::<String>::new());
+    let names: Vec<&str> = files
+        .iter()
+        .map(|f| f.rsplit('/').next().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["2026-12-01.bundle.age", "D01.tar.zst.age", "L0.tar.zst.age"]
+    );
+    let sum = fx.run();
+    assert_eq!(kinds(&sum.bad), []);
+    assert_eq!((sum.files, sum.baseline), (3, 0), "all were recorded");
+    for rel in &files {
+        let was = sha(&std::fs::read(fx.path(rel)).unwrap());
+        fx.rot(rel);
+        for _ in 0..2 {
+            let bad = fx.run().bad;
+            assert_eq!(kinds(&bad), one(rel, Kind::Mismatch));
+            assert_eq!(bad[0].expect, was);
+        }
+        fx.rot(rel);
+        assert_eq!(fx.found(), [], "{rel}");
+    }
+
+    // A second bundle the same day replaces the first, and so does its record.
+    let morning = fx.records(BUNDLE);
+    fx.commit("b", b"b");
+    fx.back_up(1);
+    let evening = fx.records(BUNDLE);
+    assert_eq!((morning.len(), evening.len()), (1, 1));
+    assert_ne!(morning, evening);
+    assert_eq!(
+        evening[0].sha256,
+        sha(&std::fs::read(fx.path(BUNDLE)).unwrap())
+    );
+    assert_eq!(fx.found(), []);
+}
+
+#[test]
+fn a_crash_while_an_archive_is_published_is_no_finding() {
+    let fx = Fx::new();
+    fx.publish(BUNDLE, b"morning");
+    let settled = fx.records(BUNDLE);
+
+    // Before the rename: the old file is in place.
+    fx.crash(BUNDLE, b"evening");
+    assert_eq!(fx.records(BUNDLE).len(), 2);
+    assert_eq!(fx.found(), []);
+    assert_eq!(fx.records(BUNDLE), settled);
+
+    // After it, before the older record was dropped.
+    std::fs::remove_file(fx.path(BUNDLE).with_extension("age.tmp")).unwrap();
+    let tmp = fx.crash(BUNDLE, b"evening");
+    std::fs::rename(tmp, fx.path(BUNDLE)).unwrap();
+    fx.rot(BUNDLE);
+    let bad = fx.run().bad;
+    assert_eq!(kinds(&bad), one(BUNDLE, Kind::Mismatch));
+    assert_eq!(bad[0].expect, sha(b"evening"), "never the older one");
+    assert_eq!(fx.records(BUNDLE).len(), 2, "a mismatch settles nothing");
+    fx.rot(BUNDLE);
+    assert_eq!(fx.found(), []);
+    let [r] = &fx.records(BUNDLE)[..] else {
+        panic!("one record");
+    };
+    assert_eq!((r.sha256.as_str(), r.pending), (&*sha(b"evening"), false));
+
+    // The first archive of its name: it never was on the drive.
+    let first = "github-repos-personal/o/r/2026-12-02.bundle.age";
+    fx.crash(first, b"next");
+    assert_eq!(fx.found(), []);
+    assert_eq!(fx.records(first), []);
+}
+
+#[test]
+fn a_file_written_without_a_record_is_changed_not_damaged() {
+    let fx = Fx::new();
+    let other = "github-repos-personal/o/r/2026-12-02.bundle.age";
+    fx.publish(BUNDLE, b"a bundle");
+    fx.publish(other, b"another");
+    // As an older binary does after a rollback.
+    std::fs::write(fx.path(BUNDLE), b"a bundle written since").unwrap();
+    for _ in 0..2 {
+        let bad = fx.run().bad;
+        assert_eq!(kinds(&bad), one(BUNDLE, Kind::Changed));
+        assert_eq!(bad[0].expect, sha(b"a bundle"));
+        assert!(findings(&bad).contains("--accept github-repos-personal/o/r`"));
+    }
+    fx.accept(BUNDLE).unwrap();
+    assert_eq!(fx.file().load().unwrap().bad, []);
+    fx.rot(BUNDLE);
+    assert_eq!(fx.found(), one(BUNDLE, Kind::Mismatch));
+    fx.rot(BUNDLE);
+
+    // The same length an hour later is another writer; within 2 s it is rot.
+    fx.rot(other);
+    fx.shift(other, 1);
+    assert_eq!(fx.found(), one(other, Kind::Mismatch));
+    fx.shift(other, 3600);
+    assert_eq!(fx.found(), one(other, Kind::Changed));
+
+    // The recorded bytes put back by hand get their new mtime recorded: rot is rot again.
+    std::fs::write(fx.path(other), b"another").unwrap();
+    fx.shift(other, 7200);
+    assert_eq!(fx.found(), []);
+    fx.rot(other);
+    assert_eq!(fx.found(), one(other, Kind::Mismatch));
+}
+
+#[test]
+fn a_file_something_keeps_writing_ends_as_changed() {
+    let fx = Fx::new();
+    fx.publish(BUNDLE, b"a bundle");
+    fx.rot(BUNDLE);
+    let sum = fx.run_with(&|| true, &|| {
+        fx.shift(BUNDLE, 3);
+        false
+    });
+    assert_eq!(kinds(&sum.unwrap().bad), one(BUNDLE, Kind::Changed));
+}
+
+#[test]
+fn a_personal_file_without_a_record_is_a_baseline() {
+    let fx = Fx::new();
+    let key = "github-repos-personal/identity.age";
+    fx.put(key, b"locked key");
+    fx.put("local-personal/docs/2026-11/L0.tar.zst.age.tmp", b"cut off");
+    fx.put("local-personal/docs/.DS_Store", b"finder");
+    let sum = fx.run();
+    assert_eq!((sum.files, sum.baseline), (1, 1));
+    assert_eq!(kinds(&sum.bad), []);
+    assert_eq!(fx.run().baseline, 0);
+    fx.rot(key);
+    assert_eq!(fx.found(), one(key, Kind::Mismatch));
+
+    // Without its records nothing is judged, and nothing is taken as it is now either.
+    let book = fx.paths.verify.join("0123ABCD/personal.json");
+    std::fs::write(&book, "{\"v\":1,").unwrap();
+    assert!(fx.run_with(&|| true, &|| false).is_err());
+    assert_eq!(std::fs::read(&book).unwrap(), b"{\"v\":1,");
+    let (tmp, record) = fx.staged(BUNDLE, b"new");
+    assert!(fx.book().publish(&tmp, &fx.path(BUNDLE), record).is_err());
+    assert!(!fx.path(BUNDLE).exists());
+}
+
+#[test]
+fn a_month_moved_aside_is_missing_until_it_is_accepted() {
+    let fx = Fx::new();
+    let month = "local-personal/docs/2026-12";
+    let [l0, d1, d2] = ["L0", "D01", "D02"].map(|n| format!("{month}/{n}.tar.zst.age"));
+    for rel in [&l0, &d1, &d2] {
+        fx.publish(rel, rel.as_bytes());
+    }
+    assert_eq!(fx.found(), []);
+    std::fs::remove_file(fx.path(&d1)).unwrap();
+    std::fs::remove_file(fx.path(&d2)).unwrap();
+    fx.rot(&l0);
+    let all = vec![
+        (d1.clone(), Kind::Missing),
+        (d2.clone(), Kind::Missing),
+        (l0.clone(), Kind::Mismatch),
+    ];
+    for _ in 0..2 {
+        let bad = fx.run().bad;
+        assert_eq!(kinds(&bad), all);
+        let text = findings(&bad);
+        assert_eq!(
+            text.matches(&format!("--accept {month}`")).count(),
+            1,
+            "{text}"
+        );
+    }
+
+    // The damaged one is only taken by its own name.
+    let said = fx.accept(&format!("{month}/")).unwrap();
+    assert!(said.contains("1 damaged"), "{said}");
+    assert_eq!(
+        kinds(&fx.file().load().unwrap().bad),
+        one(&l0, Kind::Mismatch)
+    );
+    assert_eq!(fx.found(), one(&l0, Kind::Mismatch));
+    assert!(fx.accept(month).is_err());
+    assert!(
+        fx.accept("local-personal/doc").is_err(),
+        "no part of a name"
+    );
+
+    // Not what was reported any more.
+    fx.shift(&l0, 60);
+    std::fs::write(fx.path(&l0), b"else").unwrap();
+    let e = fx.accept(&l0).unwrap_err().to_string();
+    assert!(e.contains("changed again"), "{e}");
+    assert_eq!(fx.found(), one(&l0, Kind::Changed));
+    fx.accept(&l0).unwrap();
+    assert_eq!(fx.found(), []);
+
+    std::fs::remove_file(fx.path(&l0)).unwrap();
+    assert_eq!(fx.found(), one(&l0, Kind::Missing));
+    fx.publish(&l0, b"back");
+    let e = fx.accept(&l0).unwrap_err().to_string();
+    assert!(e.contains("changed again"), "{e}");
+    assert_eq!(fx.found(), []);
+}
+
+#[test]
+fn a_personal_tree_that_is_gone_is_one_finding() {
+    let fx = Fx::new();
+    fx.publish(BUNDLE, b"a");
+    fx.publish("local-personal/docs/2026-12/L0.tar.zst.age", b"b");
+    let gone = one("github-repos-personal", Kind::Missing);
+    std::fs::remove_dir_all(fx.path("github-repos-personal")).unwrap();
+    assert_eq!(fx.found(), gone, "though no run ever saw it");
+    std::fs::create_dir(fx.path("github-repos-personal")).unwrap();
+    assert_eq!(fx.found(), one(BUNDLE, Kind::Missing));
+    std::fs::remove_dir(fx.path("github-repos-personal")).unwrap();
+    assert_eq!(fx.found(), gone);
+    let e = fx.run_with(&|| false, &|| false).unwrap_err();
+    assert_eq!(e.downcast_ref(), Some(&Halt::NoDrive));
+
+    fx.accept("github-repos-personal").unwrap();
+    assert_eq!(fx.found(), []);
+    let left: Vec<String> = fx.book().load().unwrap().into_keys().collect();
+    assert_eq!(left, ["local-personal/docs/2026-12/L0.tar.zst.age"]);
+}
+
+#[test]
+fn a_bundle_written_while_verify_hashes_the_old_one_is_no_finding() {
+    let big = vec![1; 3 * CHUNK];
+    // At every point `stop` is asked: before the file, between its chunks and in a later one.
+    for (n, first_sight) in (1..12).flat_map(|n| [(n, false), (n, true)]) {
+        let fx = Fx::new();
+        if first_sight {
+            fx.put(BUNDLE, &big);
+        } else {
+            fx.publish(BUNDLE, &big);
+        }
+        let asked = Cell::new(0);
+        let sum = fx
+            .run_with(&|| true, &|| {
+                asked.set(asked.get() + 1);
+                if asked.get() == n {
+                    fx.publish(BUNDLE, b"evening");
+                }
+                false
+            })
+            .unwrap();
+        if asked.get() < n {
+            fx.publish(BUNDLE, b"evening");
+        }
+        assert_eq!(kinds(&sum.bad), [], "{n}");
+        let [r] = &fx.records(BUNDLE)[..] else {
+            panic!("one record");
+        };
+        assert_eq!(r.sha256, sha(b"evening"), "{n}");
+        assert_eq!(fx.found(), [], "{n}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_personal_directory_that_cannot_be_read_does_not_hide_the_rest() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    let l0 = "local-personal/docs/2026-12/L0.tar.zst.age";
+    fx.publish(l0, b"a");
+    fx.publish("local-personal/music/2026-12/L0.tar.zst.age", b"b");
+    fx.rot(l0);
+    let mode = |m| {
+        let dir = fx.path("local-personal/music");
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    mode(0o000);
+    if std::fs::read_dir(fx.path("local-personal/music")).is_ok() {
+        mode(0o755);
+        return; // root reads anything
+    }
+    let found = fx.found();
+    mode(0o755);
+    assert_eq!(
+        found,
+        [
+            ("local-personal".to_string(), Kind::Unreadable),
+            (l0.to_string(), Kind::Mismatch),
+            (
+                "local-personal/music/2026-12/L0.tar.zst.age".to_string(),
+                Kind::Unreadable
+            ),
+        ]
+    );
+    assert_eq!(fx.found(), one(l0, Kind::Mismatch));
 }
 
 #[test]

@@ -1,4 +1,4 @@
-use crate::config::{Config, Transport};
+use crate::config::{Config, DriveId, Transport};
 use crate::crypt;
 use crate::git::credential;
 use crate::git::http::Remote;
@@ -10,11 +10,11 @@ use crate::net::throttle::Throttle;
 use crate::paths::Paths;
 use crate::personal::{Hooks, Stopped};
 use crate::platform;
+use crate::scrub::personal::{Book, Record, Tee};
 use age::x25519;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::collections::HashSet;
-use std::io::BufWriter;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -190,7 +190,7 @@ fn has_bundle(dir: &Path) -> bool {
 }
 
 /// Streams `git bundle create` through age into `tmp`.
-fn write_bundle(mirror: &Path, recipients: &[x25519::Recipient], tmp: &Path) -> Result<()> {
+fn write_bundle(mirror: &Path, recipients: &[x25519::Recipient], tmp: &Path) -> Result<Record> {
     let mut child = git(mirror)
         .args(["bundle", "create", "-q", "-", "--all"])
         .stdout(Stdio::piped())
@@ -198,29 +198,24 @@ fn write_bundle(mirror: &Path, recipients: &[x25519::Recipient], tmp: &Path) -> 
         .context("run git")?;
     let copied = (|| {
         let mut plain = child.stdout.take().context("git stdout")?;
-        let mut sealed =
-            crypt::encrypt(recipients, BufWriter::new(platform::private_file_new(tmp)?))?;
+        let mut sealed = crypt::encrypt(recipients, Tee::create(tmp)?)?;
         std::io::copy(&mut plain, &mut sealed)?;
-        sealed
-            .finish()?
-            .into_inner()
-            .map_err(std::io::IntoInnerError::into_error)?
-            .sync_all()?;
-        anyhow::Ok(())
+        anyhow::Ok(sealed.finish()?.finish()?)
     })();
     // The pipe is closed by now, so git cannot block on it.
     let status = child.wait()?;
-    copied?;
+    let record = copied?;
     if !status.success() {
         bail!("git bundle create: {status}");
     }
-    Ok(())
+    Ok(record)
 }
 
 /// Fetches one repo into its mirror and writes a new encrypted bundle when its refs changed.
 /// Returns whether a bundle was written.
 fn backup_repo(
     paths: &Paths,
+    book: &Book,
     link: &Link,
     recipients: &[x25519::Recipient],
     repo: &Repo,
@@ -268,12 +263,11 @@ fn backup_repo(
     platform::private_dir_all(&dir)?;
     let dest = dir.join(format!("{today}.bundle.age"));
     let tmp = dir.join(format!("{today}.bundle.age.tmp"));
-    if let Err(e) = write_bundle(&mirror, recipients, &tmp).and_then(|()| {
-        std::fs::rename(&tmp, &dest)?;
-        // The state below must not outlive a rename that a power loss could still undo.
-        platform::sync_dir(&dir)?;
-        Ok(())
-    }) {
+    // `publish` syncs the rename: the state below must not outlive one that a power loss could
+    // still undo.
+    if let Err(e) =
+        write_bundle(&mirror, recipients, &tmp).and_then(|r| book.publish(&tmp, &dest, r))
+    {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.context("bundle"));
     }
@@ -300,6 +294,7 @@ impl std::error::Error for RepoFailures {}
 /// stop the rest; a stop does, and it also ends the fetch in progress.
 pub(crate) fn backup_all(
     paths: &Paths,
+    drive: &DriveId,
     link: &Link,
     recipients: &[x25519::Recipient],
     repos: &[Repo],
@@ -309,6 +304,7 @@ pub(crate) fn backup_all(
     // The mirrors are plaintext copies of private repos, and git init makes what it creates 0755.
     platform::private_dir_all(&paths.mirrors)?;
     platform::restrict_dir(&paths.mirrors)?;
+    let book = Book::new(paths, drive);
     let mut bundled = Vec::new();
     let mut failed = Vec::new();
     let mut stopped = false;
@@ -319,7 +315,7 @@ pub(crate) fn backup_all(
         }
         link.ensure(hooks.stop)?;
         (hooks.on_item)(n, repos.len(), &repo.name);
-        match backup_repo(paths, link, recipients, repo, today, hooks.stop) {
+        match backup_repo(paths, &book, link, recipients, repo, today, hooks.stop) {
             Ok(true) => bundled.push(paths.gh_dest().join(&repo.name)),
             Ok(false) => {}
             Err(_) if (hooks.stop)() => {
@@ -407,10 +403,11 @@ fn ssh_program(_runtime: &Path) -> Result<PathBuf> {
     Ok(found.unwrap_or_else(|| PathBuf::from(platform::SSH)))
 }
 
-/// `paths.mnt` is the primary the caller located. `gh repo list` runs before the ssh master,
-/// so a network outage is a failure and not a missing touch.
+/// `paths.mnt` is where the caller located `drive`, the primary. `gh repo list` runs before the
+/// ssh master, so a network outage is a failure and not a missing touch.
 pub(crate) fn run(
     paths: &Paths,
+    drive: &DriveId,
     cfg: &Config,
     transport: Transport,
     session: &[(String, String)],
@@ -448,7 +445,7 @@ pub(crate) fn run(
         },
     };
     let today = jiff::Zoned::now().date();
-    let wrote = backup_all(paths, &link, &recipients, &repos, today, hooks)?;
+    let wrote = backup_all(paths, drive, &link, &recipients, &repos, today, hooks)?;
     platform::notify(
         false,
         "GitHub backup done",
@@ -463,6 +460,10 @@ mod tests {
     use crate::personal::restore::restore_bundle;
     use crate::testutil::{TempDir, git as tgit, paths};
     use jiff::civil::date;
+
+    fn drive() -> DriveId {
+        "0123-ABCD".parse().unwrap()
+    }
 
     #[test]
     fn extra_repos_follow_the_listing_and_duplicates_drop() {
@@ -598,6 +599,7 @@ mod tests {
         let run = |day| {
             backup_all(
                 &p,
+                &drive(),
                 &link,
                 &recipients,
                 &repos,
@@ -685,6 +687,7 @@ mod tests {
         ];
         let err = backup_all(
             &p,
+            &drive(),
             &link,
             &recipients,
             &repos,
@@ -758,6 +761,7 @@ mod tests {
         }];
         let wrote = backup_all(
             &p,
+            &drive(),
             &Link::File,
             &recipients,
             &repos,
@@ -796,6 +800,7 @@ mod tests {
         let started = std::time::Instant::now();
         let err = backup_all(
             &p,
+            &drive(),
             &link,
             &[x25519::Identity::generate().to_public()],
             &repos,
@@ -826,6 +831,7 @@ mod tests {
         assert_eq!(
             backup_all(
                 &p,
+                &drive(),
                 &link,
                 &recipients,
                 &repos,
