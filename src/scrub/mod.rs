@@ -1582,6 +1582,11 @@ fn baselines(sum: &Summary) -> Vec<String> {
     }
     if sum.unsettled > 0 {
         out.push(format!(
+        // On a drive that went away since it began nothing is there, which drops no mark.
+        let marked = self.file.load()?.unread;
+        if !partly && !marked.is_subset(&units) {
+            self.halt_if_gone()?;
+        }
             "personal archives: no baseline yet for {} files, which read differently twice; the \
              next run tries again",
             sum.unsettled

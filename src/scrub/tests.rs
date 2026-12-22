@@ -594,7 +594,7 @@ fn a_drive_that_goes_after_it_was_asked_for_is_no_prune() {
         let here = || {
             let there = archive.exists();
             if there {
-                std::fs::rename(&archive, archive.with_extension("away")).unwrap();
+                unlink_dir(mnt);
             }
             there
         };
@@ -671,6 +671,70 @@ fn a_file_linked_into_two_versions_is_read_once() {
 }
 
 #[test]
+#[cfg(unix)]
+fn link_dir(to: &Path, at: &Path) {
+    std::os::unix::fs::symlink(to, at).unwrap();
+}
+
+#[cfg(unix)]
+fn unlink_dir(at: &Path) {
+    std::fs::remove_file(at).unwrap();
+}
+
+/// A junction: a symlink needs a privilege there.
+#[cfg(windows)]
+fn link_dir(to: &Path, at: &Path) {
+    let out = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([at, to])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[cfg(windows)]
+fn unlink_dir(at: &Path) {
+    std::fs::remove_dir(at).unwrap();
+}
+
+/// A full run that finds nothing on a drive that went away: what it does not see is still unread.
+#[test]
+fn a_drive_that_goes_at_the_start_of_a_run_keeps_what_is_still_unread() {
+    let fx = Fx::new();
+    for unit in ["public/a", "public/b", "public/c"] {
+        fx.version(unit, V1, &[("s/a.bin", b"a")]);
+    }
+    let asked = Cell::new(0);
+    let stop = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 3
+    };
+    let e = fx.run_with(&|| true, &stop).unwrap_err();
+    assert_eq!(e.downcast_ref(), Some(&Halt::Stopped));
+    let unread = || fx.file().load().unwrap().unread;
+    let before = unread();
+    assert!(before.contains("public/c"), "{before:?}");
+
+    // Told that it goes on with the last run, before it looks at the drive.
+    let archive = fx.paths.archive();
+    let e = run(&Env {
+        paths: &fx.paths,
+        drive: &fx.drive,
+        id: BY_HAND,
+        full: true,
+        wanted: &|_| true,
+        here: &|| archive.exists(),
+        stop: &|| false,
+        say: &|_| {
+            let _ = std::fs::rename(&archive, archive.with_extension("away"));
+        },
+        progress: &|_| {},
+    })
+    .unwrap_err();
+    assert_eq!(e.downcast_ref(), Some(&Halt::NoDrive));
+    assert_eq!(unread(), before);
+}
+
 fn a_stopped_run_goes_on_and_comes_round_once() {
     let fx = Fx::new();
     for u in ["public/a", "public/b", "public/c"] {
@@ -685,6 +749,12 @@ fn a_stopped_run_goes_on_and_comes_round_once() {
             Ok(())
         })
         .unwrap();
+        // The run has a file open here. A real unplug does not ask, but Windows renames no
+        // directory above an open file, so the drive is a link that goes.
+        let mnt = &fx.paths.mnt;
+        let disk = mnt.with_file_name("disk");
+        std::fs::rename(mnt, &disk).unwrap();
+        link_dir(&disk, mnt);
 
     let mut files = 0;
     let mut stops = 0;
