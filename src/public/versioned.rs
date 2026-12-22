@@ -8,7 +8,7 @@
 use crate::catalog::{Kind, Resolve, Set, Source};
 use crate::copy::exec::plain_file;
 use crate::gate::Gate;
-use crate::mirror::generation::valid_path;
+use crate::mirror::generation::{put, valid_path};
 use crate::net::download::{Expect, Fetch, part_expect};
 use crate::platform;
 use crate::queue::{Stopped, bad};
@@ -832,6 +832,9 @@ impl Staged {
 /// What a version on its way out is called in `.staging/`; a stage has a hex name.
 pub(crate) const PRUNED: &str = "pruned-";
 
+/// The file in `.staging/` that names the version a prune under way must keep.
+const PRUNE_NOTE: &str = "prune";
+
 /// Deletes the versions of the set in `dir` that are more than `keep`, but never `newest`, the one
 /// just published, even when a clock set back makes it sort below the others. Each is renamed into
 /// `.staging/` first, so a half-deleted version is never visible, and behind the `gate`, or a
@@ -847,7 +850,11 @@ pub(super) fn prune(
     let staging = dir.join(".staging");
     let others = version_dirs(dir).into_iter().filter(|v| v != newest);
     let old: Vec<String> = others.skip(keep.saturating_sub(1)).collect();
+    let note = staging.join(PRUNE_NOTE);
     if !old.is_empty() {
+        if let Err(e) = put(&note, |w| w.write_all(newest.as_bytes())) {
+            tracing::warn!("prune {}: {e:#}", dir.display());
+        }
         let moving = gate.moving(stop);
         match &moving {
             Ok(Some(_)) => {}
@@ -859,6 +866,29 @@ pub(super) fn prune(
                 tracing::warn!("prune {}: {e}", dir.join(v).display());
             }
         }
+    }
+    clear_pruned(dir);
+    // Also when a rename failed: a note left here would outlive the next version published.
+    if let Err(e) = std::fs::remove_file(&note)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!("prune {}: {e}", note.display());
+    }
+    Ok(())
+}
+
+/// Does what is left of a prune that was stopped or killed. Without its note nothing says
+/// which version is the last one published, since a clock set back makes that one sort below the
+/// others, so then only what is already renamed goes.
+pub(super) fn finish_prune(
+    dir: &Path,
+    keep: usize,
+    gate: &Gate,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), Stopped> {
+    let note = read_meta(&dir.join(".staging").join(PRUNE_NOTE)).unwrap_or_default();
+    if let Some(newest) = version_dirs(dir).iter().find(|v| v.as_bytes() == note) {
+        return prune(dir, keep, newest, gate, stop);
     }
     clear_pruned(dir);
     Ok(())

@@ -385,9 +385,7 @@ impl Public<'_> {
         versioned::plain_dirs(&[&root.join("preserver"), &base, &dir, &dir.join(".staging")])?;
         // Before the budget: where files are copies, what a crash or a stop left of a prune takes
         // room that could refuse the set run after run.
-        let newest = versioned::version_dirs(&dir).into_iter().next();
-        let newest = newest.unwrap_or_default();
-        versioned::prune(&dir, set.keep, &newest, &Gate::new(self.paths), stop)?;
+        versioned::finish_prune(&dir, set.keep, &Gate::new(self.paths), stop)?;
         let allowed = match self.budget(set, &dir, root) {
             Ok(n) => n,
             Err(e) => {

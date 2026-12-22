@@ -493,7 +493,44 @@ fn a_publish_waiting_for_a_reader_still_stops() {
         assert_eq!(env.sync(&cat).state, JobState::Done);
         assert_eq!(env.status()["state"].as_str(), Some("unchanged"));
         assert_eq!(version_dirs(&env.set_dir()), both[..1]);
+        assert!(!env.set_dir().join(".staging/prune").exists());
     }
+}
+
+/// The version just published sorts below the old one when the clock was set back.
+#[test]
+fn a_stopped_prune_goes_on_with_the_version_it_was_to_keep() {
+    let env = Env::new();
+    let cat = catalog(1, vec![env.fixed("moving", "d/b.bin")]);
+    env.routes(&[("d/b.bin", &[1; 100])]);
+    assert_eq!(env.sync(&cat).state, JobState::Done);
+    let today = version_dirs(&env.set_dir()).remove(0);
+    let ahead = "2999-01-01".to_string();
+    let dir = |v: &str| env.set_dir().join(v);
+    std::fs::rename(dir(&today), dir(&ahead)).unwrap();
+    env.routes(&[("d/b.bin", &[2; 100])]);
+    std::fs::remove_file(&env.paths.tofu).unwrap();
+    let stuck = Gate::new(&env.paths).enter(&|| false).unwrap();
+    let ask = || halt(&env.store, true);
+    let (job, _) = crate::gate::beside_a_reader(&env.paths, ask, || env.sync(&cat));
+    assert_eq!(job.state, JobState::Paused, "{:?}", job.error);
+    let both = version_dirs(&env.set_dir());
+    assert_eq!((both.len(), &both[0]), (2, &ahead));
+    let new = both[1].clone();
+    drop(stuck);
+
+    // Killed before it could say what to keep: nothing goes.
+    let gate = Gate::new(&env.paths);
+    let note = dir(".staging/prune");
+    let kept = std::fs::read(&note).unwrap();
+    std::fs::remove_file(&note).unwrap();
+    versioned::finish_prune(&env.set_dir(), 1, &gate, &|| false).unwrap();
+    assert_eq!(version_dirs(&env.set_dir()), both);
+
+    std::fs::write(&note, kept).unwrap();
+    versioned::finish_prune(&env.set_dir(), 1, &gate, &|| false).unwrap();
+    assert_eq!(version_dirs(&env.set_dir()), [new]);
+    assert!(!note.exists());
 }
 
 #[test]
