@@ -14,6 +14,7 @@ const SCHEDULES: [(&str, &str); 3] = [
     ("local", "Local folders"),
     ("public", "Public sets"),
 ];
+const VERIFY: &str = "Check a quarter of the archive";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum When {
@@ -87,6 +88,8 @@ pub(super) struct Draft {
     pub reserve: u8,
     pub local: Vec<Folder>,
     pub schedule: [Sched; 3],
+    /// `[verify] every`. A file without it shows the default.
+    pub verify: Sched,
 }
 
 impl Draft {
@@ -134,6 +137,7 @@ impl Draft {
                 Sched::of(c.schedule.local.as_ref()),
                 Sched::of(c.schedule.public.as_ref()),
             ],
+            verify: Sched::of(c.verify.every.as_ref()),
         }
     }
 }
@@ -187,21 +191,17 @@ pub(super) fn edits(old: &Draft, new: &Draft) -> Result<Vec<Edit>, String> {
         match n.when {
             When::Off if o.when != When::Off => out.push(Edit::Unset(Place::Schedule(key))),
             When::Off => {}
-            _ if o != n => {
-                match (n.when, n.text.trim().parse::<Schedule>()) {
-                    (When::Every, Ok(Schedule::Every(_)))
-                    | (When::Daily, Ok(Schedule::Daily(_))) => {}
-                    (When::Every, _) => {
-                        return Err(format!(
-                            "{name}: give the interval as H:MM:SS, like 24:00:00"
-                        ));
-                    }
-                    _ => return Err(format!("{name}: give the time of day as HH:MM, like 01:30")),
-                }
-                out.push(Edit::Set(Place::Schedule(key), s(&n.text)));
-            }
+            _ if o != n => out.push(Edit::Set(Place::Schedule(key), when(name, n)?)),
             _ => {}
         }
+    }
+    if old.verify != new.verify {
+        // Without the line it would run on the default, so off has to be said.
+        let every = match new.verify.when {
+            When::Off => s("off"),
+            _ => when(VERIFY, &new.verify)?,
+        };
+        out.push(Edit::Set(Place::Verify("every"), every));
     }
     let kept: Vec<usize> = new.local.iter().filter_map(|f| f.orig).collect();
     let removed: Vec<usize> = (0..old.local.len())
@@ -240,6 +240,19 @@ pub(super) fn edits(old: &Draft, new: &Draft) -> Result<Vec<Edit>, String> {
         out.push(Edit::AddLocal(t));
     }
     Ok(out)
+}
+
+/// The value of a schedule that is on, if its text is of its radio button's kind.
+fn when(name: &str, n: &Sched) -> Result<Value, String> {
+    match (n.when, n.text.trim().parse::<Schedule>()) {
+        (When::Every, Ok(Schedule::Every(_))) | (When::Daily, Ok(Schedule::Daily(_))) => {
+            Ok(s(&n.text))
+        }
+        (When::Every, _) => Err(format!(
+            "{name}: give the interval as H:MM:SS, like 24:00:00"
+        )),
+        _ => Err(format!("{name}: give the time of day as HH:MM, like 01:30")),
+    }
 }
 
 /// The models list, or nothing when the form still says what the file says. A blank row is
@@ -642,29 +655,35 @@ fn fields(
         ui.end_row();
 
         for (i, (_, name)) in SCHEDULES.iter().enumerate() {
-            let sc = &mut d.schedule[i];
             ui.label(format!("Schedule: {name}"));
-            ui.horizontal(|ui| {
-                let before = sc.when;
-                ui.radio_value(&mut sc.when, When::Off, "off");
-                ui.radio_value(&mut sc.when, When::Every, "every H:MM:SS");
-                ui.radio_value(&mut sc.when, When::Daily, "daily HH:MM");
-                if sc.when != before {
-                    sc.text = match sc.when {
-                        When::Off => String::new(),
-                        When::Every => "24:00:00".into(),
-                        When::Daily => "01:30".into(),
-                    };
-                }
-                if sc.when != When::Off {
-                    ui.add(egui::TextEdit::singleline(&mut sc.text).desired_width(80.0));
-                }
-            });
+            sched_row(ui, &mut d.schedule[i], "24:00:00");
             ui.end_row();
         }
+        ui.label(format!("Schedule: {VERIFY}"));
+        sched_row(ui, &mut d.verify, "168:00:00");
+        ui.end_row();
     });
 
     find
+}
+
+fn sched_row(ui: &mut egui::Ui, sc: &mut Sched, every: &str) {
+    ui.horizontal(|ui| {
+        let before = sc.when;
+        ui.radio_value(&mut sc.when, When::Off, "off");
+        ui.radio_value(&mut sc.when, When::Every, "every H:MM:SS");
+        ui.radio_value(&mut sc.when, When::Daily, "daily HH:MM");
+        if sc.when != before {
+            sc.text = match sc.when {
+                When::Off => String::new(),
+                When::Every => every.into(),
+                When::Daily => "01:30".into(),
+            };
+        }
+        if sc.when != When::Off {
+            ui.add(egui::TextEdit::singleline(&mut sc.text).desired_width(80.0));
+        }
+    });
 }
 
 fn bandwidth_windows(ui: &mut egui::Ui, d: &mut Draft) {
@@ -879,6 +898,33 @@ personal = \"24:00:00\"
             };
             assert!(edits(&old, &new).is_err(), "{when:?} {text}");
         }
+    }
+
+    #[test]
+    fn the_check_has_a_default_and_off_is_written() {
+        let old = Draft::of(&Config::parse(TEXT).unwrap());
+        let sched = |when, text: &str| Sched {
+            when,
+            text: text.into(),
+        };
+        assert_eq!(old.verify, sched(When::Every, "168:00:00"));
+        for want in [
+            sched(When::Off, ""),
+            sched(When::Every, "24:00:00"),
+            sched(When::Daily, "03:00"),
+        ] {
+            let mut new = old.clone();
+            new.verify = want.clone();
+            let text = apply_all(TEXT, &edits(&old, &new).unwrap());
+            let got = Draft::of(&Config::parse(&text).unwrap());
+            assert_eq!(got, new, "{text}");
+            // And back from there.
+            let back = apply_all(&text, &edits(&got, &old).unwrap());
+            assert_eq!(Draft::of(&Config::parse(&back).unwrap()), old);
+        }
+        let mut new = old.clone();
+        new.verify = sched(When::Every, "3:00");
+        assert!(edits(&old, &new).unwrap_err().starts_with(VERIFY));
     }
 
     #[test]

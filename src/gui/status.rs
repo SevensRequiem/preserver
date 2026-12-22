@@ -1,10 +1,12 @@
-//! The Status page (live progress of every job) and the Actions page (one button per command,
-//! the same list and enablement as the tray menu).
+//! The Status page (what the checks of the archive found, live progress of every job) and the
+//! Actions page (one button per command, the same list and enablement as the tray menu).
 
 use super::{App, Done};
 use crate::actions;
 use crate::config::{Transport, save_transport};
 use crate::queue::{JobState, Progress};
+use crate::scrub::{SETTLE, Shown};
+use crate::tray_model::{Command, CommandItem};
 use eframe::egui;
 
 /// How far a job is: bytes when it counts them, else files (repos, folders).
@@ -23,6 +25,27 @@ fn rate(bps: u64) -> Option<String> {
     (bps > 0).then(|| format!("{:.1} MB/s", bps as f64 / 1e6))
 }
 
+/// Every finding. Accepting one stays a command to type: it gives up on a file.
+fn damage(ui: &mut egui::Ui, findings: &[Shown]) {
+    ui.group(|ui| {
+        egui::ScrollArea::vertical()
+            .id_salt("damage")
+            .max_height(260.0)
+            .show(ui, |ui| {
+                for f in findings {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(ui.visuals().error_fg_color, f.what);
+                        ui.monospace(&f.path);
+                    });
+                    if !f.help.is_empty() {
+                        ui.weak(&f.help);
+                    }
+                }
+            });
+        ui.label(SETTLE);
+    });
+}
+
 pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
     let Some(snap) = &app.snap else {
         return;
@@ -33,6 +56,9 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
     if let Some(p) = &m.public_label {
         ui.label(p);
     }
+    if let Some(c) = &m.check_label {
+        ui.label(c);
+    }
     ui.label(&m.daemon_label);
     if let Some(q) = &m.queue_label {
         ui.label(q);
@@ -40,6 +66,26 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
     let pause = m.pause_label.map(|l| (l, !m.queue_paused));
     let items = m.jobs.clone();
     let jobs = snap.inputs.jobs.clone();
+    let check: Vec<CommandItem> = m
+        .commands
+        .iter()
+        .filter(|c| matches!(c.cmd, Command::Verify | Command::Repair))
+        .cloned()
+        .collect();
+    let archive = snap.inputs.archive.clone();
+    ui.horizontal(|ui| {
+        for c in check {
+            let button = egui::Button::new(&c.label);
+            if ui.add_enabled(c.enabled, button).clicked() {
+                app.run_command(c.cmd);
+            }
+        }
+    });
+    if let Some(Ok(o)) = &archive
+        && !o.findings.is_empty()
+    {
+        damage(ui, &o.findings);
+    }
     if let Some((label, pause)) = pause
         && ui.button(label).clicked()
     {

@@ -1721,6 +1721,66 @@ fn a_repair_queues_the_mirror_jobs_of_damaged_trees() {
     all.push(bad(KIT, "README.txt", Kind::Mismatch));
     let both = vec![JobKind::Repair, mirror];
     assert_eq!(repair::jobs(&cat, &all), (both, left.to_vec()));
+
+    // The tray and the GUI offer a repair for exactly what has a job.
+    let fx = Fx::new();
+    let cfg = Config::parse("owners = [\"a\"]\nprimary_uuid = \"0123-ABCD\"\n").unwrap();
+    all.push(bad("public/s", "x/a", Kind::Mismatch));
+    all.push(bad(personal::GITHUB, "o/r.bundle.age", Kind::Changed));
+    for f in &all {
+        let alone = std::slice::from_ref(f);
+        fx.file()
+            .edit(|st| {
+                st.bad = alone.to_vec();
+                Ok(())
+            })
+            .unwrap();
+        let o = overview(&fx.paths, &cfg).unwrap();
+        assert_eq!(o.repairable, !repair::jobs(&cat, alone).0.is_empty());
+        assert_eq!(o.findings.len(), 1);
+        assert_eq!(o.findings[0].path, f.at.path());
+    }
+}
+
+#[test]
+fn the_overview_says_what_was_read_and_what_to_do() {
+    let fx = Fx::new();
+    let cfg = Config::parse("owners = [\"a\"]\nprimary_uuid = \"0123-ABCD\"\n").unwrap();
+    let look = |change: &dyn Fn(&mut State)| {
+        fx.file()
+            .edit(|st| {
+                change(st);
+                Ok(())
+            })
+            .unwrap();
+        overview(&fx.paths, &cfg).unwrap()
+    };
+    let (old, new): (Timestamp, Timestamp) = (
+        "2026-11-01T00:00:00Z".parse().unwrap(),
+        "2026-12-01T00:00:00Z".parse().unwrap(),
+    );
+    assert_eq!(look(&|_| {}).covered, Covered::Never);
+    let part = look(&|st| {
+        st.units.insert("kit".into(), Some(new));
+        st.units.insert("public/s".into(), None);
+    });
+    assert_eq!(part.covered, Covered::Part);
+    let all = look(&|st| {
+        st.units.insert("public/s".into(), Some(old));
+        st.bad.push(Finding {
+            at: at(personal::GITHUB, "", "o/r.bundle.age"),
+            kind: Kind::Changed,
+            expect: "aa".into(),
+            size: None,
+            found: "bb".into(),
+            tried: "no copy".into(),
+        });
+    });
+    assert_eq!(all.covered, Covered::Since(old));
+    let f = &all.findings[0];
+    assert_eq!(f.what, "changed");
+    assert!(f.help.starts_with("not repaired: no copy. "), "{}", f.help);
+    assert!(f.help.contains("preserver verify --accept"), "{}", f.help);
 }
 
 const BUNDLE: &str = "github-repos-personal/o/r/2026-12-01.bundle.age";

@@ -133,7 +133,13 @@ impl App {
         self.stale = true;
         self.spawn(move |paths| {
             let r = actions::run(&paths, &cmd)
-                .map(|()| "done".to_string())
+                .map(|()| match cmd {
+                    // Ending well does not mean that nothing was found.
+                    Command::Verify | Command::Repair => {
+                        "done; the Status page has the findings".to_string()
+                    }
+                    _ => "done".to_string(),
+                })
                 .map_err(|e| format!("{e:#}"));
             Done::Ran(cmd, r)
         });

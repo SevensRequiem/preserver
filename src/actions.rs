@@ -9,8 +9,9 @@ use crate::paths::Paths;
 use crate::queue::{JobKind, JobState, Store, Target};
 use crate::status::{self, Status};
 use crate::tray_model::{Command, Inputs, Job};
-use crate::{platform, public};
+use crate::{platform, public, scrub};
 use anyhow::{Context, Result, ensure};
+use jiff::Timestamp;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -135,6 +136,13 @@ pub(crate) fn enqueue_copy_rule(
     Store::new(paths.queue.clone()).enqueue(&kind, &cfg.primary_uuid, copy::RULE_PRIORITY, tidy)
 }
 
+/// Queues a check of the whole archive, ahead of the weekly quarter.
+pub(crate) fn enqueue_verify(paths: &Paths, cfg: &Config, tidy: bool) -> Result<String> {
+    mount(&cfg.primary_uuid);
+    let kind = JobKind::Verify { full: true };
+    Store::new(paths.queue.clone()).enqueue(&kind, &cfg.primary_uuid, 0, tidy)
+}
+
 #[cfg_attr(
     windows,
     allow(dead_code, reason = "the Windows tray arrives in phase 5")
@@ -210,10 +218,14 @@ pub(crate) fn open_archive() -> Result<()> {
 )]
 pub(crate) fn run(paths: &Paths, cmd: &Command) -> Result<()> {
     if !daemon_live(paths) {
+        let since = Timestamp::now();
         let status = spawn_foreground(&cmd.args())
             .context("start preserver")?
             .wait()?;
-        ensure!(status.success(), "preserver exited with {status}");
+        ensure!(
+            status.success() || status.code() == Some(1) && did_its_work(paths, cmd, since),
+            "preserver exited with {status}"
+        );
         return Ok(());
     }
     let cfg = Config::load(&paths.cfg)?;
@@ -222,8 +234,35 @@ pub(crate) fn run(paths: &Paths, cmd: &Command) -> Result<()> {
         Command::Local => enqueue_personal(paths, &cfg, true, None, false).map(drop)?,
         Command::Public => enqueue_public(paths, &cfg, &[], false).map(drop)?,
         Command::CopyRule(id) => enqueue_copy_rule(paths, &cfg, id, false).map(drop)?,
+        Command::Verify => enqueue_verify(paths, &cfg, false).map(drop)?,
+        Command::Repair => scrub::repair::enqueue(paths, &cfg, false).map(drop)?,
     }
     wake(paths)
+}
+
+/// Whether a check or a repair that exited with 1 got to work since then, or left its job to the
+/// worker that holds the lane. 1 is also its answer while there are findings, and those, a
+/// failed check and a failed job all show by themselves.
+#[cfg_attr(
+    windows,
+    allow(dead_code, reason = "the Windows tray arrives in phase 5")
+)]
+fn did_its_work(paths: &Paths, cmd: &Command, since: Timestamp) -> bool {
+    let (status, mine): (_, fn(&JobKind) -> bool) = match cmd {
+        Command::Verify => ("verify", |k| matches!(k, JobKind::Verify { full: true })),
+        // A repair is a job of the download lane.
+        Command::Repair => ("public", |k| {
+            matches!(k, JobKind::Repair | JobKind::Mirror { .. })
+        }),
+        _ => return false,
+    };
+    let ran = Status::read(&paths.status_file(status)).last_run;
+    ran.is_some_and(|t| t >= since)
+        || Store::new(paths.queue.clone()).jobs().is_ok_and(|jobs| {
+            jobs.iter().any(|j| {
+                mine(&j.kind) && matches!(j.state, JobState::Queued | JobState::Running { .. })
+            })
+        })
 }
 
 /// Everything the tray model needs, read from the status files, locks and queue.
@@ -250,6 +289,10 @@ pub(crate) fn snapshot(
         local: job("local"),
         public: job("public"),
         daemon: job("daemon"),
+        verify: job("verify"),
+        archive: cfg
+            .as_ref()
+            .map(|c| scrub::overview(paths, c).map_err(|e| format!("{e:#}"))),
         jobs: store.jobs().unwrap_or_default(),
         queue_paused: store.control(None).pause,
         starting,
@@ -328,6 +371,74 @@ mod tests {
         let tmp = TempDir::new();
         let i = snapshot(&paths(tmp.path()), Vec::new(), None);
         assert!(i.jobs.is_empty() && i.rules.is_empty() && !i.has_local);
+        assert!(i.archive.is_none(), "no config, so no primary");
+        assert!(i.verify.status.last_run.is_none());
+    }
+
+    #[test]
+    fn an_archive_never_checked_and_a_state_file_that_cannot_be_read() {
+        let tmp = TempDir::new();
+        let paths = paths(tmp.path());
+        std::fs::create_dir_all(&paths.cfg).unwrap();
+        std::fs::write(
+            paths.cfg.join("config.toml"),
+            "owners = [\"a\"]\nprimary_uuid = \"0123-ABCD\"\n",
+        )
+        .unwrap();
+        let archive = || snapshot(&paths, Vec::new(), None).archive.unwrap();
+        let never = archive().unwrap();
+        assert_eq!(never.covered, scrub::Covered::Never);
+        assert!(never.findings.is_empty() && !never.repairable);
+
+        let id: DriveId = "0123-ABCD".parse().unwrap();
+        let dir = paths.verify.join(id.key());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state.json"), "{").unwrap();
+        let e = archive().unwrap_err();
+        assert!(e.contains("state.json"), "{e}");
+    }
+
+    #[test]
+    fn a_check_that_found_damage_did_its_work() {
+        let tmp = TempDir::new();
+        let paths = paths(tmp.path());
+        let since = Timestamp::now();
+        let done = |c: &Command| did_its_work(&paths, c, since);
+        assert!(!done(&Command::Verify) && !done(&Command::Repair));
+
+        let ran = |name: &str, last_run| {
+            Status {
+                last_run: Some(last_run),
+                ..Status::default()
+            }
+            .write(&paths.status_file(name))
+            .unwrap();
+        };
+        std::fs::create_dir_all(paths.status_file("verify").parent().unwrap()).unwrap();
+        ran("verify", since - jiff::SignedDuration::from_secs(1));
+        assert!(!done(&Command::Verify), "an earlier run");
+        ran("verify", Timestamp::now());
+        assert!(done(&Command::Verify) && !done(&Command::Repair));
+        ran("public", Timestamp::now());
+        assert!(done(&Command::Repair));
+        assert!(!done(&Command::Public), "its exit status counts");
+    }
+
+    #[test]
+    fn a_check_queued_behind_another_run_did_not_fail_to_start() {
+        let tmp = TempDir::new();
+        let paths = paths(tmp.path());
+        let store = Store::new(paths.queue.clone());
+        let drive = "0123-ABCD".parse().unwrap();
+        let mut j = store
+            .create(&JobKind::Verify { full: true }, &drive, 0)
+            .unwrap();
+        let since = Timestamp::now();
+        assert!(did_its_work(&paths, &Command::Verify, since));
+        assert!(!did_its_work(&paths, &Command::Repair, since));
+        j.state = JobState::Failed;
+        store.save(&mut j).unwrap();
+        assert!(!did_its_work(&paths, &Command::Verify, since));
     }
 
     #[test]

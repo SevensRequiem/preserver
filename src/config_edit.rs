@@ -12,14 +12,24 @@ use toml::{Table, Value};
     not(any(test, feature = "gui")),
     expect(
         dead_code,
-        reason = "the GUI edits [schedule]; the CLI only sets transport"
+        reason = "the GUI edits [schedule] and [verify]; the CLI only sets transport"
     )
 )]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Place {
     Top(&'static str),
     Schedule(&'static str),
+    Verify(&'static str),
     Local(usize, &'static str),
+}
+
+/// The table of a place that is one key of a named table.
+fn table_of(place: Place) -> Option<&'static str> {
+    match place {
+        Place::Schedule(_) => Some("schedule"),
+        Place::Verify(_) => Some("verify"),
+        Place::Top(_) | Place::Local(..) => None,
+    }
 }
 
 #[cfg_attr(
@@ -50,7 +60,8 @@ fn header(line: &str) -> Option<String> {
     Some(t.chars().filter(|c| !c.is_whitespace()).collect())
 }
 
-/// The line range of a section's body: the top level, `[schedule]` or the i-th `[[local]]`.
+/// The line range of a section's body: the top level, `[schedule]`, `[verify]` or the i-th
+/// `[[local]]`.
 /// The range starts after the header, so an empty body is `h+1..h+1`.
 fn section(lines: &[&str], place: Place) -> Option<(usize, usize)> {
     let headers: Vec<(usize, String)> = lines
@@ -75,13 +86,14 @@ fn section(lines: &[&str], place: Place) -> Option<(usize, usize)> {
     match place {
         Place::Top(_) => Some((0, headers.first().map_or(lines.len(), |(i, _)| *i))),
         Place::Schedule(_) => named("[schedule]", 0),
+        Place::Verify(_) => named("[verify]", 0),
         Place::Local(i, _) => named("[[local]]", i),
     }
 }
 
 fn key_of(place: Place) -> &'static str {
     match place {
-        Place::Top(k) | Place::Schedule(k) | Place::Local(_, k) => k,
+        Place::Top(k) | Place::Schedule(k) | Place::Verify(k) | Place::Local(_, k) => k,
     }
 }
 
@@ -168,18 +180,18 @@ fn expected(mut table: Table, edit: &Edit) -> Result<Table> {
         Edit::Unset(Place::Top(key)) => {
             table.remove(*key);
         }
-        Edit::Set(Place::Schedule(key), value) => {
-            let sched = table
-                .entry("schedule")
-                .or_insert_with(|| Value::Table(Table::new()));
-            sched
+        Edit::Set(place @ (Place::Schedule(key) | Place::Verify(key)), value) => {
+            table
+                .entry(table_of(*place).context(REFUSED)?)
+                .or_insert_with(|| Value::Table(Table::new()))
                 .as_table_mut()
                 .context(REFUSED)?
                 .insert((*key).into(), value.clone());
         }
-        Edit::Unset(Place::Schedule(key)) => {
-            if let Some(sched) = table.get_mut("schedule").and_then(Value::as_table_mut) {
-                sched.remove(*key);
+        Edit::Unset(place @ (Place::Schedule(key) | Place::Verify(key))) => {
+            let named = table_of(*place).and_then(|name| table.get_mut(name));
+            if let Some(named) = named.and_then(Value::as_table_mut) {
+                named.remove(*key);
             }
         }
         Edit::Set(Place::Local(idx, key), value) => {
@@ -227,18 +239,16 @@ pub(crate) fn apply(text: &str, edit: &Edit) -> Result<String> {
     match edit {
         Edit::Set(place, v) => {
             let key = key_of(*place);
-            match section(&view, *place) {
-                Some(range) => match assignment(&view, range, key) {
-                    Some((start, end, tail)) => {
-                        let (lead, _) = view[start].split_once('=').context(REFUSED)?;
-                        lines.splice(start..=end, [format!("{lead}= {v}{tail}")]);
-                    }
-                    None => insert(&mut lines, range, format!("{key} = {v}\n")),
-                },
-                None if matches!(place, Place::Schedule(_)) => {
-                    append(&mut lines, format!("\n[schedule]\n{key} = {v}\n"));
+            if let Some(range) = section(&view, *place) {
+                if let Some((start, end, tail)) = assignment(&view, range, key) {
+                    let (lead, _) = view[start].split_once('=').context(REFUSED)?;
+                    lines.splice(start..=end, [format!("{lead}= {v}{tail}")]);
+                } else {
+                    insert(&mut lines, range, format!("{key} = {v}\n"));
                 }
-                None => bail!("no such local folder"),
+            } else {
+                let name = table_of(*place).context("no such local folder")?;
+                append(&mut lines, format!("\n[{name}]\n{key} = {v}\n"));
             }
         }
         Edit::Unset(place) => {
@@ -433,6 +443,64 @@ path = \"//nas/u/code\"
         assert_eq!(got, format!("{SAMPLE}\n[schedule]\n"));
         let c = Config::parse(&got).unwrap();
         assert!(c.schedule.personal.is_none() && c.schedule.public.is_none());
+    }
+
+    #[test]
+    fn verify_set_changed_and_turned_off() {
+        let every = |v: &str| Edit::Set(Place::Verify("every"), s(v));
+        let table = |text: &str| toml::from_str::<Table>(text).unwrap();
+        let set = |text: &str, v: &str| {
+            let got = apply(text, &every(v)).unwrap();
+            let (mut was, mut now) = (table(text), table(&got));
+            let new = now.remove("verify").unwrap();
+            was.remove("verify");
+            assert_eq!(new["every"], s(v), "{got}");
+            assert_eq!(now, was, "every other table stays");
+            assert_eq!(apply(&got, &every(v)).unwrap(), got, "idempotent");
+            got
+        };
+        // Absent, after the [[local]] blocks.
+        let got = set(SAMPLE, "24:00:00");
+        assert_eq!(got, format!("{SAMPLE}\n[verify]\nevery = \"24:00:00\"\n"));
+
+        // Present with a comment, between other tables.
+        let text = format!(
+            "{SAMPLE}\n[verify] # reads it back\n# weekly\nevery = \"168:00:00\" # slow drive\n\n[schedule]\nlocal = \"01:30\"\n"
+        );
+        assert_eq!(set(&text, "03:00"), text.replace("168:00:00", "03:00"));
+        let off = set(&text, "off");
+        assert_eq!(off, text.replace("168:00:00", "off"));
+        assert!(Config::parse(&off).unwrap().verify.every.is_none());
+
+        // An empty table, and one before the folders.
+        let text = format!(
+            "{}[verify]\n\n{}",
+            &SAMPLE[..SAMPLE.find("# folders").unwrap()],
+            &SAMPLE[SAMPLE.find("# folders").unwrap()..]
+        );
+        let got = set(&text, "off");
+        assert_eq!(
+            got,
+            text.replace("[verify]\n", "[verify]\nevery = \"off\"\n")
+        );
+
+        // Without the line it is the default again.
+        let got = apply(&got, &Edit::Unset(Place::Verify("every"))).unwrap();
+        assert_eq!(got, text);
+        assert!(Config::parse(&got).unwrap().verify.every.is_some());
+
+        let inline = SAMPLE.replacen("owners", "verify = { every = \"off\" }\nowners", 1);
+        for (name, text, edit) in [
+            ("an inline table", inline.as_str(), every("24:00:00")),
+            ("no schedule", SAMPLE, every("weekly")),
+            (
+                "an unknown key",
+                SAMPLE,
+                Edit::Set(Place::Verify("often"), s("24:00:00")),
+            ),
+        ] {
+            assert!(apply(text, &edit).is_err(), "{name}");
+        }
     }
 
     #[test]

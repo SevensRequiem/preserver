@@ -130,6 +130,7 @@ impl ksni::Tray for Tray {
         items.push(MenuItem::Separator);
         items.push(info(&m.last_label));
         items.extend(m.public_label.as_deref().map(info));
+        items.extend(m.check_label.as_deref().map(info));
         items.push(info(&m.daemon_label));
         items.extend(m.queue_label.as_deref().map(info));
         if let Some(label) = m.pause_label {

@@ -1895,6 +1895,11 @@ fn accept_between_runs(paths: &Paths, drive: &DriveId, path: &str) -> Result<Str
 
 const NOT_CHECKED: &str = "not checked: kit-extra/. The indexes of a repo tree (repodata, dists, \
                            APKINDEX) are checked by every mirror run, not here\n";
+/// What a person can do that `--repair` does not.
+pub(crate) const SETTLE: &str = "A version whose SET.toml or SHA256SUMS is damaged cannot be \
+                                 mended: delete it once a newer one is there. A SHA256SUMS you \
+                                 changed yourself, or a set or mirror you removed, is settled \
+                                 with `preserver verify --accept PATH`.";
 
 fn findings(help: &Help, bad: &[Finding]) -> String {
     let mut bad: Vec<&Finding> = bad.iter().collect();
@@ -1933,12 +1938,7 @@ fn findings(help: &Help, bad: &[Finding]) -> String {
             let _ = writeln!(out, "            not repaired: {}", f.tried);
         }
     }
-    if bad.iter().any(|f| {
-        f.mendable()
-            || f.restorable()
-            || f.payload() && (help.wanted)(&f.at.unit)
-            || f.at.unit == KIT
-    }) {
+    if bad.iter().any(|f| repairable(help, f)) {
         out.push_str(
             "`preserver verify --repair` mends the files of the public sets' versions and the \
              kit, from another version, a mounted copy or upstream, puts a personal archive back \
@@ -1947,13 +1947,92 @@ fn findings(help: &Help, bad: &[Finding]) -> String {
         );
     }
     if !bad.is_empty() {
-        out.push_str(
-            "A version whose SET.toml or SHA256SUMS is damaged cannot be mended: delete it once a \
-             newer one is there. A SHA256SUMS you changed yourself, or a set or mirror you \
-             removed, is settled with `preserver verify --accept PATH`.\n",
-        );
+        let _ = writeln!(out, "{SETTLE}");
     }
     out
+}
+
+/// Whether `--repair` has a job for it, as `repair::jobs` sorts them.
+fn repairable(help: &Help, f: &Finding) -> bool {
+    f.mendable() || f.restorable() || f.payload() && (help.wanted)(&f.at.unit) || f.at.unit == KIT
+}
+
+/// How much of the archive has been read back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Covered {
+    Never,
+    /// Some unit was never read to its end.
+    Part,
+    /// All of it since then.
+    Since(Timestamp),
+}
+
+/// A finding in words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(test, feature = "gui")),
+    allow(dead_code, reason = "the tray has room for the paths only")
+)]
+pub(crate) struct Shown {
+    pub path: String,
+    pub what: &'static str,
+    /// Why the last repair did not mend it and what a person can do. Empty when neither is known.
+    pub help: String,
+}
+
+/// What `--list` says, for the tray and the GUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Overview {
+    pub covered: Covered,
+    pub findings: Vec<Shown>,
+    pub repairable: bool,
+}
+
+/// What earlier runs found on the primary. A state file that cannot be read is an error: it says
+/// nothing about the archive.
+pub(crate) fn overview(paths: &Paths, cfg: &Config) -> Result<Overview> {
+    let mut st = StateFile::new(paths, &cfg.primary_uuid).load()?;
+    let oldest = st.units.values().min().copied();
+    let mut out = Overview {
+        covered: match oldest {
+            None => Covered::Never,
+            // An unfinished unit sorts first.
+            Some(None) => Covered::Part,
+            Some(Some(t)) => Covered::Since(t),
+        },
+        findings: Vec::new(),
+        repairable: false,
+    };
+    // Read every second while a job runs: the catalog is only for the words.
+    if st.bad.is_empty() {
+        return Ok(out);
+    }
+    let cat = Catalog::embedded()?;
+    let help = Help {
+        wanted: &|unit| wanted(&cat, !cfg.models.is_empty(), unit),
+        paths,
+    };
+    st.bad.sort_by(|a, b| a.at.cmp(&b.at));
+    out.repairable = st.bad.iter().any(|f| repairable(&help, f));
+    out.findings = st
+        .bad
+        .iter()
+        .map(|f| {
+            let tried = (!f.tried.is_empty()).then(|| format!("not repaired: {}", f.tried));
+            let words: Vec<String> = tried.into_iter().chain(remedy(&help, f)).collect();
+            Shown {
+                path: f.at.path(),
+                what: match f.kind {
+                    Kind::Missing => "missing",
+                    Kind::Unreadable => "unreadable",
+                    Kind::Changed => "changed",
+                    Kind::Mismatch | Kind::Record => "damaged",
+                },
+                help: words.join(". "),
+            }
+        })
+        .collect();
+    Ok(out)
 }
 
 fn listing(help: &Help, st: &State) -> String {
@@ -2041,11 +2120,8 @@ pub(crate) fn cli(
         println!("{}", accept_between_runs(paths, &cfg.primary_uuid, path)?);
         return Ok(());
     }
-    let store = Store::new(paths.queue.clone());
     let queued = actions::handoff(paths, "verify-queue", foreground, |tidy| {
-        actions::mount(&cfg.primary_uuid);
-        let kind = JobKind::Verify { full: true };
-        Ok(vec![store.enqueue(&kind, &cfg.primary_uuid, 0, tidy)?])
+        Ok(vec![actions::enqueue_verify(paths, cfg, tidy)?])
     })?;
     let Some((_lock, ids)) = queued else {
         return handed_over(foreground);

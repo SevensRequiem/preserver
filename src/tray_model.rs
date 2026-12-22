@@ -2,6 +2,7 @@
 
 use crate::config::Transport;
 use crate::queue::{self, BlockReason, JobKind, JobState, Lane};
+use crate::scrub::{Covered, Overview};
 use crate::status::Status;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -29,6 +30,10 @@ pub(crate) struct Inputs {
     pub local: Job,
     pub public: Job,
     pub daemon: Job,
+    /// Times and failures of the archive's checks; what they found is in `archive`.
+    pub verify: Job,
+    /// `None` when config.toml does not load: nothing says which drive is the primary.
+    pub archive: Option<Result<Overview, String>>,
     /// Every job in the queue, read-only.
     pub jobs: Vec<queue::Job>,
     /// `all.ctl` pauses the whole queue.
@@ -55,6 +60,10 @@ pub(crate) enum Command {
     Local,
     Public,
     CopyRule(String),
+    /// Reads the whole archive back.
+    Verify,
+    /// Mends what the checks found.
+    Repair,
 }
 
 impl Command {
@@ -64,6 +73,8 @@ impl Command {
             Self::Local => &["personal", "--local-only", "--foreground"],
             Self::Public => &["public", "--foreground"],
             Self::CopyRule(id) => &["copy", "--rule", id, "--foreground"],
+            Self::Verify => &["verify", "--foreground"],
+            Self::Repair => &["verify", "--repair", "--foreground"],
         };
         args.iter().map(|a| (*a).to_string()).collect()
     }
@@ -110,6 +121,8 @@ pub(crate) struct Model {
     pub last_label: String,
     /// Absent until the public sync has run once.
     pub public_label: Option<String>,
+    /// Absent while config.toml does not load.
+    pub check_label: Option<String>,
     /// The last good GitHub backup is 4 or more days old, or there is none.
     pub overdue: bool,
     pub transport: Option<Transport>,
@@ -186,6 +199,62 @@ fn public_label(job: &Job, tz: &TimeZone) -> Option<String> {
         "Public: ok {}",
         stamp(s.last_ok.unwrap_or(last_run), tz)
     ))
+}
+
+fn damaged(n: usize) -> String {
+    format!("{n} damaged {}", if n == 1 { "file" } else { "files" })
+}
+
+/// When the archive was last read back, by a full run or a weekly quarter, what is wrong with it
+/// now, and how much of it that covers.
+fn check_label(i: &Inputs) -> Option<String> {
+    let Ok(o) = i.archive.as_ref()? else {
+        return Some("Last check: its findings cannot be read".into());
+    };
+    let s = &i.verify.status;
+    let found = o.findings.len();
+    if found == 0 && s.error.is_empty() && o.covered == Covered::Never {
+        return Some("Last check: never".into());
+    }
+    let mut parts = vec![match (s.error.is_empty(), s.last_run, s.last_ok) {
+        (false, Some(t), _) => format!("Last check: failed {}", stamp(t, &i.tz)),
+        (false, None, _) => "Last check: failed".into(),
+        (true, _, Some(t)) => format!("Last check: {}", stamp(t, &i.tz)),
+        (true, _, None) => "Last check: not finished".into(),
+    }];
+    if found > 0 {
+        parts.push(damaged(found));
+    } else if s.error.is_empty() {
+        parts.push("no damage found".into());
+    }
+    parts.push(match o.covered {
+        Covered::Since(t) => format!(
+            "all read since {}",
+            t.to_zoned(i.tz.clone()).strftime("%b %-d")
+        ),
+        Covered::Part | Covered::Never => "not all read yet".into(),
+    });
+    Some(parts.join(", "))
+}
+
+/// What is wrong with the archive as far as the host knows, whatever the last run's status says.
+fn damage(i: &Inputs) -> Option<String> {
+    match i.archive.as_ref()? {
+        Err(e) => Some(format!("The archive's findings cannot be read: {e}")),
+        Ok(o) if o.findings.is_empty() => None,
+        Ok(o) => {
+            let n = o.findings.len();
+            let mut names: Vec<_> = o.findings.iter().take(3).map(|f| f.path.clone()).collect();
+            if n > names.len() {
+                names.push(format!("{} more", n - names.len()));
+            }
+            Some(format!(
+                "The archive has {}: {}",
+                damaged(n),
+                names.join(", ")
+            ))
+        }
+    }
 }
 
 fn stamp(t: jiff::Timestamp, tz: &TimeZone) -> String {
@@ -410,6 +479,19 @@ fn commands(i: &Inputs) -> Vec<CommandItem> {
                     && matches!(&j.kind, JobKind::Copy { rule: Some(r), .. } if r == id)
             }),
     }));
+    let repairable = matches!(&i.archive, Some(Ok(o)) if o.repairable);
+    out.push(CommandItem {
+        cmd: Command::Verify,
+        label: "Check the archive now".into(),
+        enabled: !starts(&Command::Verify)
+            && !i.verify.running()
+            && !running(|j| matches!(j.kind, JobKind::Verify { .. })),
+    });
+    out.push(CommandItem {
+        cmd: Command::Repair,
+        label: "Repair damaged files now".into(),
+        enabled: repairable && !starts(&Command::Repair) && !running(|j| j.kind == JobKind::Repair),
+    });
     out
 }
 
@@ -507,16 +589,21 @@ pub(crate) fn model(i: &Inputs) -> Model {
             target.name(),
             j.error.as_deref().unwrap_or("failed")
         ))
+    } else if !i.verify.status.error.is_empty() {
+        Some(format!("check of the archive: {}", i.verify.status.error))
     } else {
         i.start_failure.clone()
     };
+    let damage = damage(i);
     let personal_start = [Command::Personal, Command::Local]
         .iter()
         .any(|c| i.starting.contains(c));
     let (state, tooltip) = if personal_start || i.github.running() || i.local.running() {
         (State::Running, "Backing up…".to_string())
-    } else if let Some(failure) = failure {
-        (State::Failed, format!("Last run failed: {failure}"))
+    } else if failure.is_some() || damage.is_some() {
+        let failure = failure.map(|f| format!("Last run failed: {f}"));
+        let both: Vec<String> = failure.into_iter().chain(damage).collect();
+        (State::Failed, both.join(". "))
     } else if overdue {
         (State::Stale, last_label.clone())
     } else {
@@ -528,6 +615,7 @@ pub(crate) fn model(i: &Inputs) -> Model {
         tooltip,
         last_label,
         public_label: public_label(&i.public, &i.tz),
+        check_label: check_label(i),
         overdue,
         transport: i.transport,
         daemon_label: daemon_label(&i.daemon, &i.tz),
@@ -574,6 +662,8 @@ mod tests {
             local: Job::default(),
             public: Job::default(),
             daemon: Job::default(),
+            verify: Job::default(),
+            archive: None,
             jobs: Vec::new(),
             queue_paused: false,
             starting: Vec::new(),
@@ -730,22 +820,207 @@ mod tests {
             let on: Vec<bool> = m.commands.iter().map(|c| c.enabled).collect();
             (on, m.state == State::Running)
         };
-        assert_eq!(enabled(vec![]), (vec![true; 4], false));
+        // Personal, local, public, the rule, check, repair.
+        let all = vec![true, true, true, true, true, false];
+        assert_eq!(enabled(vec![]), (all.clone(), false));
         assert_eq!(
             enabled(vec![Command::Public]),
-            (vec![true, true, false, true], false)
+            (vec![true, true, false, true, true, false], false)
         );
         assert_eq!(
             enabled(vec![rule.clone()]),
-            (vec![true, true, true, false], false)
+            (vec![true, true, true, false, true, false], false)
         );
         assert_eq!(
             enabled(vec![Command::Local]),
-            (vec![true, false, true, true], true)
+            (vec![true, false, true, true, true, false], true)
         );
         assert_eq!(
             enabled(vec![Command::Personal, rule]),
-            (vec![false, false, true, false], true)
+            (vec![false, false, true, false, true, false], true)
+        );
+        assert_eq!(
+            enabled(vec![Command::Verify]),
+            (vec![true, true, true, true, false, false], false)
+        );
+    }
+
+    fn found(i: &mut Inputs, paths: &[&str], repairable: bool, covered: Covered) {
+        let findings = paths.iter().map(|p| crate::scrub::Shown {
+            path: (*p).into(),
+            what: "damaged",
+            help: String::new(),
+        });
+        i.archive = Some(Ok(Overview {
+            covered,
+            findings: findings.collect(),
+            repairable,
+        }));
+    }
+
+    fn is_on(m: &Model, cmd: &Command) -> bool {
+        m.commands.iter().find(|c| c.cmd == *cmd).unwrap().enabled
+    }
+
+    #[test]
+    fn findings_decide_the_icon_and_the_repair() {
+        let fresh = "2026-11-13T00:00:00Z";
+        let mut i = inputs(ok_at(fresh));
+        i.verify = ok_at("2026-11-12T03:10:00Z");
+        let since = Covered::Since("2026-10-20T00:00:00Z".parse().unwrap());
+        found(&mut i, &["public/s/a", "kit/b"], true, since);
+        let m = model(&i);
+        assert_eq!(m.state, State::Failed, "though the last run ended well");
+        assert_eq!(
+            m.tooltip,
+            "The archive has 2 damaged files: public/s/a, kit/b"
+        );
+        assert_eq!(
+            m.check_label.as_deref(),
+            Some("Last check: Nov 12 03:10, 2 damaged files, all read since Oct 20")
+        );
+        assert!(is_on(&m, &Command::Repair));
+
+        found(&mut i, &["a", "b", "c", "d", "e"], false, since);
+        let m = model(&i);
+        assert_eq!(m.state, State::Failed);
+        assert!(m.tooltip.ends_with("5 damaged files: a, b, c, 2 more"));
+        assert!(!is_on(&m, &Command::Repair), "nothing it can mend");
+
+        // A failed backup and damage are both said.
+        i.github.status.error = "gh down".into();
+        found(&mut i, &["a"], true, since);
+        assert_eq!(
+            model(&i).tooltip,
+            "Last run failed: gh down. The archive has 1 damaged file: a"
+        );
+        i.github = ok_at(fresh);
+
+        // Mended.
+        found(&mut i, &[], false, since);
+        let m = model(&i);
+        assert_eq!(m.state, State::Ok);
+        assert!(!is_on(&m, &Command::Repair));
+        assert_eq!(
+            m.check_label.as_deref(),
+            Some("Last check: Nov 12 03:10, no damage found, all read since Oct 20")
+        );
+    }
+
+    #[test]
+    fn a_check_that_failed_or_never_ran_does_not_pass_for_clean() {
+        let mut i = inputs(ok_at("2026-11-13T00:00:00Z"));
+        assert_eq!(model(&i).check_label, None, "no config");
+        found(&mut i, &[], false, Covered::Never);
+        let m = model(&i);
+        assert_eq!(m.check_label.as_deref(), Some("Last check: never"));
+        assert_eq!(m.state, State::Ok);
+
+        found(&mut i, &["a"], true, Covered::Part);
+        assert_eq!(
+            model(&i).check_label.as_deref(),
+            Some("Last check: not finished, 1 damaged file, not all read yet")
+        );
+
+        i.verify = job(
+            r#"{"last_ok":"2026-11-01T00:00:00Z","last_run":"2026-11-12T03:00:00Z","error":"the drive is failing"}"#,
+            false,
+        );
+        found(&mut i, &[], false, Covered::Part);
+        let m = model(&i);
+        assert_eq!(m.state, State::Failed);
+        assert_eq!(
+            m.tooltip,
+            "Last run failed: check of the archive: the drive is failing"
+        );
+        assert_eq!(
+            m.check_label.as_deref(),
+            Some("Last check: failed Nov 12 03:00, not all read yet")
+        );
+
+        i.verify = ok_at("2026-11-12T03:00:00Z");
+        i.archive = Some(Err("state.json: bad".into()));
+        let m = model(&i);
+        assert_eq!(m.state, State::Failed);
+        assert!(m.tooltip.contains("state.json: bad"), "{}", m.tooltip);
+        assert_eq!(
+            m.check_label.as_deref(),
+            Some("Last check: its findings cannot be read")
+        );
+        assert!(!is_on(&m, &Command::Repair));
+    }
+
+    #[test]
+    fn a_check_and_a_repair_grey_out_while_they_run() {
+        let running = r#"{"running":{"pid":7}}"#;
+        let both = |i: &Inputs| {
+            let m = model(i);
+            (is_on(&m, &Command::Verify), is_on(&m, &Command::Repair))
+        };
+        let mut i = inputs(Job::default());
+        found(&mut i, &["a"], true, Covered::Part);
+        assert_eq!(both(&i), (true, true));
+        i.starting = vec![Command::Repair];
+        assert_eq!(both(&i), (true, false));
+        i.starting = vec![Command::Verify];
+        assert_eq!(both(&i), (false, true));
+        i.starting.clear();
+        for (kind, want) in [
+            (r#"{"verify":{"full":false}}"#, (false, true)),
+            (r#"{"verify":{"full":true}}"#, (false, true)),
+            (r#""repair""#, (true, false)),
+        ] {
+            i.jobs = vec![kind_job(kind, running, "{}")];
+            assert_eq!(both(&i), want, "{kind}");
+            i.jobs = vec![kind_job(kind, r#""queued""#, "{}")];
+            assert_eq!(both(&i), (true, true), "{kind} waits");
+        }
+        i.jobs.clear();
+        i.verify = job(r#"{"running":true}"#, true);
+        assert_eq!(both(&i), (false, true), "a run on a terminal");
+    }
+
+    #[test]
+    fn check_and_repair_jobs_have_lines_and_nest() {
+        let running = r#"{"running":{"pid":7}}"#;
+        let half = r#"{"bytes_done":1000000000,"bytes_total":2000000000}"#;
+        let (full, part) = (
+            r#"{"verify":{"full":true}}"#,
+            r#"{"verify":{"full":false}}"#,
+        );
+        for (kind, want) in [
+            (full, "Check the archive: 50% (1.00/2.00 GB)"),
+            (part, "Check part of the archive: 50% (1.00/2.00 GB)"),
+            (r#""repair""#, "Repair the archive: 50% (1.00/2.00 GB)"),
+        ] {
+            assert_eq!(job_label(&kind_job(kind, running, half)), want);
+        }
+        let mut i = inputs(Job::default());
+        i.jobs = vec![
+            kind_job(part, running, "{}"),
+            kind_job(full, r#""failed""#, "{}"),
+            kind_job(r#""repair""#, r#""failed""#, "{}"),
+        ];
+        let shown = |i: &Inputs| {
+            let lay = tray_layout(&model(i));
+            let labels: Vec<String> = lay.shown.into_iter().map(|j| j.label).collect();
+            (labels, lay.groups.len())
+        };
+        assert_eq!(
+            shown(&i),
+            (
+                vec![
+                    "Repair the archive: failed".into(),
+                    "Check part of the archive: running".into(),
+                    "Check the archive: failed".into(),
+                ],
+                0
+            )
+        );
+        i.jobs.push(queued(r#""failed""#));
+        assert_eq!(
+            shown(&i),
+            (vec!["Check part of the archive: running".into()], 1)
         );
     }
 
@@ -1141,7 +1416,9 @@ mod tests {
                 ("Back up personal now", true),
                 ("Back up local folders now", false),
                 ("Mirror public sets now", true),
-                ("Copy now: stick", true)
+                ("Copy now: stick", true),
+                ("Check the archive now", true),
+                ("Repair damaged files now", false)
             ]
         );
         assert_eq!(m.commands[3].cmd, Command::CopyRule("abc123abc123".into()));
@@ -1157,15 +1434,15 @@ mod tests {
             ),
         ];
         let en: Vec<_> = model(&i).commands.iter().map(|c| c.enabled).collect();
-        assert_eq!(en, [false, true, false, false]);
+        assert_eq!(en, [false, true, false, false, true, false]);
         i.jobs = vec![kind_job(r#""local""#, running, "{}")];
         let en: Vec<_> = model(&i).commands.iter().map(|c| c.enabled).collect();
-        assert_eq!(en, [true, false, true, true]);
+        assert_eq!(en, [true, false, true, true, true, false]);
         // The kit is public work: it greys the public entry, nothing else.
         i.jobs = vec![kind_job(r#""kit""#, running, "{}")];
         let m = model(&i);
         let en: Vec<_> = m.commands.iter().map(|c| c.enabled).collect();
-        assert_eq!(en, [true, true, false, true]);
+        assert_eq!(en, [true, true, false, true, true, false]);
         assert_eq!(m.jobs[0].label, "Recovery kit: running");
     }
 
@@ -1184,7 +1461,7 @@ mod tests {
         ];
         let lay = tray_layout(&model(&i));
         assert_eq!(lay.copy, []);
-        assert_eq!(lay.actions.len(), 5);
+        assert_eq!(lay.actions.len(), 7);
         assert_eq!(lay.groups, []);
         assert_eq!(
             lay.shown
@@ -1220,7 +1497,9 @@ mod tests {
             [
                 "Back up personal now",
                 "Back up local folders now",
-                "Mirror public sets now"
+                "Mirror public sets now",
+                "Check the archive now",
+                "Repair damaged files now"
             ]
         );
         assert_eq!(
@@ -1262,6 +1541,11 @@ mod tests {
         assert_eq!(
             Command::CopyRule("abc".into()).args(),
             ["copy", "--rule", "abc", "--foreground"]
+        );
+        assert_eq!(Command::Verify.args(), ["verify", "--foreground"]);
+        assert_eq!(
+            Command::Repair.args(),
+            ["verify", "--repair", "--foreground"]
         );
         // Windows executables carry `.exe`, the GUI's included.
         let (exe, gui) = if cfg!(windows) {

@@ -669,6 +669,21 @@ pub(super) fn jobs(cat: &Catalog, bad: &[Finding]) -> (Vec<JobKind>, Vec<Finding
     (jobs.into_iter().chain(mirrors).collect(), rest)
 }
 
+/// Mounts the primary and the copies and queues the jobs that mend what is found now.
+pub(crate) fn enqueue(paths: &Paths, cfg: &Config, tidy: bool) -> Result<Vec<String>> {
+    let bad = StateFile::new(paths, &cfg.primary_uuid).load()?.bad;
+    let (jobs, _) = jobs(&Catalog::embedded()?, &bad);
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    actions::mount(&cfg.primary_uuid);
+    actions::mount_copies(paths);
+    let store = Store::new(paths.queue.clone());
+    jobs.iter()
+        .map(|kind| store.enqueue(kind, &cfg.primary_uuid, 0, tidy))
+        .collect()
+}
+
 /// `preserver verify --repair`: queues the jobs that mend what is found for the daemon or runs
 /// them here. What they cannot mend is printed with what a person can do.
 pub(crate) fn cli(paths: &mut Paths, cfg: &Config, foreground: bool) -> Result<()> {
@@ -689,13 +704,7 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, foreground: bool) -> Result<(
         return fail_on(&bad);
     }
     let store = Store::new(paths.queue.clone());
-    let queued = actions::handoff(paths, "queue", foreground, |tidy| {
-        actions::mount(&cfg.primary_uuid);
-        actions::mount_copies(paths);
-        jobs.iter()
-            .map(|kind| store.enqueue(kind, &cfg.primary_uuid, 0, tidy))
-            .collect()
-    })?;
+    let queued = actions::handoff(paths, "queue", foreground, |tidy| enqueue(paths, cfg, tidy))?;
     let Some((_lock, ids)) = queued else {
         return handed_over(foreground);
     };
