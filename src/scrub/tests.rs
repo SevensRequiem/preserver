@@ -1025,6 +1025,104 @@ fn a_git_mirror_run_meanwhile_is_no_finding() {
     assert!(fx.found().contains(&(pack, Kind::Missing)));
 }
 
+#[test]
+fn a_git_mirror_that_lost_all_its_refs_is_a_finding() {
+    let fx = Fx::new();
+    fx.git_mirror();
+    let refs = format!("{GIT}/packed-refs");
+    let header = {
+        let text = std::fs::read_to_string(fx.path(&refs)).unwrap();
+        assert!(text.starts_with('#'), "{text}");
+        text.lines().next().unwrap().to_owned() + "\n"
+    };
+    // Known or not, with the list of packs or without it.
+    for known in [false, true] {
+        for listed in [true, false] {
+            let fx = Fx::new();
+            fx.git_mirror();
+            if known {
+                assert_eq!(fx.found(), []);
+            }
+            if !listed {
+                std::fs::remove_file(fx.path(GIT).join("preserver-checked")).unwrap();
+            }
+            for left in ["", &header] {
+                std::fs::write(fx.path(&refs), left).unwrap();
+                assert_eq!(fx.found(), one(&refs, Kind::Record), "{known} {listed}");
+            }
+            std::fs::remove_file(fx.path(&refs)).unwrap();
+            assert_eq!(fx.found(), one(&refs, Kind::Record), "{known} {listed}");
+            // The next mirror run mends it.
+            fx.mirror();
+            assert_eq!(fx.found(), [], "{known} {listed}");
+        }
+    }
+}
+
+#[test]
+fn a_git_mirror_being_fetched_again_is_no_finding() {
+    let fx = Fx::new();
+    let pack = fx.git_mirror();
+    assert_eq!(fx.found(), []);
+    let dir = fx.path(GIT);
+    let checked = |fx: &Fx| fx.file().load().unwrap().units[GIT];
+    let before = checked(&fx);
+    // A mirror run that ends when it reports `at`.
+    let until = |at: &str| {
+        let stop = AtomicBool::new(false);
+        let url = fx.src().display().to_string();
+        let phase = |p: &str| {
+            if p.starts_with(at) {
+                stop.store(true, Ordering::Relaxed);
+            }
+        };
+        update(&dir, &url, Via::File, Trust::Drive, &stop, &phase).unwrap_err();
+    };
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    assert_eq!(fx.found(), [], "the first directory made");
+    until("fetching");
+    assert!(dir.join("config").is_file());
+    assert_eq!(fx.found(), [], "nothing fetched");
+    until("checking pack");
+    let refs = std::fs::read_to_string(dir.join("packed-refs")).unwrap();
+    assert!(refs.contains("refs/staged/heads/main"), "{refs}");
+    assert_eq!(fx.found(), [], "fetched");
+
+    // Between the pack and the staged refs, where gix holds a .keep.
+    std::fs::remove_file(dir.join("packed-refs")).unwrap();
+    let keep = fx.path(&pack).with_extension("keep");
+    std::fs::write(&keep, "").unwrap();
+    assert_eq!(fx.found(), [], "no staged refs yet");
+    std::fs::remove_file(&keep).unwrap();
+    assert_eq!(checked(&fx), before, "none of these is a check");
+
+    // Checked, and about to be published.
+    std::fs::write(dir.join("packed-refs"), &refs).unwrap();
+    let name = pack.rsplit('/').next().unwrap();
+    std::fs::write(dir.join("preserver-checked"), format!("{name}\n")).unwrap();
+    assert_eq!(fx.found(), [], "listed, not published");
+    fx.mirror();
+    assert_eq!(fx.found(), []);
+}
+
+#[test]
+fn a_damaged_git_mirror_being_fetched_again_is_only_missing() {
+    let fx = Fx::new();
+    let pack = fx.git_mirror();
+    fx.flip(&pack, 20);
+    assert_eq!(fx.found(), one(&pack, Kind::Mismatch));
+    std::fs::remove_dir_all(fx.path(GIT)).unwrap();
+    std::fs::create_dir(fx.path(GIT)).unwrap();
+    let bad = fx.run().bad;
+    assert_eq!(kinds(&bad), one(GIT, Kind::Missing));
+    let shown = findings(&bad);
+    assert!(!shown.contains("aside"), "{shown}");
+    fx.mirror();
+    assert_eq!(fx.found(), []);
+}
+
 /// Verify runs against mirror runs that fetch, list and publish the whole time.
 #[test]
 fn verify_beside_git_mirror_runs_never_reports_them() {

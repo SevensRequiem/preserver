@@ -601,6 +601,11 @@ pub(crate) struct Damaged {
 /// nothing. The refs are read before the list of packs: a run lists a pack before a ref names
 /// what is in it, so the packs listed here hold every tip. Reads into memory only: gix maps
 /// `packed-refs`, and a bad sector under a map is a SIGBUS.
+///
+/// No branch or tag beside a finished pack is damage, unless a run is on its way to publish:
+/// gix puts a `.keep` next to a new pack before the pack itself and removes it only once the
+/// staged refs are in `packed-refs`, and those stay until the branches and tags replace them.
+/// A caller that is told of damage reads once more, since a run may move on between two reads.
 pub(crate) fn published(dir: &Path) -> Result<Option<Published>, Damaged> {
     let damaged = |rel: &str, what: String| Damaged {
         rel: rel.to_owned(),
@@ -644,6 +649,7 @@ pub(crate) fn published(dir: &Path) -> Result<Option<Published>, Damaged> {
             }
         }
     }
+    let mut staged = false;
     if let Some(text) = read("packed-refs")? {
         let bad = |e: gix::Error| damaged("packed-refs", e.to_string());
         for r in gix::refs::packed::Iter::new(&text, HASH).map_err(bad)? {
@@ -652,15 +658,36 @@ pub(crate) fn published(dir: &Path) -> Result<Option<Published>, Damaged> {
             if name.starts_with(b"refs/heads/") || name.starts_with(b"refs/tags/") {
                 tips.entry(r.target()).or_insert_with(|| name.to_string());
             }
+            staged |= name.starts_with(STAGED);
         }
     }
+    let no_refs = || damaged("packed-refs", "no branch or tag is left".into());
     let Some(listed) = read(CHECKED)? else {
-        return if tips.is_empty() {
-            Ok(None)
+        if !tips.is_empty() {
+            return Err(damaged(CHECKED, "no such file".into()));
+        }
+        let names = match packs(dir) {
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                Vec::new()
+            }
+            r => r.map_err(|e| damaged("objects/pack", format!("{e:#}")))?,
+        };
+        let finished = |n: &String| {
+            let keep = dir.join("objects/pack").join(n).with_extension("keep");
+            std::fs::symlink_metadata(keep).is_err()
+        };
+        return if !staged && names.iter().any(finished) {
+            Err(no_refs())
         } else {
-            Err(damaged(CHECKED, "no such file".into()))
+            Ok(None)
         };
     };
+    if tips.is_empty() && !staged {
+        return Err(no_refs());
+    }
     let mut packs: Vec<String> = std::str::from_utf8(&listed)
         .ok()
         .filter(|t| t.is_empty() || t.ends_with('\n'))

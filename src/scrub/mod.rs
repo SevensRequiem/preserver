@@ -552,7 +552,7 @@ impl Run<'_> {
         }
     }
 
-    fn list_git(&self, st: &State, unit: &str) -> Result<Listed> {
+    fn list_git(&mut self, st: &State, unit: &str) -> Result<Listed> {
         let dir = self.archive.join(unit);
         let bad = match published(&dir).or_else(|_| published(&dir)) {
             Ok(Some(p)) => {
@@ -579,18 +579,34 @@ impl Run<'_> {
                 };
                 return Ok(Listed::Here(listing, entries, Some(Stamp::Git(p))));
             }
-            Ok(None) if !st.units.contains_key(unit) => {
+            // A known one too: it was moved aside and is being fetched again.
+            Ok(None) => {
+                // What was found in the one moved aside is settled except that the mirror is
+                // not back yet. Its remedy, to move it aside, would now undo the fetch.
+                let old = st.bad.iter().filter(|f| f.at.unit == unit);
+                let settled: Vec<Change> = old.map(|f| Change::File(f.at.clone(), None)).collect();
+                if !settled.is_empty() {
+                    self.pending.extend(settled);
+                    let whole = at(unit, "", "");
+                    let missing = Finding {
+                        at: whole.clone(),
+                        kind: Kind::Missing,
+                        expect: String::new(),
+                        size: None,
+                        found: "not fetched again yet".into(),
+                    };
+                    self.pending.push(Change::File(whole, Some(missing)));
+                }
                 return Ok(Listed::Left("its first mirror run has not finished"));
             }
-            Ok(None) => ("packed-refs".into(), "no branch or tag is left".into()),
-            Err(d) => (d.rel, d.what),
+            Err(d) => d,
         };
         self.no_list(Finding {
-            at: at(unit, "", &bad.0),
+            at: at(unit, "", &bad.rel),
             kind: Kind::Record,
             expect: String::new(),
             size: None,
-            found: bad.1,
+            found: bad.what,
         })
     }
 
@@ -622,7 +638,7 @@ impl Run<'_> {
         }
     }
 
-    fn list(&self, st: &State, unit: &str) -> Result<Listed> {
+    fn list(&mut self, st: &State, unit: &str) -> Result<Listed> {
         let whole = |kind, found: String| {
             let listing = Listing {
                 found: vec![Finding {
