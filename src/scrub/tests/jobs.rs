@@ -260,6 +260,37 @@ fn a_full_run_beside_a_paused_one_goes_once_round() {
     assert_eq!(r.cursor(), whole.cursor());
 }
 
+/// The verdict comes from the new drive's state, so a run of the old drive must not stand for it.
+#[test]
+fn a_job_of_a_former_primary_is_not_reused_for_the_new_one() {
+    let r = Rig::with_set();
+    let old: DriveId = "4567-CDEF".parse().unwrap();
+    let kind = JobKind::Verify { full: true };
+    let mut waits = r.store.create(&kind, &old, 0).unwrap();
+    waits.state = JobState::Blocked(BlockReason::DriveAbsent);
+    r.store.save(&mut waits).unwrap();
+    let again = r
+        .store
+        .enqueue(&kind, &"4567cdef".parse().unwrap(), 0, false);
+    assert_eq!(again.unwrap(), waits.id, "the same drive");
+    // As it was, without the retry that asked for.
+    r.store.remove(&waits.id).unwrap();
+    r.store.save(&mut waits).unwrap();
+
+    r.fx.put(&format!("public/demo/{V1}/s/03"), &[8; 1000]);
+    let new = r.job(true);
+    assert_ne!(new, waits.id);
+    assert_eq!(r.store.job(&new).unwrap().drive, r.fx.drive);
+    assert_eq!(r.store.control(Some(&waits.id)).retry, 0, "left alone");
+    r.pass(TICK);
+    assert!(r.store.job(&new).is_err(), "done and forgotten");
+    assert_eq!(r.state(&waits.id), waits.state);
+    let bad = r.fx.file().load().unwrap().bad;
+    assert_eq!(bad.len(), 1, "{bad:?}");
+    let of_old = StateFile::new(&r.fx.paths, &old).load().unwrap();
+    assert_eq!(of_old.units.len(), 0);
+}
+
 /// Another run took the cursor over the end while this one was stopped.
 #[test]
 fn what_another_run_read_meanwhile_is_not_read_again() {

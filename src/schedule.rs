@@ -182,9 +182,13 @@ fn try_tick(paths: &Paths, now: &Zoned, public_queued: &mut Option<Timestamp>) -
     ];
     for (s, kind, priority, name) in timed {
         let Some(s) = s else { continue };
-        // An unfinished full verify covers the weekly quarter.
-        let same = |j: &&Job| {
-            j.kind.same(&kind) || (kind.lane() == Lane::Verify && j.kind.lane() == Lane::Verify)
+        // An unfinished full verify covers the weekly quarter, but only on the drive it reads: a
+        // former primary's job may wait for that drive for good.
+        let same = |j: &&Job| match kind.lane() {
+            Lane::Verify => {
+                j.kind.lane() == Lane::Verify && j.drive.matches(cfg.primary_uuid.as_str())
+            }
+            _ => j.kind.same(&kind),
         };
         let pending = jobs.iter().filter(unfinished).find(same);
         match (due(&s, pending, last(name), now), pending) {
@@ -498,6 +502,50 @@ mod tests {
         ran.write(&paths.status_file("verify")).unwrap();
         assert_eq!(tick("2026-11-21T11:59:59").len(), 0);
         assert_eq!(tick("2026-11-21T12:00:00").len(), 1, "a week later");
+    }
+
+    #[test]
+    fn a_verify_job_of_a_former_primary_does_not_hold_up_the_new_one() {
+        let absent = JobState::Blocked(BlockReason::DriveAbsent);
+        for (full, state) in [
+            (false, absent),
+            (false, JobState::Queued),
+            (true, JobState::Queued),
+            (true, JobState::Failed),
+        ] {
+            let tmp = crate::testutil::TempDir::new();
+            let paths = crate::testutil::paths(tmp.path());
+            let store = Store::new(paths.queue.clone());
+            std::fs::create_dir_all(&paths.cfg).unwrap();
+            let primary = |id: &str| {
+                let text = format!("owners = [\"a\"]\nprimary_uuid = \"{id}\"\n");
+                std::fs::write(paths.cfg.join("config.toml"), text).unwrap();
+            };
+            let tick = || {
+                try_tick(&paths, &at("2027-11-14T12:00:00"), &mut None).unwrap();
+                store.jobs().unwrap()
+            };
+            let old = "0123-ABCD".parse().unwrap();
+            let mut j = store.create(&JobKind::Verify { full }, &old, 0).unwrap();
+            j.state = state;
+            store.save(&mut j).unwrap();
+            primary("0123abcd");
+            assert_eq!(tick().len(), 1, "the same drive, spelled another way");
+
+            primary("4567-CDEF");
+            let retries = store.control(Some(&j.id)).retry;
+            tick();
+            let jobs = tick();
+            assert_eq!(
+                jobs.len(),
+                2,
+                "full {full}, {state}: one for the new primary"
+            );
+            let new = jobs.iter().find(|n| n.id != j.id).unwrap();
+            assert_eq!(new.kind, JobKind::Verify { full: false });
+            assert_eq!(new.drive.as_str(), "4567-CDEF");
+            assert_eq!(store.control(Some(&j.id)).retry, retries);
+        }
     }
 
     #[test]
