@@ -154,6 +154,37 @@ fn a_sibling_version_mends_a_file_without_a_request_even_below_the_reserve() {
     assert_eq!(fx.verify(), NONE);
 }
 
+/// Windows renames nothing over an open file on FAT and exFAT, and a verify run may be at its
+/// second look at the damaged one.
+#[test]
+fn a_file_is_replaced_only_once_nobody_reads_it() {
+    let fx = Fx::new();
+    let (new, _) = fx.two();
+    let a = new.join("src/a.bin");
+    unlink(&a);
+    let rotten = rot(&a);
+    assert_eq!(fx.verify().len(), 1);
+    let there = || std::fs::read(&a).unwrap() == rotten;
+
+    // One reader gets out, the other hangs.
+    let stuck = Gate::new(&fx.env.paths).enter(&|| false).unwrap();
+    let ask = || halt(&fx.env.store, true) && there();
+    let (job, asked) = crate::gate::beside_a_reader(&fx.env.paths, ask, || fx.repair());
+    assert_eq!(
+        (job.state, job.error, asked),
+        (JobState::Paused, None, true)
+    );
+    assert!(there());
+    assert_eq!(fx.left().len(), 1);
+    assert!(fx.env.paths.mnt.join(REPAIR).join(sha_hex(A)).is_file());
+
+    drop(stuck);
+    let (job, asked) = crate::gate::beside_a_reader(&fx.env.paths, there, || fx.repair());
+    assert!(asked);
+    fx.healed(&job);
+    assert_eq!(std::fs::read(&a).unwrap(), A);
+}
+
 #[test]
 fn two_versions_with_one_damaged_file_are_mended_from_one_download() {
     let fx = Fx::new();

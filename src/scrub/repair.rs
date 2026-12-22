@@ -15,7 +15,8 @@
 //! (`Book::put_back`). A copy target is never written.
 //!
 //! It is a job of the download lane (`Public::plan` and `settle`), whose `queue` lock keeps a
-//! publish, a prune and a kit assembly away. Verify runs beside it: both change the findings
+//! publish, a prune and a kit assembly away. Verify runs beside it and closes what it reads for
+//! each rename (`gate`), at which this has nothing open itself. Both change the findings
 //! only through `StateFile::edit`, in which verify looks whether the bad file it read is still
 //! the one in place. So the findings are read again after the renames, never before.
 
@@ -27,7 +28,7 @@ use super::{
 use crate::catalog::Catalog;
 use crate::config::{Config, DriveId};
 use crate::copy::exec::{ensure_dir, plain_file};
-use crate::gate::Gate;
+use crate::gate::{Gate, Moving};
 use crate::mirror::generation::remove_any;
 use crate::net::download::{Expect, Fetch};
 use crate::paths::Paths;
@@ -177,6 +178,12 @@ fn holds_shared(path: &Path, sum: &str, gate: &Gate, stop: &dyn Fn() -> bool) ->
             r => return r,
         }
     }
+}
+
+/// Keeps the readers out while one file is renamed: a verify run has a damaged one open for its
+/// second look, and Windows renames nothing over an open file on FAT and exFAT.
+fn moving(env: &Env) -> Result<Moving> {
+    Ok(Gate::new(env.paths).moving(env.stop)?.ok_or(Stopped)?)
 }
 
 /// The staged name for the archive at `rel`. Not the hash alone: it gets the mode and mtime of
@@ -484,17 +491,17 @@ impl Mend {
     /// added to `left`, the others to `placed`. The error is a stop.
     fn place(
         &self,
-        archive: &Path,
+        env: &Env,
         dir: &Path,
         book: &Book,
-        stop: &dyn Fn() -> bool,
         placed: &mut BTreeSet<Pos>,
         left: &mut BTreeMap<Pos, String>,
     ) -> Result<()> {
+        let (archive, stop) = (&env.paths.archive(), env.stop);
         let dest = dir.join(&self.name);
         if let Some(was) = &self.was {
             let at = &self.to[0];
-            match self.put_back(was, at, dir, book, stop) {
+            match self.put_back(env, was, at, dir, book) {
                 Ok(true) => {
                     placed.insert(at.clone());
                 }
@@ -535,6 +542,7 @@ impl Mend {
                     }
                 }
                 platform::sync_paths(archive, &[from.clone(), dir.to_path_buf()])?;
+                let _moving = moving(env)?;
                 anyhow::ensure!(
                     plain_dir(&archive.join(&at.unit).join(&at.version))?,
                     "its version is gone"
@@ -562,25 +570,18 @@ impl Mend {
     /// Puts the staged personal archive in its place, with the mode a backup gives it and the
     /// recorded mtime, which keeps `preserver copy` from taking it for a new one. `false` when
     /// it was written meanwhile.
-    fn put_back(
-        &self,
-        was: &Was,
-        at: &Pos,
-        dir: &Path,
-        book: &Book,
-        stop: &dyn Fn() -> bool,
-    ) -> Result<bool> {
+    fn put_back(&self, env: &Env, was: &Was, at: &Pos, dir: &Path, book: &Book) -> Result<bool> {
         let dest = dir.join(&self.name);
         // From a copy on the same filesystem it is a link: rot in the one would be in the other.
         if platform::link_id(&platform::open_regular(&dest)?)?.is_some() {
             let own = dir.join(format!("{}.own", self.name));
             remove_any(&own)?;
             let mut tee = Tee::create(&own)?;
-            read_back(&dest, &mut tee, stop)??;
+            read_back(&dest, &mut tee, env.stop)??;
             tee.finish()?;
             std::fs::rename(&own, &dest)?;
         }
-        anyhow::ensure!(holds(&dest, &self.sum, stop)?, FAILING);
+        anyhow::ensure!(holds(&dest, &self.sum, env.stop)?, FAILING);
         // FAT and exFAT have no modes and refuse most.
         if let Err(e) = platform::set_mode(&dest, 0o600) {
             tracing::debug!("mode of {}: {e}", dest.display());
@@ -588,6 +589,9 @@ impl Mend {
         let f = File::options().write(true).open(&dest)?;
         f.set_modified(was.record.stat.mtime())?;
         f.sync_all()?;
+        drop(f);
+        // Before the lock the backups publish under: none of them waits for a reader.
+        let _moving = moving(env)?;
         book.put_back(&dest, &at.path(), &was.record, was.lost)
     }
 }
@@ -604,7 +608,7 @@ pub(crate) fn settle(env: &Env, rep: Repair, ok: &[usize], job: &str) -> Result<
     let mut stopped = Ok(());
     for m in &rep.files {
         if m.fetch.is_none_or(|i| ok.contains(&i)) {
-            stopped = m.place(&archive, &dir, &book, env.stop, &mut placed, &mut left);
+            stopped = m.place(env, &dir, &book, &mut placed, &mut left);
             if stopped.is_err() {
                 break;
             }

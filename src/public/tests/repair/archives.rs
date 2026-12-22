@@ -168,6 +168,29 @@ fn a_rotted_archive_comes_back_from_a_copy_as_it_was() {
     assert_eq!(again.progress.bytes_done, 0, "nothing looks new");
 }
 
+/// Nor does a backup wait for that reader: the lock it publishes under is free meanwhile.
+#[test]
+fn an_archive_is_put_back_only_once_nobody_reads_it() {
+    let a = Arch::new();
+    a.back_up(BUNDLE, b"a bundle");
+    a.back_up(OTHER, b"level 0");
+    a.copies(&["one"]);
+    assert_eq!(a.fx.verify(), NONE);
+    let rotten = flip(&a.path(BUNDLE));
+    assert_eq!(a.fx.verify(), [BUNDLE]);
+    let (bundle, lock) = (a.path(BUNDLE), a.paths().lock_file("verify-personal"));
+    let there = || {
+        // A child another test spawns may have the lock for a moment.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let free = status::lock_or_stop(&lock, &|| std::time::Instant::now() > end);
+        free.unwrap().is_some() && std::fs::read(&bundle).unwrap() == rotten
+    };
+    let (done, asked) = crate::gate::beside_a_reader(a.paths(), there, || a.fx.repair());
+    assert!(asked);
+    a.fx.healed(&done);
+    assert_eq!(a.read(BUNDLE), b"a bundle");
+}
+
 #[test]
 fn a_lost_archive_comes_back_with_its_directory() {
     let a = Arch::new();
