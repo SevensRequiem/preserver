@@ -1123,6 +1123,49 @@ fn a_damaged_git_mirror_being_fetched_again_is_only_missing() {
     assert_eq!(fx.found(), []);
 }
 
+#[test]
+fn a_unit_removed_while_it_is_read_is_listed_again() {
+    let set = "public/demo";
+    for unit in [TREE, GIT, set] {
+        for wanted in [true, false] {
+            // At every point the run can be stopped, the last read of the last file included.
+            for n in 1.. {
+                let fx = Fx::new();
+                match unit {
+                    TREE => fx.repo(&[("p/a", b"a"), ("p/b", b"b")]),
+                    GIT => drop(fx.git_mirror()),
+                    _ => fx.version(set, V1, &[("s/a.bin", b"a")]),
+                }
+                if !wanted {
+                    fx.unwanted.borrow_mut().push(unit.into());
+                }
+                let asked = Cell::new(0);
+                let sum = fx
+                    .run_with(&|| true, &|| {
+                        asked.set(asked.get() + 1);
+                        if asked.get() == n {
+                            std::fs::remove_dir_all(fx.path(unit)).unwrap();
+                        }
+                        false
+                    })
+                    .unwrap();
+                if asked.get() < n {
+                    assert!(n > 3, "{unit}: {n}");
+                    break;
+                }
+                let want = if wanted {
+                    one(unit, Kind::Missing)
+                } else {
+                    vec![]
+                };
+                assert_eq!(kinds(&sum.bad), want, "{unit} {n}");
+                let st = fx.file().load().unwrap();
+                assert_eq!(st.units.get(unit), wanted.then_some(&None), "{unit} {n}");
+            }
+        }
+    }
+}
+
 /// Verify runs against mirror runs that fetch, list and publish the whole time.
 #[test]
 fn verify_beside_git_mirror_runs_never_reports_them() {

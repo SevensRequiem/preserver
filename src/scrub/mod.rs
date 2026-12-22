@@ -624,9 +624,15 @@ impl Run<'_> {
         Ok(Listed::Here(listing, Vec::new(), None))
     }
 
-    /// Whether a mirror run has committed, or is committing, since the tree was listed. The
-    /// journal first: one that is gone again left a new header.
-    fn moved(&self, unit: &str, stamp: &Stamp) -> bool {
+    /// Whether the unit is gone since it was listed, or a mirror run has committed, or is
+    /// committing. The journal first: one that is gone again left a new header.
+    fn moved(&self, unit: &str, stamp: Option<&Stamp>) -> bool {
+        if self.pruned(&at(unit, "", "")) {
+            return true;
+        }
+        let Some(stamp) = stamp else {
+            return false;
+        };
         let dir = self.archive.join(unit);
         match stamp {
             Stamp::Repo(header) => {
@@ -716,7 +722,8 @@ impl Run<'_> {
         Ok(Listed::Here(l, entries, None))
     }
 
-    /// Whether the version `at` is in was pruned since it was listed.
+    /// Whether the version `at` is in was pruned since it was listed, or, without a version,
+    /// the unit was removed.
     fn pruned(&self, at: &Pos) -> bool {
         let dir = self.archive.join(&at.unit).join(&at.version);
         std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
@@ -881,7 +888,8 @@ impl Run<'_> {
 
     /// The verdict on one file. A bad one is read a second time from the drive, and only then
     /// is it asked whether the drive and the version are still there: a version pruned or a
-    /// drive pulled during either read is no finding.
+    /// drive pulled during either read is no finding. Nothing prunes a unit without versions:
+    /// `moved` tells `pass` that one is gone.
     fn check(&mut self, e: &Entry) -> Result<Option<Finding>> {
         if (self.env.stop)() {
             return Err(anyhow!(Halt::Stopped));
@@ -900,7 +908,7 @@ impl Run<'_> {
             return Ok(None);
         };
         self.halt_if_gone()?;
-        Ok((!self.pruned(&e.at)).then_some(second))
+        Ok((e.at.version.is_empty() || !self.pruned(&e.at)).then_some(second))
     }
 
     /// Goes through one unit: the findings in `listed`, or the part of the ring that is due.
@@ -947,7 +955,8 @@ impl Run<'_> {
     }
 
     /// Reads what is due of a listed unit. `false` when something in it looked bad and a mirror
-    /// run has changed the tree meanwhile: it has to be listed again, and goes on at the cursor.
+    /// run has changed the tree meanwhile, or when the unit is gone: it has to be listed again,
+    /// and goes on at the cursor.
     fn pass(
         &mut self,
         unit: &str,
@@ -965,7 +974,7 @@ impl Run<'_> {
                 match entries.binary_search_by(|e| e.at.cmp(p)) {
                     Ok(i) => {
                         let found = self.check(&entries[i])?;
-                        if found.is_some() && stamp.is_some_and(|s| self.moved(unit, s)) {
+                        if found.is_some() && self.moved(unit, stamp) {
                             return Ok(false);
                         }
                         self.pending.push(Change::File(p.clone(), found));
@@ -1002,7 +1011,7 @@ impl Run<'_> {
             if !self.rechecked.contains(&e.at)
                 && let Some(bad) = self.check(e)?
             {
-                if stamp.is_some_and(|s| self.moved(unit, s)) {
+                if self.moved(unit, stamp) {
                     return Ok(false);
                 }
                 self.pending.push(Change::File(e.at.clone(), Some(bad)));
@@ -1010,6 +1019,10 @@ impl Run<'_> {
             }
             self.cursor = Some(e.at.clone());
             self.flush(false)?;
+        }
+        // Gone while its last file was read, or with every version of a set.
+        if self.pruned(&at(unit, "", "")) {
+            return Ok(false);
         }
         // The unit the round started in is only whole once the round comes back to it.
         let rest_later =
