@@ -425,7 +425,8 @@ impl Run<'_> {
             return Ok(());
         }
         if !self.settle.is_empty() {
-            self.sum.baseline += self.book.settle(std::mem::take(&mut self.settle))?;
+            let settle = std::mem::take(&mut self.settle);
+            self.sum.baseline += self.book.settle(settle, self.env.here)?;
         }
         let pending = std::mem::take(&mut self.pending);
         let failing = self.file.edit(|st| {
@@ -931,6 +932,9 @@ impl Run<'_> {
         let kind = match personal::judge(known, &now, self.fat) {
             Verdict::Good => return Ok(None),
             Verdict::Keep(keep) => {
+                if keep.is_none() {
+                    self.halt_if_gone()?;
+                }
                 self.settle.push(Settle {
                     was: known.to_vec(),
                     stat: self.stat,
@@ -964,7 +968,8 @@ impl Run<'_> {
             *known = records;
             return Ok(true);
         }
-        if bad.kind == Kind::Unreadable || stat == self.stat {
+        // One whose stat fails now was still found bad twice.
+        if bad.kind == Kind::Unreadable || stat.map_or(true, |now| now == self.stat) {
             return Ok(false);
         }
         // Still being written: whatever is in it is not rot.

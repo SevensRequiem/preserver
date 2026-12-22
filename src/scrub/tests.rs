@@ -1461,6 +1461,61 @@ fn a_crash_while_an_archive_is_published_is_no_finding() {
     assert_eq!(fx.records(first), []);
 }
 
+/// The process died between the rename and the last save, so the only record is a pending one.
+#[test]
+fn a_drive_pulled_during_a_run_drops_no_record() {
+    // How often the drive still counts as mounted after its files are gone.
+    for lag in 0..2 {
+        let fx = Fx::new();
+        let tmp = fx.crash(BUNDLE, b"a bundle");
+        std::fs::rename(tmp, fx.path(BUNDLE)).unwrap();
+        let pending = fx.records(BUNDLE);
+        assert!(pending[0].pending);
+
+        let archive = fx.paths.archive();
+        let away = archive.with_extension("away");
+        let asked = Cell::new(0);
+        let here = || {
+            asked.set(asked.get() + 1);
+            asked.get() <= lag
+        };
+        let e = fx.run_with(&here, &|| {
+            if archive.exists() {
+                std::fs::rename(&archive, &away).unwrap();
+            }
+            false
+        });
+        assert_eq!(e.unwrap_err().downcast_ref(), Some(&Halt::NoDrive));
+        assert_eq!(fx.records(BUNDLE), pending, "{lag}");
+
+        std::fs::rename(&away, &archive).unwrap();
+        fx.rot(BUNDLE);
+        // The rest of that round, which may be past the file already.
+        fx.run();
+        assert_eq!(fx.found(), one(BUNDLE, Kind::Mismatch), "{lag}");
+    }
+}
+
+/// Windows says of a path below a file that it is not there.
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_looked_at_is_not_gone() {
+    let fx = Fx::new();
+    fx.crash(BUNDLE, b"a bundle");
+    let was = fx.records(BUNDLE);
+    let dir = fx.path("github-repos-personal/o/r");
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, b"").unwrap();
+    let settle = Settle {
+        rel: BUNDLE.into(),
+        was: was.clone(),
+        stat: None,
+        keep: None,
+    };
+    fx.book().settle(vec![settle], &|| true).unwrap();
+    assert_eq!(fx.records(BUNDLE), was);
+}
+
 #[test]
 fn a_file_written_without_a_record_is_changed_not_damaged() {
     let fx = Fx::new();

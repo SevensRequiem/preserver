@@ -226,10 +226,13 @@ impl Book {
         Ok(out)
     }
 
-    fn stat(&self, rel: &str) -> Option<Stat> {
-        std::fs::symlink_metadata(self.archive.join(rel))
-            .ok()
-            .map(|m| Stat::of(&m))
+    /// `None` for a file that is not there. Any other error does not say that.
+    fn stat(&self, rel: &str) -> io::Result<Option<Stat>> {
+        match std::fs::symlink_metadata(self.archive.join(rel)) {
+            Ok(m) => Ok(Some(Stat::of(&m))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Renames a finished archive into place, its record first: a file under its name always
@@ -262,7 +265,7 @@ impl Book {
     }
 
     /// The records and the stat of one file with no writer halfway through it.
-    pub(super) fn now(&self, rel: &str) -> Result<(Vec<Record>, Option<Stat>)> {
+    pub(super) fn now(&self, rel: &str) -> Result<(Vec<Record>, io::Result<Option<Stat>>)> {
         let _lock = status::lock(&self.lock)?;
         let known = self.load()?.remove(rel).unwrap_or_default();
         Ok((known, self.stat(rel)))
@@ -270,12 +273,15 @@ impl Book {
 
     /// Writes what a run settled and returns how many files got their first record. One written
     /// since it was read is left as it is: its writer recorded it, or the next run looks again.
-    pub(super) fn settle(&self, all: Vec<Settle>) -> Result<u64> {
+    /// On a drive that went away every file looks gone, so a record is only dropped when `here`,
+    /// asked after the files, still says it is mounted.
+    pub(super) fn settle(&self, all: Vec<Settle>, here: &dyn Fn() -> bool) -> Result<u64> {
         self.edit(|files| {
             let mut first = 0;
+            let mut gone = Vec::new();
             for s in all {
                 let have = files.get(&s.rel).map_or(&[][..], Vec::as_slice);
-                if have != s.was || self.stat(&s.rel) != s.stat {
+                if have != s.was || !self.stat(&s.rel).is_ok_and(|now| now == s.stat) {
                     continue;
                 }
                 match s.keep {
@@ -283,9 +289,12 @@ impl Book {
                         first += u64::from(s.was.is_empty());
                         files.insert(s.rel, vec![r]);
                     }
-                    None => {
-                        files.remove(&s.rel);
-                    }
+                    None => gone.push(s.rel),
+                }
+            }
+            if !gone.is_empty() && here() {
+                for rel in &gone {
+                    files.remove(rel);
                 }
             }
             Ok(first)
@@ -375,7 +384,8 @@ pub(super) fn accept(book: &Book, file: &StateFile, path: &str) -> Result<String
             || format!("{rel} changed again since it was reported; run `preserver verify` first");
         now.push(match f.kind {
             Kind::Missing => {
-                ensure!(book.stat(&rel).is_none(), again());
+                let stat = book.stat(&rel).with_context(|| rel.clone())?;
+                ensure!(stat.is_none(), again());
                 None
             }
             Kind::Unreadable | Kind::Record => bail!(
@@ -394,7 +404,7 @@ pub(super) fn accept(book: &Book, file: &StateFile, path: &str) -> Result<String
         for (f, now) in take.iter().zip(now) {
             let rel = f.at.path();
             ensure!(
-                book.stat(&rel) == now.as_ref().map(|r| r.stat),
+                book.stat(&rel).with_context(|| rel.clone())? == now.as_ref().map(|r| r.stat),
                 "{rel} was written just now; run `preserver verify` first"
             );
             match now {
