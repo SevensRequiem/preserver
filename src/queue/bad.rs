@@ -149,7 +149,7 @@ fn record_into(entries: &mut Vec<Entry>, mut e: Entry) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Held {
     pub why: String,
-    /// Its reuse candidate is tried first: the entry is a download that did not match, and a
+    /// Its reuse candidates are tried first: the entry is a download that did not match, and a
     /// local file proved against the hash costs no network. A file refused at publish is held
     /// outright, since the same bytes from anywhere get the same verdict.
     pub adopt: bool,
@@ -216,7 +216,7 @@ pub(crate) fn held(
                     e.reason,
                     e.since.strftime("%Y-%m-%d")
                 ),
-                adopt: f.reuse.is_some() && e.reason == MISMATCH,
+                adopt: !f.reuse.is_empty() && e.reason == MISMATCH,
             })
         })
         .collect()

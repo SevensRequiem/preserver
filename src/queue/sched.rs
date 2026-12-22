@@ -95,7 +95,7 @@ struct Pool<'a> {
     st: Mutex<State>,
     cv: Condvar,
     stop: AtomicBool,
-    /// `adopt_only[i]`: fetch `i` is held unless its reuse candidate proves good; why if not.
+    /// `adopt_only[i]`: fetch `i` is held unless a reuse candidate proves good; why if not.
     adopt_only: Vec<Option<String>>,
 }
 
@@ -270,13 +270,13 @@ impl<'a> Pool<'a> {
     fn work(&self, dl: &Downloader, done: &AtomicU64, drive_ok: &dyn Fn() -> bool) {
         while let Some(i) = self.next() {
             let f = &self.fetches[i];
-            let r = match (&self.adopt_only[i], &f.reuse) {
-                (Some(why), Some(from)) => match Downloader::adopt(f, from, &self.stop, done) {
+            let r = match &self.adopt_only[i] {
+                Some(why) => match Downloader::adopt_any(f, &self.stop, done) {
                     Ok(true) => Ok(()),
                     Ok(false) => Err(Fail::Permanent(why.clone())),
                     Err(e) => Err(e),
                 },
-                _ => dl.fetch(f, &self.stop, done),
+                None => dl.fetch(f, &self.stop, done),
             };
             self.finish(i, r, drive_ok);
         }
@@ -1032,7 +1032,7 @@ mod tests {
             size: None,
             limit: u64::MAX,
             expect: Expect::None,
-            reuse: None,
+            reuse: Vec::new(),
         }];
         let p = Pool::new(&fetches, &[]);
         let fail = |progressed| {
@@ -1068,7 +1068,7 @@ mod tests {
                 size: None,
                 limit: u64::MAX,
                 expect: Expect::None,
-                reuse: None,
+                reuse: Vec::new(),
             },
             Fetch {
                 url: "https://example.org/b".into(),
@@ -1076,7 +1076,7 @@ mod tests {
                 size: None,
                 limit: u64::MAX,
                 expect: Expect::None,
-                reuse: None,
+                reuse: Vec::new(),
             },
         ];
         let p = Pool::new(&fetches, &[]);
@@ -1143,7 +1143,7 @@ mod tests {
                 size: Some(data.len() as u64),
                 limit: u64::MAX,
                 expect: Expect::None,
-                reuse: None,
+                reuse: Vec::new(),
             })
             .collect();
         let pool = Pool::new(&fetches, &[]);
@@ -1213,7 +1213,7 @@ mod tests {
                 size: Some(self.data.len() as u64),
                 limit: u64::MAX,
                 expect: Expect::Sha256(sha2::Sha256::digest(&self.data).into()),
-                reuse: None,
+                reuse: Vec::new(),
             }
         }
 
@@ -1674,7 +1674,7 @@ mod tests {
         let set_dir = r.mnt().join("set");
         std::fs::create_dir_all(&set_dir).unwrap();
         let cand = r.mnt().join("cand.iso");
-        let reuse = Mutex::new(None::<PathBuf>);
+        let reuse = Mutex::new(Vec::<PathBuf>::new());
         let plan = |_: &Job, root: &Path, _: &[usize], _: &Stop<'_>| {
             let mut f = r.fetch(root);
             f.reuse.clone_from(&reuse.lock().unwrap());
@@ -1694,7 +1694,7 @@ mod tests {
 
         // A bad local copy is tried, then the file is held: no download.
         std::fs::write(&cand, b"not it").unwrap();
-        *reuse.lock().unwrap() = Some(cand.clone());
+        reuse.lock().unwrap().push(cand.clone());
         run_plan(&r, &plan);
         let j = r.store.job(&job.id).unwrap();
         assert_eq!((j.state, j.known_bad), (JobState::Failed, true));
@@ -2056,7 +2056,7 @@ mod tests {
                 size: None,
                 limit: u64::MAX,
                 expect: Expect::None,
-                reuse: None,
+                reuse: Vec::new(),
             })
             .collect();
         let end = |p: &Pool, i: usize, r: Result<(), Fail>| {

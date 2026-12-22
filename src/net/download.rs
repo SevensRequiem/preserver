@@ -74,6 +74,7 @@ impl Expect {
 
 #[derive(Debug, Clone)]
 pub(crate) struct Fetch {
+    /// Empty when nothing upstream is known to have it: then only `reuse` is tried.
     pub url: String,
     /// The final name; its directory must exist (the staging dir on the drive). It is never
     /// created here, so a vanished mount point fails instead of filling the host's disk.
@@ -83,9 +84,9 @@ pub(crate) struct Fetch {
     /// past it. A known `size` is the limit instead.
     pub limit: u64,
     pub expect: Expect,
-    /// A visible file on the same drive believed to hold these bytes: linked or copied and
-    /// checked against `expect` before anything is downloaded.
-    pub reuse: Option<PathBuf>,
+    /// Files on mounted drives believed to hold these bytes, in the order they are tried: the
+    /// first that proves to match `expect` is linked or copied and nothing is downloaded.
+    pub reuse: Vec<PathBuf>,
 }
 
 impl Fetch {
@@ -460,10 +461,11 @@ impl Downloader {
         if self.disk_full.load(Ordering::Relaxed) {
             return Err(Fail::Disk(io::ErrorKind::StorageFull.into()));
         }
-        if let Some(from) = &f.reuse
-            && Self::adopt(f, from, stop, done)?
-        {
+        if Self::adopt_any(f, stop, done)? {
             return Ok(());
+        }
+        if f.url.is_empty() {
+            return Err(Fail::Permanent("no good copy on a mounted drive".into()));
         }
         let side = f.sidecar();
         let mut part = Self::open(f, &side)?;
@@ -796,17 +798,22 @@ impl Downloader {
         remove(side)
     }
 
+    /// Takes the first `reuse` candidate that proves good, in order; `Ok(false)` when none does.
+    pub(crate) fn adopt_any(f: &Fetch, stop: &AtomicBool, done: &AtomicU64) -> Result<bool, Fail> {
+        for from in &f.reuse {
+            if Self::adopt(f, from, stop, done)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Takes `from` as the download when its bytes prove to be the expected ones: hard linked
     /// (or copied where links are impossible) to `<dest>.reuse`, read back while hashing and
     /// renamed to `dest` only on a match. `Ok(false)` sends the caller to the network. Tried
     /// only while no `.part` exists: a bad candidate is read again only after a download of the
     /// same file failed verification and took its `.part` with it.
-    pub(crate) fn adopt(
-        f: &Fetch,
-        from: &Path,
-        stop: &AtomicBool,
-        done: &AtomicU64,
-    ) -> Result<bool, Fail> {
+    fn adopt(f: &Fetch, from: &Path, stop: &AtomicBool, done: &AtomicU64) -> Result<bool, Fail> {
         if matches!(f.expect, Expect::None | Expect::Apk(_)) || f.part().exists() {
             return Ok(false);
         }
@@ -818,7 +825,7 @@ impl Downloader {
         let Ok(len) = src.metadata().map(|m| m.len()) else {
             return Ok(false);
         };
-        if f.size.is_some_and(|s| s != len) || len > f.size.unwrap_or(f.limit) {
+        if f.size.is_some_and(|s| s != len) {
             return Ok(false);
         }
         // `hard_link` does not follow a final symlink on Linux, and `open_regular` then refuses
@@ -831,6 +838,10 @@ impl Downloader {
                 return Ok(false);
             }
         } else {
+            // Only a copy takes room; a link needs none.
+            if f.size.is_none() && len > f.limit {
+                return Ok(false);
+            }
             // Not `link_or_copy`: its `fs::copy` cannot be stopped.
             (src, Some(File::create_new(&tmp).map_err(Fail::Disk)?))
         };
@@ -887,8 +898,8 @@ impl Downloader {
         if !sums_match(&f.expect, &h256.finish(), sha512.as_deref()) {
             give_up(got)?;
             tracing::info!(
-                "{}: reuse of {} did not match, downloading",
-                f.url,
+                "{}: {} does not hold the expected bytes",
+                f.dest.display(),
                 from.display()
             );
             return Ok(false);
@@ -1176,7 +1187,7 @@ mod tests {
                 sha2::Sha256::digest(data).into(),
                 sha2::Sha512::digest(data).into(),
             ),
-            reuse: None,
+            reuse: Vec::new(),
         }
     }
 
@@ -1712,7 +1723,7 @@ mod tests {
                 size: None,
                 limit: u64::MAX,
                 expect: Expect::None,
-                reuse: None,
+                reuse: Vec::new(),
             };
             assert_eq!(f.host(), want, "{url}");
         }
@@ -1864,7 +1875,7 @@ mod tests {
                 size: Some(1000),
                 limit: u64::MAX,
                 expect: fexpect,
-                reuse: None,
+                reuse: Vec::new(),
             };
             std::fs::write(f.part(), &data[..256]).unwrap();
             let st = PartState {
@@ -1941,7 +1952,7 @@ mod tests {
             std::fs::write(&cand, b).unwrap();
         }
         Fetch {
-            reuse: Some(cand),
+            reuse: vec![cand],
             ..fetch(srv, dir, "r.iso", data)
         }
     }
@@ -1963,8 +1974,34 @@ mod tests {
         {
             use std::os::unix::fs::MetadataExt;
             let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
-            assert_eq!(ino(&f.dest), ino(f.reuse.as_ref().unwrap()));
+            assert_eq!(ino(&f.dest), ino(&f.reuse[0]));
         }
+    }
+
+    #[test]
+    fn candidates_are_tried_in_order_and_without_a_url_nothing_else_is() {
+        let tmp = TempDir::new();
+        let data = body(200_000, 15);
+        let srv = Server::start("127.0.0.1", Behaviour::new(data.clone()));
+        let mut f = reusing(&srv, tmp.path(), &data, Some(&body(200_000, 16)));
+        let good = tmp.path().join("good.iso");
+        std::fs::write(&good, &data).unwrap();
+        // A link takes no room, whatever is left for a download.
+        (f.size, f.limit) = (None, 1);
+        f.reuse.push(good);
+        d_fetch(&f).unwrap();
+        assert_eq!(std::fs::read(&f.dest).unwrap(), data);
+
+        std::fs::remove_file(&f.dest).unwrap();
+        (f.url, f.limit) = (String::new(), u64::MAX);
+        f.reuse.pop();
+        let e = d_fetch(&f).unwrap_err();
+        assert!(
+            matches!(&e, Fail::Permanent(m) if m == "no good copy on a mounted drive"),
+            "{e}"
+        );
+        assert!(!f.dest.exists() && !f.part().exists());
+        assert!(srv.hits().is_empty());
     }
 
     #[test]
@@ -1985,7 +2022,7 @@ mod tests {
             let tmp = TempDir::new();
             let srv = Server::start("127.0.0.1", Behaviour::new(data.clone()));
             let mut f = reusing(&srv, tmp.path(), &data, held);
-            let cand = f.reuse.clone().unwrap();
+            let cand = f.reuse[0].clone();
             if link {
                 let real = tmp.path().join("real.iso");
                 std::fs::write(&real, &data).unwrap();
@@ -2034,7 +2071,7 @@ mod tests {
             let cand = other.join("held.iso");
             std::fs::write(&cand, held).unwrap();
             let f = Fetch {
-                reuse: Some(cand.clone()),
+                reuse: vec![cand.clone()],
                 ..fetch(&srv, tmp.path(), "c.iso", &data)
             };
             let _ = std::fs::remove_file(&f.dest);

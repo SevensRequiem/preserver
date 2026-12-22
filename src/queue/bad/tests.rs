@@ -23,7 +23,7 @@ fn fetch(srv: &Server, dir: &Path, name: &str, data: &[u8]) -> Fetch {
         size: Some(data.len() as u64),
         limit: u64::MAX,
         expect: Expect::Sha256(sha2::Sha256::digest(data).into()),
-        reuse: None,
+        reuse: Vec::new(),
     }
 }
 
@@ -146,7 +146,7 @@ fn held_only_while_every_probe_sees_the_same() {
         ),
         (
             "reuse",
-            |_, _, f, _| f.reuse = Some(PathBuf::from("/nonexistent")),
+            |_, _, f, _| f.reuse = vec![PathBuf::from("/nonexistent")],
             true,
         ),
     ];
@@ -295,7 +295,7 @@ fn a_file_refused_at_publish_is_held_outright_even_with_a_candidate() {
     let mut e = entry(&d, &f, &[]);
     e.reason = "bad signature".into();
     write_raw(tmp.path(), vec![e]);
-    f.reuse = Some(PathBuf::from("/nonexistent"));
+    f.reuse = vec![PathBuf::from("/nonexistent")];
     let got = held(&bad(tmp.path(), &[]), std::slice::from_ref(&f), &d, &|| {
         false
     });

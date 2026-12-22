@@ -1869,12 +1869,16 @@ fn prepare_finds_reuse_candidates_in_order() {
         ("f.bin", None),
     ];
     for (name, want) in cases {
-        assert_eq!(fetch_of(&fetches, name).reuse, want, "{name}");
+        assert_eq!(
+            fetch_of(&fetches, name).reuse,
+            Vec::from_iter(want),
+            "{name}"
+        );
     }
     assert!(
         fetches
             .iter()
-            .any(|f| f.url == "https://e.example/a2.bin.sig" && f.reuse.is_none()),
+            .any(|f| f.url == "https://e.example/a2.bin.sig" && f.reuse.is_empty()),
         "a reused file still fetches its signature"
     );
 }
@@ -1958,7 +1962,7 @@ fn a_version_missing_a_side_file_fetches_it_and_verifies_its_file_again() {
     // A fetch, not a carry, so publish verifies it with the fresh proof; the version still
     // has its bytes by hash.
     let main = fetch_of(&fetches, "a.bin");
-    assert_eq!(main.reuse.as_deref(), Some(vd.join("s/a.bin").as_path()));
+    assert_eq!(main.reuse, [vd.join("s/a.bin")]);
 }
 
 /// A part and a sidecar in an old stage; an empty `expect` writes a sidecar without the field.
@@ -2006,7 +2010,7 @@ fn prepare_moves_a_matching_partial_out_of_an_old_stage() {
     let vd = visible(&dir, &[("s/a.bin", a)], "");
     let fetches = prepared(&cat.sets[0], &dir, &src, vec![hash_item("a-2.bin", a)]);
     let fa = fetch_of(&fetches, "a-2.bin");
-    assert_eq!(fa.reuse, Some(vd.join("s/a.bin")));
+    assert_eq!(fa.reuse, [vd.join("s/a.bin")]);
     assert!(!fa.part().exists() && !old.exists());
 
     // Two old stages with the same file: the one with more bytes checkpointed moves,

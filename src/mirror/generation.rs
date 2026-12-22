@@ -1316,7 +1316,7 @@ impl Gen {
                 size: Some(e.size),
                 limit: e.size,
                 expect: expect_of(e.check),
-                reuse: None,
+                reuse: Vec::new(),
             });
             self.meta_out.push(i);
         }
@@ -1518,7 +1518,7 @@ impl Gen {
                     size: Some(size),
                     limit: size,
                     expect: expect_of(want.entry.check),
-                    reuse: None,
+                    reuse: Vec::new(),
                 });
                 out.push(w);
                 bytes += size;

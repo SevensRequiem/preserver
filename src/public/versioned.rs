@@ -282,45 +282,54 @@ pub(crate) fn clear_other_stages(stage_root: &Path, keep: &str) {
     }
 }
 
-/// Files of visible versions on the drive by their `SHA256SUMS` hash, for the hashes in
-/// `want`: this set's versions newest first, then the other sets' by name. The sums file is
-/// drive data, so a hit is only a candidate that `Downloader` reads back before using it.
-/// In-place mirror trees have no `SET.toml` and are never scanned.
+/// The directories of the sets under `public`, by name.
+pub(crate) fn set_dirs(public: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(public)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    out
+}
+
+/// The files of the visible versions of `sets` whose `SHA256SUMS` hash is in `want`, with that
+/// hash: set by set, newest version first. The sums file is drive data, so a hit is only a
+/// candidate that `Downloader` reads back before using it. In-place mirror trees have no
+/// `SET.toml` and are never scanned.
+pub(crate) fn holders<'a>(
+    sets: &'a [PathBuf],
+    want: &'a HashSet<String>,
+) -> impl Iterator<Item = (String, PathBuf)> + 'a {
+    let versions = sets
+        .iter()
+        .flat_map(|s| version_dirs(s).into_iter().map(move |v| s.join(v)));
+    versions.flat_map(move |vd| {
+        let mut sums: Vec<(String, String)> =
+            read_sums(&vd.join("SHA256SUMS")).into_iter().collect();
+        sums.sort();
+        sums.into_iter().filter_map(move |(rel, h)| {
+            let h = h.to_ascii_lowercase();
+            (want.contains(&h) && valid_path(&rel) && plain_file(&vd, &rel))
+                .then(|| (h, vd.join(&rel)))
+        })
+    })
+}
+
+/// One holder of each hash in `want`: this set's versions first, then the other sets'.
 fn reuse_index(dir: &Path, want: &HashSet<String>) -> HashMap<String, PathBuf> {
     let mut sets = vec![dir.to_path_buf()];
     if let Some(public) = dir.parent() {
-        let mut others: Vec<PathBuf> = std::fs::read_dir(public)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
-            .map(|e| e.path())
-            .filter(|p| p != dir)
-            .collect();
-        others.sort();
-        sets.extend(others);
+        sets.extend(set_dirs(public).into_iter().filter(|p| p != dir));
     }
     let mut out = HashMap::new();
-    for set_dir in sets {
-        for v in version_dirs(&set_dir) {
-            let vd = set_dir.join(v);
-            let mut sums: Vec<(String, String)> =
-                read_sums(&vd.join("SHA256SUMS")).into_iter().collect();
-            sums.sort();
-            for (rel, h) in sums {
-                let h = h.to_ascii_lowercase();
-                if want.contains(&h)
-                    && !out.contains_key(&h)
-                    && valid_path(&rel)
-                    && plain_file(&vd, &rel)
-                {
-                    out.insert(h, vd.join(&rel));
-                    if out.len() == want.len() {
-                        return out;
-                    }
-                }
-            }
+    for (h, path) in holders(&sets, want) {
+        out.entry(h).or_insert(path);
+        if out.len() == want.len() {
+            break;
         }
     }
     out
@@ -470,7 +479,9 @@ pub(crate) fn prepare(
                                 .get(&it.sha256.to_ascii_lowercase())
                                 .cloned()
                         })
-                        .flatten();
+                        .flatten()
+                        .into_iter()
+                        .collect::<Vec<_>>();
                     let f = Fetch {
                         url: it.url.clone(),
                         dest: dst.clone(),
@@ -482,7 +493,7 @@ pub(crate) fn prepare(
                     // The part goes first: a crash between the two leaves a part with no
                     // sidecar, which restarts from zero, never a sidecar over other bytes.
                     let tag = f.expect.tag();
-                    if f.reuse.is_none()
+                    if f.reuse.is_empty()
                         && !tag.is_empty()
                         && !f.part().exists()
                         && let Some((part, side, _)) = partials.remove(&tag)
@@ -516,7 +527,7 @@ pub(crate) fn prepare(
                         size: None,
                         limit: SIDE_LIMIT,
                         expect: Expect::None,
-                        reuse: None,
+                        reuse: Vec::new(),
                     });
                 }
             }
