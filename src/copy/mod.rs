@@ -18,6 +18,7 @@ use crate::queue::{
     BlockReason, Halt, Job, JobKind, JobState, Lane, Pass, Store, Target, apply_control,
     halt_requested, reset, runnable,
 };
+use crate::scrub::personal::Book;
 use crate::status::{self, Status};
 use anyhow::{Context, Result, anyhow, bail};
 use exec::{Ctx, Halted, KitKind, Prog, Vanished};
@@ -74,6 +75,8 @@ pub(crate) struct Env<'a> {
     /// The kit lock, held while the primary's `kit/` is read (scanned, then copied), so
     /// assembly never swaps it mid-read.
     pub kit_lock: &'a Path,
+    /// The records of the personal archives on a drive, mounted at the path.
+    pub book: &'a (dyn Fn(&DriveId, &Path) -> Book + Sync),
 }
 
 fn real_fstype(target: &Target, root: &Path) -> String {
@@ -98,6 +101,11 @@ fn with_real_env<T>(paths: &Paths, say: &(dyn Fn(&str) + Sync), f: impl FnOnce(&
         cluster: &|p| platform::block_size(p).unwrap_or(4096),
         say,
         kit_lock: &paths.lock_file("kit"),
+        book: &|id, mnt| {
+            let mut paths = paths.clone();
+            paths.mnt = mnt.to_path_buf();
+            Book::new(&paths, id)
+        },
     })
 }
 
@@ -668,7 +676,9 @@ fn execute(
         .filter(|f| !early.contains(&f.rel))
         .cloned()
         .collect();
-    let written = exec::copy_personal(&ctx, &src, &dst, &todo)?;
+    let book = (env.book)(&job.drive, &primary);
+    let mut damaged = Vec::new();
+    let written = exec::copy_personal(&ctx, &src, &dst, &todo, Some(&book), &mut damaged)?;
     for (rel, sha256) in written {
         let (size, mtime_ns) = scanned.personal_meta[&rel];
         state.personal.insert(
@@ -734,6 +744,15 @@ fn execute(
     listed.extend(plan.sets.iter().map(|s| dst.join("public").join(&s.name)));
     let changed = platform::with_parents(&root, listed.iter().map(PathBuf::as_path));
     platform::sync_paths(&root, &changed)?;
+    let mut failed = Vec::new();
+    if !damaged.is_empty() {
+        let names: Vec<&str> = damaged.iter().take(5).map(String::as_str).collect();
+        failed.push(format!(
+            "{} personal files are damaged on the primary and were not copied, so the target keeps what it had of them: {}; run 'preserver verify', then 'preserver verify --repair'",
+            damaged.len(),
+            names.join(", ")
+        ));
+    }
     if !skipped.is_empty() {
         let names: Vec<&str> = skipped.iter().take(5).map(|(n, _)| n.as_str()).collect();
         let fix = if skipped.iter().any(|(_, r)| r == plan::FAT_REASON) {
@@ -741,15 +760,18 @@ fn execute(
         } else {
             "rename them or use another target"
         };
-        bail!(
+        failed.push(format!(
             "{} personal files cannot go on this target ({}), so it is not a complete backup: {}; {fix}",
             skipped.len(),
             skipped[0].1,
             names.join(", ")
-        );
+        ));
     }
     if let Some(why) = held {
-        bail!("the kit on the target was left as it was: {why}");
+        failed.push(format!("the kit on the target was left as it was: {why}"));
+    }
+    if !failed.is_empty() {
+        bail!(failed.join("; "));
     }
     Ok(None)
 }
@@ -834,7 +856,9 @@ fn kept_on_target(
         .files_total
         .fetch_add(unplanned.len() as u64, Ordering::Relaxed);
     let mut copied = Vec::new();
-    for (rel, sha256) in exec::copy_personal(ctx, src, dst, &admitted)? {
+    // Nothing in kit-extra/ has a record.
+    let written = exec::copy_personal(ctx, src, dst, &admitted, None, &mut Vec::new())?;
+    for (rel, sha256) in written {
         let (size, mtime_ns) = meta[&rel];
         state.personal.insert(
             rel.clone(),

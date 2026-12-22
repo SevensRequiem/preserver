@@ -83,7 +83,7 @@ impl Record {
 }
 
 /// Archive-relative path to its records, newest last.
-pub(super) type Records = BTreeMap<String, Vec<Record>>;
+pub(crate) type Records = BTreeMap<String, Vec<Record>>;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Saved {
@@ -177,20 +177,25 @@ pub(crate) struct Book {
     path: PathBuf,
     lock: PathBuf,
     archive: PathBuf,
+    /// The archive is on FAT, where mtimes shift with the time zone.
+    pub(crate) fat: bool,
 }
 
 impl Book {
     /// `paths.mnt` is where `drive` is mounted.
     pub(crate) fn new(paths: &Paths, drive: &DriveId) -> Self {
+        let archive = paths.archive();
         Self {
             path: paths.verify.join(drive.key()).join("personal.json"),
             lock: paths.lock_file("verify-personal"),
-            archive: paths.archive(),
+            // Unknown is not FAT: a shifted mtime then reads as a change, which nothing repairs.
+            fat: platform::fs_type(&archive).is_ok_and(|t| t == "vfat"),
+            archive,
         }
     }
 
     /// Without the lock it is some writer's last whole save.
-    pub(super) fn load(&self) -> Result<Records> {
+    pub(crate) fn load(&self) -> Result<Records> {
         let ctx = || {
             format!(
                 "{}: the record of the personal archives; without it verify would take them as \
@@ -265,8 +270,18 @@ impl Book {
         Ok(())
     }
 
+    /// The hashes a file may have if nothing wrote it since it was recorded, by the rule `judge`
+    /// goes by. Empty when nothing says what it should hold.
+    pub(crate) fn sums(&self, rel: &str, known: &[Record]) -> Vec<String> {
+        let now = self.stat(rel).ok().flatten();
+        if !now.is_some_and(|now| known.iter().any(|r| r.stat.same(now, self.fat))) {
+            return Vec::new();
+        }
+        known.iter().map(|r| r.sha256.clone()).collect()
+    }
+
     /// The records and the stat of one file with no writer halfway through it.
-    pub(super) fn now(&self, rel: &str) -> Result<(Vec<Record>, io::Result<Option<Stat>>)> {
+    pub(crate) fn now(&self, rel: &str) -> Result<(Vec<Record>, io::Result<Option<Stat>>)> {
         let _lock = status::lock(&self.lock)?;
         let known = self.load()?.remove(rel).unwrap_or_default();
         Ok((known, self.stat(rel)))

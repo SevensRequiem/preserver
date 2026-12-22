@@ -3,6 +3,7 @@
 use super::*;
 use crate::public::versioned::SetFile;
 use crate::resolve::hex;
+use crate::scrub::personal::Tee;
 use crate::testutil::TempDir;
 use std::fmt::Write as _;
 use std::os::unix::fs::MetadataExt;
@@ -147,7 +148,32 @@ impl Fake {
             cluster: &|_| if cap.is_some() { 1 } else { 4096 },
             say: &say,
             kit_lock: &self.kit_lock(),
+            book: &|id, mnt| {
+                assert!(id.matches(PRIMARY) && mnt == self.primary());
+                self.book()
+            },
         })
+    }
+
+    /// The primary's records, as on FAT.
+    fn book(&self) -> Book {
+        let mut paths = crate::testutil::paths(self.tmp.path());
+        paths.mnt = self.primary();
+        let mut book = Book::new(&paths, &PRIMARY.parse().unwrap());
+        book.fat = true;
+        book
+    }
+
+    /// Writes a personal archive to the primary as a backup does.
+    fn back_up(&self, rel: &str, data: &[u8]) {
+        let dest = self.primary().join("preserver").join(rel);
+        let tmp = dest.with_extension("age.tmp");
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        let mut tee = Tee::create(&tmp).unwrap();
+        io::Write::write_all(&mut tee, data).unwrap();
+        self.book()
+            .publish(&tmp, &dest, tee.finish().unwrap())
+            .unwrap();
     }
 
     fn kit_lock(&self) -> PathBuf {
@@ -257,6 +283,107 @@ fn copies_everything_and_a_rerun_writes_nothing() {
         ino(&d.join("github-repos-personal/o/r.bundle.age")),
         personal
     );
+}
+
+/// Gives the file these bytes and its old mtime moved by `secs`.
+fn rewrite(path: &Path, data: &[u8], secs: u64) {
+    let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+    std::fs::write(path, data).unwrap();
+    let f = std::fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(mtime + Duration::from_secs(secs)).unwrap();
+}
+
+fn rot(path: &Path, secs: u64) {
+    let mut data = std::fs::read(path).unwrap();
+    data[0] ^= 1;
+    rewrite(path, &data, secs);
+}
+
+/// On vfat every mtime looks new after a time zone change, so the copy goes over all of them.
+#[test]
+fn rot_on_the_primary_never_replaces_the_targets_copy() {
+    const L0: &str = "local-personal/docs/2026-11/L0.tar.zst.age";
+    const BUNDLE: &str = "github-repos-personal/o/r/2026-11-01.bundle.age";
+    // It has no record.
+    const OLD: &str = "github-repos-personal/o/r.bundle.age";
+    const CHANGED: &str = "github-repos-personal/o/r/2026-11-02.bundle.age";
+    let f = Fake::new();
+    let src = f.primary().join("preserver");
+    for (rel, data) in [(L0, "level 0"), (BUNDLE, "a bundle"), (CHANGED, "another")] {
+        f.back_up(rel, data.as_bytes());
+    }
+    let job = f.copy(&["personal"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+
+    rot(&src.join(L0), 3600);
+    rot(&src.join(OLD), 3600);
+    // Written by something else: no quarter of an hour.
+    rot(&src.join(CHANGED), 600);
+    rewrite(&src.join(BUNDLE), b"a bundle", 3600);
+    let was = ino(&f.dst().join(BUNDLE));
+    for _ in 0..2 {
+        let job = f.copy(&["personal", "specs"]);
+        assert_eq!(job.state, JobState::Failed);
+        let error = job.error.unwrap();
+        assert!(error.contains("1 personal files are damaged"), "{error}");
+        assert!(error.contains(L0), "{error}");
+        assert_eq!(read(&f.dst().join(L0)), "level 0");
+        for rel in [BUNDLE, OLD, CHANGED] {
+            assert_eq!(
+                read(&f.dst().join(rel)),
+                read(&src.join(rel)),
+                "{rel} is copied"
+            );
+        }
+        assert_ne!(ino(&f.dst().join(BUNDLE)), was);
+        assert!(f.dst().join("public/specs/2026-11-01").is_dir());
+        assert!(!f.dst().join(exec::PERSONAL_TMP).exists());
+    }
+
+    // The target's copy is what mends it, and then there is nothing left to say.
+    std::fs::copy(f.dst().join(L0), src.join(L0)).unwrap();
+    let job = f.copy(&["personal", "specs"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+}
+
+/// The records are read once for a copy that may take hours.
+#[test]
+fn a_bundle_written_while_the_copy_runs_is_not_taken_for_rot() {
+    const BUNDLE: &str = "github-repos-personal/o/r/2026-11-01.bundle.age";
+    let f = Fake::new();
+    let src = f.primary().join("preserver");
+    let dst = f.dst();
+    let book = f.book();
+    f.back_up(BUNDLE, b"morning");
+    std::fs::create_dir_all(&dst).unwrap();
+    let prog = Prog::default();
+    let asked = AtomicUsize::new(0);
+    // Asked before every chunk, so the morning's file is open.
+    let stop = || {
+        if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+            // In place, as the bytes of a file half read change.
+            rot(&src.join(BUNDLE), 0);
+            f.back_up(BUNDLE, b"evening, longer");
+        }
+        false
+    };
+    let ctx = Ctx {
+        stop: &stop,
+        prog: &prog,
+        free: &|_| Ok((1 << 40, 1 << 41)),
+        floor: 0,
+        root: &dst,
+    };
+    let file = FileEnt {
+        rel: BUNDLE.into(),
+        len: 7,
+        sha256: String::new(),
+    };
+    let mut damaged = Vec::new();
+    let done = exec::copy_personal(&ctx, &src, &dst, &[file], Some(&book), &mut damaged).unwrap();
+    assert_eq!(damaged, Vec::<String>::new());
+    assert_eq!(done[0].1, hex(&Sha256::digest(b"evening, longer")));
+    assert_eq!(read(&dst.join(BUNDLE)), "evening, longer");
 }
 
 /// The models added in Settings are no catalog set, and config.toml may have dropped one since:

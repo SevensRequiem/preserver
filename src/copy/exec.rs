@@ -8,6 +8,7 @@ use super::plan::{Action, FileEnt, Have, SetStep};
 use crate::platform;
 use crate::public::versioned::{clear_other_stages, plain_dirs, read_set_file, version_dirs};
 use crate::resolve::hex;
+use crate::scrub::personal::{Book, Records};
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -42,6 +43,22 @@ impl std::fmt::Display for Vanished {
 }
 
 impl std::error::Error for Vanished {}
+
+/// A source file whose bytes are not the recorded ones.
+#[derive(Debug)]
+struct Rotted(String);
+
+impl std::fmt::Display for Rotted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} does not match its SHA256SUMS on the primary: the primary's copy is damaged, run 'preserver verify'",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Rotted {}
 
 /// Counters the lane shows as progress, and the stop flag it sets. Relaxed throughout: they
 /// carry no data, and the lane joins the copy thread before it reads them for the record.
@@ -123,11 +140,19 @@ fn remove_if_there(p: &Path) -> io::Result<()> {
 /// refused: the primary's copy rotted. The bytes land in `<dst>.copying`, which is synced,
 /// stamped with the source's mtime and renamed; on any failure it is deleted.
 pub(crate) fn copy_file(ctx: &Ctx, src: &Path, dst: &Path, expect: &str) -> Result<String> {
-    copy_file_via(ctx, src, dst, &copying(dst), expect)
+    let good = |got: &str| expect.is_empty() || got == expect;
+    copy_file_via(ctx, src, dst, &copying(dst), &good)
 }
 
-/// `copy_file` staging in `tmp`, which is deleted first: a name only the copy writes.
-fn copy_file_via(ctx: &Ctx, src: &Path, dst: &Path, tmp: &Path, expect: &str) -> Result<String> {
+/// `copy_file` staging in `tmp`, which is deleted first: a name only the copy writes. Bytes whose
+/// SHA-256 is not `good` are `Rotted`, and `dst` stays as it is.
+fn copy_file_via(
+    ctx: &Ctx,
+    src: &Path,
+    dst: &Path,
+    tmp: &Path,
+    good: &dyn Fn(&str) -> bool,
+) -> Result<String> {
     let mut from = match platform::open_regular(src) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(anyhow!(Vanished(src.display().to_string())));
@@ -169,11 +194,8 @@ fn copy_file_via(ctx: &Ctx, src: &Path, dst: &Path, tmp: &Path, expect: &str) ->
             ctx.prog.bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
         let got = hex(&h.finalize());
-        if !expect.is_empty() && got != expect {
-            bail!(
-                "{} does not match its SHA256SUMS on the primary: the primary's copy is damaged, run 'preserver verify'",
-                src.display()
-            );
+        if !good(&got) {
+            return Err(anyhow!(Rotted(src.display().to_string())));
         }
         to.set_modified(meta.modified()?)?;
         to.sync_all()?;
@@ -230,15 +252,23 @@ pub(crate) fn verify(files: &[(PathBuf, String)]) -> Result<()> {
 pub(crate) const PERSONAL_TMP: &str = ".state/personal.copying";
 
 /// Personal files are only added and replaced, never deleted: the target may be the last
-/// copy of something the primary has lost. Returns `(rel, sha256)` per file written.
+/// copy of something the primary has lost. So a file that rotted on the primary replaces nothing
+/// either: one nothing wrote since it was recorded in `book` has to hold what the record says, or
+/// it is named in `damaged` and the rest goes on. Returns `(rel, sha256)` per file written.
 pub(crate) fn copy_personal(
     ctx: &Ctx,
     src: &Path,
     dst: &Path,
     files: &[FileEnt],
+    book: Option<&Book>,
+    damaged: &mut Vec<String>,
 ) -> Result<Vec<(String, String)>> {
     let mut written = Vec::new();
     let mut check = Vec::new();
+    let known = match book {
+        Some(b) if !files.is_empty() => b.load()?,
+        _ => Records::new(),
+    };
     let tmp = dst.join(PERSONAL_TMP);
     if !files.is_empty() {
         ensure_dir(dst, ".state")?;
@@ -246,9 +276,31 @@ pub(crate) fn copy_personal(
     for f in files {
         let parent = f.rel.rsplit_once('/').map_or("", |(p, _)| p);
         let to = ensure_dir(dst, parent)?.join(f.rel.rsplit('/').next().unwrap_or(&f.rel));
-        let h = copy_file_via(ctx, &src.join(&f.rel), &to, &tmp, "")?;
-        check.push((to, h.clone()));
-        written.push((f.rel.clone(), h));
+        let from = src.join(&f.rel);
+        let mut want = match (book, known.get(&f.rel)) {
+            (Some(b), Some(known)) => b.sums(&f.rel, known),
+            _ => Vec::new(),
+        };
+        let h = loop {
+            let good = |got: &str| want.is_empty() || want.iter().any(|w| w == got);
+            match copy_file_via(ctx, &from, &to, &tmp, &good) {
+                Err(e) if e.is::<Rotted>() => {}
+                r => break Some(r?),
+            }
+            // A backup may have replaced it, or be about to, since the records were read.
+            let Some(b) = book else { break None };
+            let now = b.sums(&f.rel, &b.now(&f.rel)?.0);
+            if now == want {
+                break None;
+            }
+            want = now;
+        };
+        if let Some(h) = h {
+            check.push((to, h.clone()));
+            written.push((f.rel.clone(), h));
+        } else {
+            damaged.push(f.rel.clone());
+        }
     }
     if !check.is_empty() {
         let changed = platform::with_parents(dst, check.iter().map(|(p, _)| p.as_path()));
