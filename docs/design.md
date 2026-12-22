@@ -433,7 +433,7 @@ On the host: `~/.config/preserver/{config.toml,drives.d/,personal/{identity.age,
 **Local-folder format (new, because the `tar` crate can't write GNU `--listed-incremental` dumps):**
 - Layout: `<name>/YYYY-MM/{L0,Dnn}.tar.zst.age`.
 - The first entry is `.preserver/manifest.tsv`: a header line (`preserver-manifest`, version, this archive's id, the id of its level 0 or `-`) and one line per path present (kind, mode, size, mtime ns, ctime ns, escaped path). Dnn holds the entries whose line differs from the L0 index.
-- The index is the L0's manifest, kept in `~/.local/state/preserver/local/<name>/YYYY-MM.L0.idx`. A level 0 whose index is gone gets no differentials: the month's folder has to be moved aside.
+- The index is the L0's manifest, kept in `~/.local/state/preserver/local/<name>/YYYY-MM.L0.idx`. It is written before the archive is renamed, as `YYYY-MM.L0.idx.<sha256 of the archive>`, and gets its name after: a run that dies in between leaves the index of the level 0 before it, which `verify --repair` may put back, and the next run finishes the rename once the recorded level 0 is the one in place. A level 0 whose index is gone gets no differentials: the month's folder has to be moved aside.
 - Restore takes modes and times from the manifest, never writes through a symlink, and skips (and reports, with a non-zero exit) symlinks whose target is absolute, climbs above the target directory, or has a `..` after a plain name (a link it passes through could lead out).
 - GNU tar can still extract the archives, just without applying deletions.
 

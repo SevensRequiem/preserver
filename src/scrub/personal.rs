@@ -76,7 +76,7 @@ impl Stat {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Record {
-    pub(super) sha256: String,
+    pub(crate) sha256: String,
     #[serde(flatten)]
     pub(super) stat: Stat,
     /// Saved before the rename and not settled since: this file may never have had its name.
@@ -253,16 +253,30 @@ impl Book {
         }
     }
 
-    /// Renames a finished archive into place, its record first: a file under its name always
-    /// has one.
-    pub(crate) fn publish(&self, tmp: &Path, dest: &Path, new: Record) -> Result<()> {
-        let rel = dest.strip_prefix(&self.archive)?;
-        let rel = rel
+    fn rel(&self, dest: &Path) -> Result<String> {
+        Ok(dest
+            .strip_prefix(&self.archive)?
             .iter()
             .map(|c| c.to_str())
             .collect::<Option<Vec<_>>>()
             .with_context(|| format!("{} is not UTF-8", dest.display()))?
-            .join("/");
+            .join("/"))
+    }
+
+    /// The sha256 of an archive's newest record, and whether the file is still as recorded.
+    pub(crate) fn newest(&self, dest: &Path) -> Result<Option<(String, bool)>> {
+        let rel = self.rel(dest)?;
+        let newest = self.load()?.remove(&rel).and_then(|mut r| r.pop());
+        Ok(newest.map(|r| {
+            let as_was = self.untouched(&rel, &r, false);
+            (r.sha256, as_was)
+        }))
+    }
+
+    /// Renames a finished archive into place, its record first: a file under its name always
+    /// has one.
+    pub(crate) fn publish(&self, tmp: &Path, dest: &Path, new: Record) -> Result<()> {
+        let rel = self.rel(dest)?;
         let _lock = status::lock(&self.lock)?;
         let mut files = self.load()?;
         files.entry(rel.clone()).or_default().push(Record {

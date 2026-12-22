@@ -416,7 +416,8 @@ fn write_archive(
 }
 
 /// Writes one archive of `entries` to `dest`, visible only once it is complete and synced.
-/// `before_rename` runs in between, for state that must exist before the archive does.
+/// `before_rename` runs in between, for state that must exist before the archive does: it gets
+/// the entries left out and the archive's sha256.
 fn publish(
     book: &Book,
     recipients: &[x25519::Recipient],
@@ -424,12 +425,12 @@ fn publish(
     root: &Path,
     manifest: &[u8],
     entries: &[&Found],
-    before_rename: impl FnOnce(&[usize]) -> Result<()>,
+    before_rename: impl FnOnce(&[usize], &str) -> Result<()>,
 ) -> Result<()> {
     let tmp = tmp_name(dest);
     let done =
         write_archive(recipients, &tmp, root, manifest, entries).and_then(|(left_out, r)| {
-            before_rename(&left_out)?;
+            before_rename(&left_out, &r.sha256)?;
             book.publish(&tmp, dest, r)
         });
     if done.is_err() {
@@ -463,6 +464,38 @@ fn month_dir(paths: &Paths, folder: &LocalFolder, month: &str) -> PathBuf {
     paths.local_dest().join(&folder.name).join(month)
 }
 
+/// Where the index of the level 0 with this sha256 waits until that one has its name.
+fn staged_index(index: &Path, sha256: &str) -> PathBuf {
+    let mut name = index.as_os_str().to_owned();
+    name.push(".");
+    name.push(sha256);
+    PathBuf::from(name)
+}
+
+/// Gives the index of the level 0 in place its name, if a run that published it was killed before
+/// it could. One whose archive never got there is never taken: `verify --repair` may have put the
+/// level 0 before it back, whose index is the one that has the name.
+fn adopt_index(book: &Book, l0: &Path, index: &Path) -> Result<()> {
+    let Some((sha256, in_place)) = book.newest(l0)? else {
+        return Ok(());
+    };
+    let staged = staged_index(index, &sha256);
+    if !staged.exists() {
+        return Ok(());
+    }
+    if !in_place {
+        bail!(
+            "{} is not the level 0 that was written last; run 'preserver verify' first",
+            l0.display()
+        );
+    }
+    std::fs::rename(&staged, index)?;
+    if let Some(dir) = index.parent() {
+        platform::sync_dir(dir)?;
+    }
+    Ok(())
+}
+
 /// A level 0 is taken each month; every later run that month is a differential against it.
 fn backup_folder(
     paths: &Paths,
@@ -485,31 +518,43 @@ fn backup_folder(
     if !l0.exists() {
         let manifest = manifest_bytes(&id, None, found.iter());
         let src = &folder.path;
-        publish(book, recipients, &l0, src, &manifest, &all, |left_out| {
-            // The index is written first and synced: a level 0 without it could never get a differential.
-            let archived = found
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| !left_out.contains(i))
-                .map(|(_, f)| f);
-            let tmp = tmp_name(&index);
-            remove_stale(&tmp)?;
-            let mut file = platform::private_file_new(&tmp)?;
-            file.write_all(&manifest_bytes(&id, None, archived))?;
-            file.sync_all()?;
-            std::fs::rename(&tmp, &index)?;
-            platform::sync_dir(&state)?;
-            Ok(())
-        })?;
+        publish(
+            book,
+            recipients,
+            &l0,
+            src,
+            &manifest,
+            &all,
+            |left_out, sha256| {
+                // The index is written first and synced: a level 0 without it could never get a
+                // differential. It gets its name after the archive, so whatever stops the run in
+                // between, the index of a lost level 0 is there for when that one comes back.
+                let archived = found
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !left_out.contains(i))
+                    .map(|(_, f)| f);
+                let tmp = tmp_name(&index);
+                remove_stale(&tmp)?;
+                let mut file = platform::private_file_new(&tmp)?;
+                file.write_all(&manifest_bytes(&id, None, archived))?;
+                file.sync_all()?;
+                std::fs::rename(&tmp, staged_index(&index, sha256))?;
+                platform::sync_dir(&state)?;
+                Ok(())
+            },
+        )?;
+        adopt_index(book, &l0, &index)?;
         for entry in std::fs::read_dir(&state)? {
             let old = entry?.path();
-            if old != index && old.to_string_lossy().ends_with(".L0.idx") {
+            if old != index && old.to_string_lossy().contains(".L0.idx") {
                 let _ = std::fs::remove_file(old);
             }
         }
         return Ok(());
     }
 
+    adopt_index(book, &l0, &index)?;
     let base = match std::fs::read(&index) {
         Ok(data) => parse_manifest(&data).with_context(|| index.display().to_string())?,
         Err(e) if e.kind() == ErrorKind::NotFound => bail!(
@@ -526,15 +571,9 @@ fn backup_folder(
     let dest = dir.join(format!("D{:02}.tar.zst.age", next_differential(&dir)?));
     let manifest = manifest_bytes(&id, Some(&base.id), found.iter());
     let src = &folder.path;
-    publish(
-        book,
-        recipients,
-        &dest,
-        src,
-        &manifest,
-        &changed,
-        |_| Ok(()),
-    )
+    publish(book, recipients, &dest, src, &manifest, &changed, |_, _| {
+        Ok(())
+    })
 }
 
 /// Backs up every folder. One failing folder does not stop the rest; a stop does, between
@@ -1120,6 +1159,60 @@ mod tests {
         let err = s.try_backup(DAY2).unwrap_err();
         assert!(format!("{err:#}").contains("move"), "{err:#}");
         assert!(!s.archive("2026-11", "D01").exists());
+    }
+
+    /// The level 0 is lost, the run that writes another dies before that one is recorded, and
+    /// `verify --repair` puts the old one back.
+    #[test]
+    fn a_level_0_that_came_back_keeps_its_own_index() {
+        let s = setup();
+        s.write("a.txt", "one", 1_000);
+        s.backup(DAY1);
+        let l0 = s.archive("2026-11", "L0");
+        let kept = s.tmp.path().join("kept");
+        std::fs::rename(&l0, &kept).unwrap();
+        s.write("b.txt", "only in the second", 2_000);
+        // The record cannot be saved.
+        let block = s.paths.verify.join(drive().key()).join("personal.json.tmp");
+        std::fs::create_dir(&block).unwrap();
+        s.try_backup(DAY2).unwrap_err();
+        assert!(!l0.exists());
+        std::fs::remove_dir(&block).unwrap();
+
+        std::fs::rename(&kept, &l0).unwrap();
+        s.backup(DAY3);
+        let out = s.restore("2026-11", "D01");
+        assert_eq!(tree(&out), tree(&s.folder.path));
+    }
+
+    #[test]
+    fn a_run_killed_before_the_index_got_its_name_is_finished_by_the_next() {
+        let s = setup();
+        s.write("a.txt", "one", 1_000);
+        s.backup(DAY1);
+        let index = s.paths.local_state.join("docs/2026-11.L0.idx");
+        let old = std::fs::read(&index).unwrap();
+        std::fs::remove_file(s.archive("2026-11", "L0")).unwrap();
+        s.write("a.txt", "two!", 2_000);
+        s.backup(DAY2);
+        let book = Book::new(&s.paths, &drive());
+        let l0 = s.archive("2026-11", "L0");
+        let (sha256, _) = book.newest(&l0).unwrap().unwrap();
+        std::fs::rename(&index, staged_index(&index, &sha256)).unwrap();
+        std::fs::write(&index, old).unwrap();
+
+        // Not for a level 0 that is not the recorded one.
+        let mtime = std::fs::metadata(&l0).unwrap().modified().unwrap();
+        set_mtime(&l0, 1_000);
+        let err = s.try_backup(DAY3).unwrap_err();
+        assert!(format!("{err:#}").contains("preserver verify"), "{err:#}");
+        File::open(&l0).unwrap().set_modified(mtime).unwrap();
+
+        s.backup(DAY3);
+        let out = s.restore("2026-11", "D01");
+        assert_eq!(tree(&out), tree(&s.folder.path));
+        let left = std::fs::read_dir(s.paths.local_state.join("docs")).unwrap();
+        assert_eq!(left.count(), 1, "only the index");
     }
 
     #[test]
