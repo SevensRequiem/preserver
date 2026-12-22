@@ -1606,6 +1606,33 @@ fn a_personal_file_without_a_record_is_a_baseline() {
 }
 
 #[test]
+fn a_baseline_is_not_taken_from_one_bad_read() {
+    let fx = Fx::new();
+    fx.put(BUNDLE, b"a bundle");
+    let bad = Cell::new(false);
+    let flip = |to: bool| {
+        if bad.replace(to) != to {
+            fx.rot(BUNDLE);
+        }
+    };
+    // Asked before the file, before its bytes and before its end; what follows is another read.
+    let asked = Cell::new(0);
+    let sum = fx.run_with(&|| true, &|| {
+        asked.set(asked.get() + 1);
+        flip(asked.get() <= 3);
+        false
+    });
+    flip(false);
+    let sum = sum.unwrap();
+    assert_eq!((kinds(&sum.bad), sum.baseline), (vec![], 0));
+    assert_eq!(fx.records(BUNDLE), []);
+
+    assert_eq!(fx.run().baseline, 1);
+    assert_eq!(fx.records(BUNDLE)[0].sha256, sha(b"a bundle"));
+    assert_eq!(fx.found(), []);
+}
+
+#[test]
 fn a_repo_may_be_named_like_a_file_that_is_left_out() {
     let fx = Fx::new();
     let names = [

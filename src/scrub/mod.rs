@@ -916,9 +916,7 @@ impl Run<'_> {
         }))
     }
 
-    /// Reads one personal file and holds it to its records.
-    fn look_personal(&mut self, at: &Pos) -> Result<Option<Finding>> {
-        let rel = at.path();
+    fn read_personal(&mut self, at: &Pos) -> Result<io::Result<personal::Record>> {
         let mut buf = std::mem::take(&mut self.buf);
         self.stat = None;
         let now = self.read(at, |r, _| {
@@ -927,7 +925,28 @@ impl Run<'_> {
             Ok(personal::Record::new(hash_all(r, &mut buf)?, stat))
         });
         self.buf = buf;
-        let now = now?;
+        now
+    }
+
+    /// Reads one personal file and holds it to its records. One without a record is read twice:
+    /// a wrong baseline would make a good file look damaged from then on.
+    fn look_personal(&mut self, at: &Pos) -> Result<Option<Finding>> {
+        let rel = at.path();
+        let now = self.read_personal(at)?;
+        if let Ok(first) = &now
+            && self.known.get(&rel).is_none_or(Vec::is_empty)
+        {
+            let again = self.read_personal(at)?;
+            if !again.as_ref().is_ok_and(|r| r == first) {
+                let second = again.map_or_else(|e| e.to_string(), |r| r.sha256);
+                tracing::warn!(
+                    "{rel} read differently twice (first: {}, then: {second}): being written, or \
+                     suspect the cable, the port or the RAM; its baseline is left for a later run",
+                    first.sha256
+                );
+                return Ok(None);
+            }
+        }
         let known = self.known.get(&rel).map_or(&[][..], Vec::as_slice);
         let kind = match personal::judge(known, &now, self.fat) {
             Verdict::Good => return Ok(None),
