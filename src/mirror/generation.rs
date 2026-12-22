@@ -1684,8 +1684,9 @@ impl Gen {
         }
         for w in self.want.iter().filter(|w| w.incoming) {
             let (p, from) = (&w.entry.path, self.dest(w));
-            if !holds(&from, w.entry.check)? {
-                // Its line in done.tsv vouches for it, so left there it would fail every run.
+            if !sound(&from, w.entry.check) {
+                // Its line in done.tsv vouches for it, so left there it would fail every run,
+                // one the drive cannot read any more too.
                 remove_any(&from)?;
                 bail!("{p}: the staged file no longer matches; the next run fetches it again");
             }
@@ -2730,6 +2731,38 @@ mod tests {
             assert_eq!(up.take_hits(), want);
             assert_eq!(visible(tree), good);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_staged_file_that_cannot_be_read_is_fetched_again() {
+        let tmp = TempDir::new();
+        let tree = &tmp.path().join("tree");
+        let mut up = Up::default();
+        let a = up.publish(&AB, "1");
+        let staged = stage_dir(tree, &gen_of(&a)).join("incoming/pool/a");
+        assert_eq!(drive(tree, a, &mut up), End::Committed);
+        let good = visible(tree);
+        fs::write(tree.join("pool/a"), b"aXa").unwrap();
+        fs::write(tree.join("pool/b/c"), b"longer").unwrap();
+        let suspects = ["pool/a", "pool/b/c"];
+        let a = up.publish(&AB, "1");
+        up.files.remove("pool/b/c");
+        assert_eq!(heal(tree, a, &mut up, &suspects, 5), End::Stopped);
+        lock(&staged);
+        if fs::File::open(&staged).is_ok() {
+            return; // root reads it anyway
+        }
+        let mut g = begin(tree, BASE, up.publish(&AB, "1")).unwrap();
+        g.suspects = suspects.map(String::from).into();
+        let err = finish(g, &mut up, &mut test_walk, 5).unwrap_err();
+        assert!(err.to_string().contains("fetches it again"), "{err:#}");
+        assert_eq!(fs::read(tree.join("pool/a")).unwrap(), b"aXa");
+        up.take_hits();
+        let a = up.publish(&AB, "1");
+        assert_eq!(heal(tree, a, &mut up, &suspects, 5), End::Committed);
+        assert_eq!(up.take_hits(), ["pool/a"]);
+        assert_eq!(visible(tree), good);
     }
 
     #[cfg(unix)]
