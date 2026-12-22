@@ -1195,9 +1195,10 @@ est = 2.2
 name = "qwen35-0.8b"
 kind = "hf"
 repo = "unsloth/Qwen3.5-0.8B-GGUF"
-assets = ["*-Q8_0.gguf"]
+# BF16: the full-precision parent ~/Projects/rust/ai's registry imports and quantizes itself.
+assets = ["Qwen3.5-0.8B-Q8_0.gguf", "Qwen3.5-0.8B-BF16.gguf"]
 license = "Apache-2.0"
-est = 0.9
+est = 2.5
 
 [[set.source]]
 name = "whisper"
