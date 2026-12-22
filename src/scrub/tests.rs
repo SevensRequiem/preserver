@@ -1606,6 +1606,28 @@ fn a_personal_file_without_a_record_is_a_baseline() {
 }
 
 #[test]
+fn a_repo_may_be_named_like_a_file_that_is_left_out() {
+    let fx = Fx::new();
+    let names = [
+        "a.copying",
+        "a.tmp",
+        "desktop.ini",
+        "Thumbs.db",
+        "._x",
+        ".github",
+    ];
+    for name in names {
+        fx.put(
+            &format!("github-repos-personal/o/{name}/2026-12-01.bundle.age"),
+            b"sealed",
+        );
+    }
+    fx.put("github-repos-personal/.Trashes/501/old.age", b"thrown away");
+    let sum = fx.run();
+    assert_eq!((sum.files, sum.baseline), (6, 6));
+}
+
+#[test]
 fn a_month_moved_aside_is_missing_until_it_is_accepted() {
     let fx = Fx::new();
     let month = "local-personal/docs/2026-12";

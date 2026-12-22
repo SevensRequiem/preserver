@@ -400,18 +400,23 @@ struct Listed {
 /// a listed name wins over this check.
 pub(crate) fn litter(name: &str) -> bool {
     name.starts_with("._")
-        || [
-            ".DS_Store",
-            ".Spotlight-V100",
-            ".Trashes",
-            ".fseventsd",
-            ".TemporaryItems",
-            "Thumbs.db",
-            "desktop.ini",
-            "System Volume Information",
-        ]
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(name))
+        || litter_dir(name)
+        || [".DS_Store", "Thumbs.db", "desktop.ini"]
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// The ones of them that are directories.
+pub(crate) fn litter_dir(name: &str) -> bool {
+    [
+        ".Spotlight-V100",
+        ".Trashes",
+        ".fseventsd",
+        ".TemporaryItems",
+        "System Volume Information",
+    ]
+    .iter()
+    .any(|n| n.eq_ignore_ascii_case(name))
 }
 
 /// Parses `<sha256>  <path>` lines; any malformed line refuses the whole file. Every line the

@@ -319,7 +319,7 @@ impl Book {
 }
 
 /// The files of a unit, relative to it, and what could not be listed. Links are left out, and
-/// what a writer is busy with (`.tmp`, `.copying`) or a desktop leaves behind.
+/// files a writer is busy with (`.tmp`, `.copying`) or a desktop leaves behind.
 pub(super) fn walk(dir: &Path) -> (BTreeSet<String>, Vec<String>) {
     let (mut files, mut errs) = (BTreeSet::new(), Vec::new());
     let mut dirs = vec![String::new()];
@@ -331,10 +331,15 @@ pub(super) fn walk(dir: &Path) -> (BTreeSet<String>, Vec<String>) {
                     errs.push(format!("{rel}: a name that is not UTF-8"));
                     continue;
                 };
-                let busy = Path::new(&name)
-                    .extension()
-                    .is_some_and(|x| x == "tmp" || x == "copying");
-                if busy || kit::litter(&name) {
+                let t = e.file_type()?;
+                // A repo or a folder may be called `site.tmp` or `desktop.ini`.
+                let skip = if t.is_dir() {
+                    kit::litter_dir(&name)
+                } else {
+                    let ext = Path::new(&name).extension();
+                    ext.is_some_and(|x| x == "tmp" || x == "copying") || kit::litter(&name)
+                };
+                if skip {
                     continue;
                 }
                 let path = if rel.is_empty() {
@@ -342,7 +347,6 @@ pub(super) fn walk(dir: &Path) -> (BTreeSet<String>, Vec<String>) {
                 } else {
                     format!("{rel}/{name}")
                 };
-                let t = e.file_type()?;
                 if t.is_dir() {
                     dirs.push(path);
                 } else if t.is_file() {
