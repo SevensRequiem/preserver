@@ -5,7 +5,13 @@ use crate::public::Public;
 use crate::queue::{JobKind, JobState, Store};
 use crate::testutil::{TempDir, git, paths};
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(unix)]
+mod jobs;
+
+/// The key of a run no job stands behind.
+const BY_HAND: &str = "cli";
 const V1: &str = "2026-12-01";
 const V2: &str = "2026-12-08-2";
 
@@ -65,10 +71,13 @@ impl Fx {
         run(&Env {
             paths: &self.paths,
             drive: &self.drive,
+            id: BY_HAND,
+            full: true,
             wanted: &|u| !self.unwanted.borrow().iter().any(|x| x == u),
             here,
             stop,
             say: &|line| self.said.borrow_mut().push(line.into()),
+            progress: &|_| {},
         })
     }
 

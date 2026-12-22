@@ -53,7 +53,11 @@ pub(crate) fn label(kind: &JobKind) -> &'static str {
     match kind {
         JobKind::Local => "local folders",
         JobKind::Github { .. } => "GitHub",
-        JobKind::Set { .. } | JobKind::Mirror { .. } | JobKind::Copy { .. } | JobKind::Kit => "job",
+        JobKind::Set { .. }
+        | JobKind::Mirror { .. }
+        | JobKind::Copy { .. }
+        | JobKind::Kit
+        | JobKind::Verify { .. } => "job",
     }
 }
 
@@ -126,7 +130,8 @@ pub(crate) fn work(paths: &Paths, store: &Store, env: &Env, pass: Pass) -> Resul
     }
 }
 
-fn blocked(at: &DriveAt) -> Option<BlockReason> {
+/// Why a job whose drive is there or not cannot run.
+pub(crate) fn blocked(at: &DriveAt) -> Option<BlockReason> {
     match at {
         DriveAt::Mounted(r) if r.exists() => None,
         DriveAt::Unmounted => Some(BlockReason::Unmounted),

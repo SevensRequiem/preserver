@@ -4,8 +4,8 @@
 //! `status/*.json` out, no socket.
 //!
 //! Threads: main (event loop, holds `preserver-daemon.lock` for life, turns due schedules and
-//! copy rules into jobs, mounts wanted drives as they are plugged in), the download, copy and
-//! personal lanes, the udisks watcher and the queue watcher. Each lane owns its pass; main only
+//! copy rules into jobs, mounts wanted drives as they are plugged in), the download, copy,
+//! personal and verify lanes, the udisks watcher and the queue watcher. Each lane owns its pass; main only
 //! sends it `Pass` values. Main is the only daemon code that mounts anything.
 
 use crate::config::{Config, DriveId};
@@ -13,7 +13,7 @@ use crate::paths::Paths;
 use crate::platform::{self, DriveEvent};
 use crate::queue::{JobKind, JobState, Pass, Store, Target};
 use crate::status::Status;
-use crate::{copy, personal, public, schedule};
+use crate::{copy, personal, public, schedule, scrub};
 use anyhow::{Context, Result, bail};
 use jiff::{Timestamp, Zoned};
 use std::fs::TryLockError;
@@ -63,6 +63,7 @@ pub(crate) fn run(paths: &Paths) -> Result<()> {
                 ("personal", &s.personal),
                 ("local", &s.local),
                 ("public", &s.public),
+                ("verify", &cfg.verify.every),
             ] {
                 if let Some(when) = when {
                     tracing::info!("schedule: {name} {when}");
@@ -91,6 +92,7 @@ pub(crate) fn run(paths: &Paths) -> Result<()> {
         spawn_lane(paths, "download", public::daemon_pass)?,
         spawn_lane(paths, "copy", copy::daemon_pass)?,
         spawn_lane(paths, "personal", personal::lane::daemon_pass)?,
+        spawn_lane(paths, "verify", scrub::lane::daemon_pass)?,
     ];
 
     let mut swept = Instant::now();

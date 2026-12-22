@@ -116,6 +116,36 @@ pub(crate) struct Config {
     pub local: Vec<LocalFolder>,
     #[serde(default)]
     pub schedule: Schedules,
+    #[serde(default)]
+    pub verify: Verify,
+}
+
+/// `[verify]`: a table of its own because a binary from before it ignores a top-level table it
+/// does not know, but refuses an unknown key in `[schedule]` and would then back up nothing.
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct Verify {
+    /// When the daemon reads the next quarter of the archive back; `None` is `"off"`.
+    #[serde(deserialize_with = "schedule_or_off")]
+    pub every: Option<Schedule>,
+}
+
+impl Default for Verify {
+    fn default() -> Self {
+        Self {
+            every: Some(Schedule::Every(168 * 3600)),
+        }
+    }
+}
+
+fn schedule_or_off<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Schedule>, D::Error> {
+    let s = String::deserialize(d)?;
+    if s == "off" {
+        return Ok(None);
+    }
+    s.parse()
+        .map(Some)
+        .map_err(|e: anyhow::Error| serde::de::Error::custom(format!("{e:#}, or \"off\"")))
 }
 
 /// `[schedule]`: unset kinds are never queued by the daemon. A typo is an error, not a backup
@@ -706,6 +736,40 @@ mod tests {
         for bad in ["pubic = \"03:00\"", "local = \"25:00\"", "local = 130"] {
             let text = format!("owners = [\"a\"]\n{UUID}\n[schedule]\n{bad}\n");
             assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn verify_is_on_by_default_and_an_older_binary_ignores_its_table() {
+        let every = |table: &str| {
+            Config::parse(&format!("owners = [\"a\"]\n{UUID}\n{table}\n")).map(|c| c.verify.every)
+        };
+        let week = Some(Schedule::Every(168 * 3600));
+        for (table, want) in [
+            ("", week),
+            ("[verify]", week),
+            (
+                "[verify]\nevery = \"24:00:00\"",
+                Some(Schedule::Every(86_400)),
+            ),
+            (
+                "[verify]\nevery = \"01:30\"",
+                Some("01:30".parse().unwrap()),
+            ),
+            ("[verify]\nevery = \"off\"", None),
+            // What a binary from before `[verify]` does with it.
+            ("[from_the_future]\nevery = \"off\"", week),
+        ] {
+            assert_eq!(every(table).unwrap(), want, "{table}");
+        }
+        for bad in [
+            "[verify]\nevry = \"off\"",
+            "[verify]\nevery = \"never\"",
+            "[verify]\nevery = false",
+            // Why it has a table of its own.
+            "[schedule]\nfrom_the_future = \"off\"",
+        ] {
+            assert!(every(bad).is_err(), "{bad}");
         }
     }
 

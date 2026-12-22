@@ -42,6 +42,8 @@ fn print(jobs: &[Job]) {
             JobKind::Github { .. } => "github".to_string(),
             JobKind::Local => "local folders".to_string(),
             JobKind::Kit => "kit".to_string(),
+            JobKind::Verify { full: true } => "verify".to_string(),
+            JobKind::Verify { full: false } => "verify a quarter".to_string(),
         };
         println!(
             "{:<28} {:<24} {:>4} {:>5}/{:<5} {:>7}/{:<8}  {what}{}",

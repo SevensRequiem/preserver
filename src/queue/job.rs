@@ -38,6 +38,11 @@ pub(crate) enum JobKind {
     /// The recovery kit: the catalog's `[kit]` fetched into `.state/kit/`. Serialized as
     /// `"kit"`; an older binary cannot parse that and skips the file (`Store::jobs`).
     Kit,
+    /// `preserver verify`: reads the archive back, all of it or the next quarter. Two jobs, so
+    /// that a person's full run does not wait for a paused weekly one.
+    Verify {
+        full: bool,
+    },
 }
 
 /// Where a copy goes: a drive (by filesystem id, wherever it is mounted) or a plain directory.
@@ -120,6 +125,7 @@ pub(crate) enum Lane {
     Download,
     Copy,
     Personal,
+    Verify,
 }
 
 impl JobKind {
@@ -128,6 +134,7 @@ impl JobKind {
             Self::Set { .. } | Self::Mirror { .. } | Self::Kit => Lane::Download,
             Self::Copy { .. } => Lane::Copy,
             Self::Github { .. } | Self::Local => Lane::Personal,
+            Self::Verify { .. } => Lane::Verify,
         }
     }
 
@@ -319,5 +326,22 @@ mod tests {
         let jobs = store.jobs().unwrap();
         assert_eq!(jobs.len(), 1, "an unknown kind is skipped, not an error");
         assert_eq!(jobs[0].id, kit.id);
+
+        // A verify job is an object, which an unknown kind of may be too.
+        let verify = JobKind::Verify { full: false };
+        let text = serde_json::to_string(&verify).unwrap();
+        assert_eq!(text, r#"{"verify":{"full":false}}"#);
+        let k: JobKind = serde_json::from_str(&text).unwrap();
+        assert_eq!((k.lane(), &k), (Lane::Verify, &verify));
+        assert!(!k.same(&JobKind::Verify { full: true }));
+        let job = store.create(&verify, &drive, 1).unwrap();
+        let future = serde_json::to_string(&job)
+            .unwrap()
+            .replace(r#""verify":"#, r#""from_the_future":"#)
+            .replace(&job.id, "0-0-2");
+        assert!(future.contains(r#"{"from_the_future":{"full":false}}"#));
+        std::fs::write(dir.join("0-0-2.json"), future).unwrap();
+        let ids: Vec<String> = store.jobs().unwrap().into_iter().map(|j| j.id).collect();
+        assert_eq!(ids, [kit.id, job.id]);
     }
 }

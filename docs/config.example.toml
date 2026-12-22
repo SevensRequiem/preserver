@@ -59,6 +59,12 @@ path = "/home/you/Documents"
 # local = "01:30"
 # public = "03:00"
 
+# The daemon also reads a quarter of the archive back each week and compares it with its
+# checksums, without being asked. "every" takes the same two forms as above, or "off". This
+# table stands by itself: older versions of preserver refuse a key they do not know in [schedule].
+# [verify]
+# every = "168:00:00"
+
 # Copies to other drives are not configured here. 'preserver copy TARGET -t 24:00:00' keeps a
 # rule in copy.toml next to this file, which the daemon runs; 'copy --list' and 'copy --remove'
 # manage the rules. That file is written by preserver: edit it only through those commands.

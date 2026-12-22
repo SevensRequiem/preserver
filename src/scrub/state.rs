@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -95,7 +95,15 @@ impl Finding {
 pub(super) struct Round {
     pub start: Option<Pos>,
     pub wrapped: bool,
+    /// Every byte read, listed findings and second looks too.
     pub read: u64,
+    /// The length of the files the cursor passed, each counted once. A stop inside a file adds
+    /// nothing, so a run stopped over and over still gets through its budget.
+    #[serde(default)]
+    pub done: u64,
+    /// Where a rotating run ends, `None` for one that goes all the way round.
+    #[serde(default)]
+    pub budget: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,8 +127,10 @@ impl Record {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct State {
     v: u32,
-    /// The last file checked.
+    /// The last file checked, by any run: each goes on where the one before ended, so nothing
+    /// between two places it stood at was passed over.
     pub cursor: Option<Pos>,
+    /// The unfinished runs, by job id.
     pub runs: BTreeMap<String, Round>,
     /// The units seen on the drive, with the last time a run got to the end of each.
     pub units: BTreeMap<String, Option<Timestamp>>,
@@ -128,6 +138,10 @@ pub(super) struct State {
     /// (`<unit>/`) as first seen or accepted.
     pub records: BTreeMap<String, Record>,
     pub bad: Vec<Finding>,
+    /// The places in `bad` a notification was raised for. Saved apart from the findings, which
+    /// every run makes anew, so that a run killed before it could say so leaves it to the next.
+    #[serde(default)]
+    pub told: BTreeSet<Pos>,
 }
 
 impl Default for State {
@@ -139,6 +153,7 @@ impl Default for State {
             units: BTreeMap::new(),
             records: BTreeMap::new(),
             bad: Vec::new(),
+            told: BTreeSet::new(),
         }
     }
 }
@@ -252,6 +267,11 @@ impl StateFile {
         let _lock = status::lock(&self.lock)?;
         let mut st = self.load()?;
         let out = f(&mut st)?;
+        // One that healed is news when it goes bad again.
+        if !st.told.is_empty() {
+            let bad: BTreeSet<&Pos> = st.bad.iter().map(|f| &f.at).collect();
+            st.told.retain(|p| bad.contains(p));
+        }
         save(&self.path, &serde_json::to_vec(&st)?)
             .with_context(|| self.path.display().to_string())?;
         Ok(out)

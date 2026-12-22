@@ -252,6 +252,8 @@ fn job_label(j: &queue::Job) -> String {
         JobKind::Set { set } => (format!("Public {set}"), public()),
         JobKind::Mirror { set, source } => (format!("Public {set}/{source}"), public()),
         JobKind::Kit => ("Recovery kit".to_string(), public()),
+        JobKind::Verify { full: true } => ("Check the archive".to_string(), public()),
+        JobKind::Verify { full: false } => ("Check part of the archive".to_string(), public()),
         JobKind::Copy { target, .. } => (
             format!("Copy to {}", target.name()),
             percent(p).map_or_else(|| "copying".to_string(), |pc| format!("{pc}%")),
@@ -267,13 +269,14 @@ fn job_label(j: &queue::Job) -> String {
     format!("{name}: {what}")
 }
 
-/// Unfinished jobs, personal lane first, then downloads, then copies, each by priority. Every
-/// one can be canceled; a stopped one can be retried.
+/// Unfinished jobs, personal lane first, then downloads, copies and checks, each by priority.
+/// Every one can be canceled; a stopped one can be retried.
 fn job_items(jobs: &[queue::Job]) -> Vec<JobItem> {
     let lane = |j: &queue::Job| match j.kind.lane() {
         Lane::Personal => 0,
         Lane::Download => 1,
         Lane::Copy => 2,
+        Lane::Verify => 3,
     };
     let mut open: Vec<_> = jobs
         .iter()

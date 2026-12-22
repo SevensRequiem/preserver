@@ -35,11 +35,12 @@ preserver copy usb-label -t 24:00:00  # keep doing it daily whenever it's plugge
 preserver queue list                # jobs and their progress
 preserver queue retry ID
 preserver restore FILE.bundle.age DIR
-preserver verify                    # read the archive back, report damage
+preserver verify                    # read the whole archive back and check it
+preserver verify --list             # damage found so far
 preserver-gui                       # settings, progress, the same actions as the tray
 ```
 
-`personal`, `public` and `copy` add a job to the daemon's queue and return. Add `--foreground` to run the job in the terminal instead. To have the daemon run jobs on a timer, add a `[schedule]` table to the config:
+`personal`, `public`, `copy` and `verify` add a job to the daemon's queue and return. Add `--foreground` to run the job in the terminal instead. To have the daemon run jobs on a timer, add a `[schedule]` table to the config:
 
 ```toml
 [schedule]
@@ -47,6 +48,8 @@ personal = "24:00:00"   # interval since the last run
 local = "01:30"         # daily at a local time
 public = "03:00"
 ```
+
+The daemon also reads a quarter of the archive back each week and notifies you of damage. To change that, add `[verify]` with `every = "24:00:00"` or `every = "off"`.
 
 ## Layout
 

@@ -3,14 +3,17 @@
 //! (`state.rs`). The files form one ring ordered by unit, path and version with one persistent
 //! cursor, so a stopped run goes on where it was and no unit can starve another. A unit is a
 //! set with all its versions, the kit's inputs, the kit, a repo tree, a git mirror or a
-//! personal tree, whose hashes are on the host only (`personal.rs`).
+//! personal tree, whose hashes are on the host only (`personal.rs`). A run is a queue job
+//! (`lane.rs`): a full one goes once round, a rotating one reads a quarter of the archive.
 //!
 //! A mirror run may change a tree or a git mirror at any time: no lock is shared with it. Its
 //! commit is recognised instead (`Stamp`), and only damage in a tree that stood still counts.
 
+pub(crate) mod lane;
 pub(crate) mod personal;
 mod state;
 
+use crate::actions;
 use crate::catalog::{self, Catalog};
 use crate::config::{Config, DriveId, USER_MODELS};
 use crate::copy::exec::HashRead;
@@ -20,9 +23,9 @@ use crate::mirror::alpine::apk_holds;
 use crate::mirror::generation::{Tsv, journal_path, live_path, parse_tsv, path_cmp, read_header};
 use crate::mirror::{self, Check};
 use crate::paths::Paths;
-use crate::platform::{self, DriveAt};
+use crate::platform;
 use crate::public::gb;
-use crate::public::versioned::{SetFile, read_meta, regular_files};
+use crate::public::versioned::{SetFile, read_meta, read_set_file, regular_files};
 use crate::queue::{Job, JobKind, JobState, Store};
 use crate::resolve::hex;
 use crate::status;
@@ -38,8 +41,6 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const KIT: &str = "kit";
@@ -48,11 +49,10 @@ const SUMS: &str = "SHA256SUMS";
 const LIVE: &str = ".preserver/live.tsv";
 /// How often a tree a mirror run changed is listed again before it is left for the next run.
 const RELISTS: u32 = 3;
-/// The key of a run by hand among `State::runs`.
-const BY_HAND: &str = "cli";
+/// A rotating run reads one part in so many: at one a week every file is read once a month.
+const PARTS: u64 = 4;
 const CHUNK: usize = 1 << 20;
 const SAVE_EVERY: Duration = Duration::from_secs(10);
-const SAY_EVERY: Duration = Duration::from_secs(5);
 
 /// Why a run ended before it came round. What it had is saved and the next one goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,6 +75,10 @@ impl std::error::Error for Halt {}
 struct Env<'a> {
     paths: &'a Paths,
     drive: &'a DriveId,
+    /// The job, the run's key among `State::runs`.
+    id: &'a str,
+    /// Once round the ring, not one part in `PARTS`.
+    full: bool,
     /// Whether the catalog or the config still wants this unit on the drive.
     wanted: &'a dyn Fn(&str) -> bool,
     /// Whether the drive is still mounted where it was.
@@ -82,6 +86,18 @@ struct Env<'a> {
     /// Asked before every file and every chunk.
     stop: &'a dyn Fn() -> bool,
     say: &'a dyn Fn(&str),
+    /// Called before every file and after every chunk.
+    progress: &'a dyn Fn(&Passed),
+}
+
+/// How far a run is.
+struct Passed<'a> {
+    files: u64,
+    /// Of `total`, what the run set out to read. A little past it at the end of a rotating run,
+    /// which finishes its last file.
+    bytes: u64,
+    total: u64,
+    at: &'a Pos,
 }
 
 #[derive(Debug, Default)]
@@ -179,6 +195,7 @@ impl Read for Reading<'_, '_> {
         };
         self.run.sum.read += n as u64;
         self.run.round.read += n as u64;
+        self.run.into_file += n as u64;
         self.run.tick(self.at);
         Ok(n)
     }
@@ -205,6 +222,10 @@ struct Run<'a> {
     file: StateFile,
     cursor: Option<Pos>,
     round: Round,
+    /// What the round is to read, as far as listing sizes tells.
+    total: u64,
+    /// Read of the file that is open.
+    into_file: u64,
     /// Listed findings were read at the start of the run, not again in the ring.
     rechecked: BTreeSet<Pos>,
     seen: Vec<Seen>,
@@ -223,7 +244,6 @@ struct Run<'a> {
     /// Set while the kit lock is held: locks are never nested, so nothing is saved until then.
     hold: bool,
     saved: Instant,
-    said: Instant,
     buf: Vec<u8>,
     sum: Summary,
 }
@@ -446,12 +466,12 @@ impl Run<'_> {
             st.bad.truncate(MAX_FINDINGS);
             if gone {
                 self.cursor.clone_from(&st.cursor);
-                if let Some(round) = st.runs.get(BY_HAND) {
+                if let Some(round) = st.runs.get(self.env.id) {
                     self.round.clone_from(round);
                 }
             } else if !failing {
                 st.cursor.clone_from(&self.cursor);
-                st.runs.insert(BY_HAND.into(), self.round.clone());
+                st.runs.insert(self.env.id.into(), self.round.clone());
             }
             Ok(failing)
         })?;
@@ -465,15 +485,52 @@ impl Run<'_> {
         Ok(())
     }
 
-    fn tick(&mut self, at: &Pos) {
-        if self.said.elapsed() >= SAY_EVERY {
-            self.said = Instant::now();
-            (self.env.say)(&format!(
-                "{} files, {} read; at {}",
-                self.sum.files,
-                gb(self.round.read),
-                at.path()
-            ));
+    fn tick(&self, at: &Pos) {
+        (self.env.progress)(&Passed {
+            files: self.sum.files,
+            bytes: self.round.done + self.into_file,
+            total: self.total,
+            at,
+        });
+    }
+
+    /// Whether a rotating run has read its part. Asked before each file, so it ends with a whole
+    /// one, and the budget is at least a byte, so it reads at least one.
+    fn spent(&self) -> bool {
+        self.round.budget.is_some_and(|b| self.round.done >= b)
+    }
+
+    /// About how many bytes a round reads of a unit. A hard-linked file counts under each of
+    /// its names, as it does in `Round::done`. What cannot be listed counts as nothing: it is a
+    /// finding of its own.
+    fn size(&self, unit: &str) -> u64 {
+        let dir = self.archive.join(unit);
+        let walk = |dir: &Path| {
+            let mut files = Vec::new();
+            // Never through a link, which may lead anywhere.
+            if plain_dir(dir).is_ok_and(|there| there)
+                && let Err(e) = regular_files(dir, "", &mut files)
+            {
+                tracing::debug!("size of {unit}: {e:#}");
+            }
+            files.iter().map(|(_, len)| len).sum::<u64>()
+        };
+        match shape(unit) {
+            Shape::Versioned if unit != KIT => {
+                let versions = versions(&self.archive, unit).ok().flatten();
+                let size = |v: String| match read_set_file(&dir.join(&v).join("SET.toml")).bytes {
+                    0 => walk(&dir.join(v)),
+                    n => n,
+                };
+                let sizes = versions.into_iter().flatten().map(size);
+                sizes.fold(0, u64::saturating_add)
+            }
+            Shape::Repo => read_header(&live_path(&dir))
+                .ok()
+                .flatten()
+                .map_or(0, |h| h.bytes),
+            Shape::Git => walk(&dir.join("objects/pack")),
+            Shape::Versioned | Shape::Personal => walk(&dir),
         }
     }
 
@@ -880,6 +937,7 @@ impl Run<'_> {
         if let Err(e) = platform::drop_cache(&f) {
             tracing::debug!("drop cache of {}: {e}", at.path());
         }
+        self.into_file = 0;
         let mut r = Reading {
             run: self,
             at,
@@ -887,7 +945,9 @@ impl Run<'_> {
             stopped: false,
         };
         let out = go(&mut r, len);
-        if r.stopped {
+        let stopped = r.stopped;
+        self.into_file = 0;
+        if stopped {
             return Err(anyhow!(Halt::Stopped));
         }
         Ok(out)
@@ -1231,11 +1291,15 @@ impl Run<'_> {
             });
             self.sum.unlisted = extra.count() as u64;
         }
+        let mut went = entries.is_empty();
         for e in entries {
             let due = self.cursor.as_ref().is_none_or(|c| e.at > *c)
                 && !(self.round.wrapped && self.round.start.as_ref().is_some_and(|s| e.at > *s));
             if !due {
                 continue;
+            }
+            if self.spent() {
+                return Ok(true);
             }
             if !self.rechecked.contains(&e.at)
                 && let Some(bad) = self.check(e)?
@@ -1246,7 +1310,11 @@ impl Run<'_> {
                 self.pending.push(Change::File(e.at.clone(), Some(bad)));
                 self.flush(true)?;
             }
+            // By its length and not by what was read: a second look is no headway.
+            let len = std::fs::symlink_metadata(self.archive.join(e.at.path())).map(|m| m.len());
+            self.round.done = self.round.done.saturating_add(len.unwrap_or(0));
             self.cursor = Some(e.at.clone());
+            went = true;
             self.flush(false)?;
         }
         // Gone while its last file was read, or with every version of a set. One listed as gone
@@ -1254,17 +1322,22 @@ impl Run<'_> {
         if whole && self.pruned(&at(unit, "", "")) {
             return Ok(false);
         }
-        // The unit the round started in is only whole once the round comes back to it.
-        let rest_later =
-            !self.round.wrapped && self.round.start.as_ref().is_some_and(|s| s.unit == unit);
-        if whole && !rest_later {
+        // The unit a full round started in is only whole once the round comes back to it. A
+        // rotating run may never do that, and the runs before it read what is above its start.
+        let to_the_end = if self.round.budget.is_some() {
+            went
+        } else {
+            self.round.wrapped || self.round.start.as_ref().is_none_or(|s| s.unit != unit)
+        };
+        if whole && to_the_end {
             self.pending
                 .push(Change::Checked(unit.into(), Timestamp::now()));
         }
         Ok(true)
     }
 
-    /// Reads the listed findings again, then the ring once round from where it started.
+    /// Reads the listed findings again, then the ring from the cursor: once round from where the
+    /// round started, or until its budget is spent.
     fn go(&mut self) -> Result<()> {
         let (mut units, err) = present(&self.archive);
         if err.is_some() {
@@ -1279,6 +1352,17 @@ impl Run<'_> {
             found,
         });
         self.pending.push(Change::File(public, found));
+
+        let total = units
+            .iter()
+            .map(|u| self.size(u))
+            .fold(0, u64::saturating_add);
+        if !self.env.full && self.round.budget.is_none() {
+            // Without the drive there is no telling how much there is.
+            self.halt_if_gone()?;
+            self.round.budget = Some(total.div_ceil(PARTS).max(1));
+        }
+        self.total = self.round.budget.unwrap_or(total);
         self.flush(true)?;
 
         let st = self.file.load()?;
@@ -1298,6 +1382,9 @@ impl Run<'_> {
 
         loop {
             for unit in &units {
+                if self.spent() {
+                    return Ok(());
+                }
                 let before = self.cursor.as_ref().is_some_and(|c| *unit < c.unit);
                 let past =
                     self.round.wrapped && self.round.start.as_ref().is_some_and(|s| *unit > s.unit);
@@ -1305,7 +1392,7 @@ impl Run<'_> {
                     self.unit(unit, None)?;
                 }
             }
-            if self.round.wrapped || self.round.start.is_none() {
+            if self.round.wrapped || self.round.start.is_none() || self.spent() {
                 return Ok(());
             }
             self.round.wrapped = true;
@@ -1347,12 +1434,15 @@ fn run(env: &Env) -> Result<Summary> {
     plain_dir(&archive)?;
     let file = StateFile::new(env.paths, env.drive);
     let mut st = file.load()?;
-    let round = st.runs.remove(BY_HAND);
-    if let Some(r) = &round {
+    let mut round = st.runs.remove(env.id);
+    if let Some(r) = &mut round {
         (env.say)(&format!(
             "going on with the last run, {} read so far",
             gb(r.read)
         ));
+        // Another run took the cursor over the end meanwhile. It read what this one had left
+        // before that, so only the part from the top to the start remains.
+        r.wrapped |= st.cursor < r.start;
     }
     let mut run = Run {
         env,
@@ -1369,13 +1459,14 @@ fn run(env: &Env) -> Result<Summary> {
             ..Round::default()
         }),
         cursor: st.cursor,
+        total: 0,
+        into_file: 0,
         rechecked: BTreeSet::new(),
         seen: Vec::new(),
         seen_at: (String::new(), String::new()),
         pending: Vec::new(),
         hold: false,
         saved: Instant::now(),
-        said: Instant::now(),
         buf: vec![0; CHUNK],
         sum: Summary::default(),
     };
@@ -1391,7 +1482,7 @@ fn run(env: &Env) -> Result<Summary> {
     }
     run.flush(true)?;
     run.sum.bad = run.file.edit(|st| {
-        st.runs.remove(BY_HAND);
+        st.runs.remove(env.id);
         Ok(st.bad.clone())
     })?;
     Ok(run.sum)
@@ -1630,9 +1721,16 @@ fn wanted(cat: &Catalog, models: bool, unit: &str) -> bool {
         .any(|s| fits(&s))
 }
 
-/// `preserver verify`: runs here, `--list` prints what earlier runs found, `--accept` settles
-/// one finding. Fails while there are findings.
-pub(crate) fn cli(paths: &mut Paths, cfg: &Config, list: bool, path: Option<&str>) -> Result<()> {
+/// `preserver verify`: queues a full run for the daemon or runs it here, `--list` prints what
+/// earlier runs found, `--accept` settles one finding. A run here and `--list` fail while there
+/// are findings.
+pub(crate) fn cli(
+    paths: &mut Paths,
+    cfg: &Config,
+    foreground: bool,
+    list: bool,
+    path: Option<&str>,
+) -> Result<()> {
     let file = StateFile::new(paths, &cfg.primary_uuid);
     if list {
         let st = file.load()?;
@@ -1644,42 +1742,22 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, list: bool, path: Option<&str
         println!("{}", accept_between_runs(paths, &cfg.primary_uuid, path)?);
         return Ok(());
     }
-    let cat = Catalog::embedded()?;
-    let wanted = |unit: &str| wanted(&cat, !cfg.models.is_empty(), unit);
-    let stop = Arc::new(AtomicBool::new(false));
-    #[cfg(target_os = "linux")]
-    {
-        let stop = Arc::clone(&stop);
-        platform::on_stop(move |_| stop.store(true, Ordering::Relaxed))
-            .context("waiting for Ctrl-C")?;
-    }
-    let mut sum = Summary::default();
-    status::job(paths, "verify", |paths| {
-        paths.mount(&cfg.primary_uuid)?;
-        let here = || platform::locate(&cfg.primary_uuid) == DriveAt::Mounted(paths.mnt.clone());
-        sum = run(&Env {
-            paths,
-            drive: &cfg.primary_uuid,
-            wanted: &wanted,
-            here: &here,
-            // Relaxed: the flag carries no other data.
-            stop: &|| stop.load(Ordering::Relaxed),
-            say: &|line| eprintln!("{line}"),
-        })?;
-        Ok(())
+    let store = Store::new(paths.queue.clone());
+    let queued = actions::handoff(paths, "verify-queue", foreground, |tidy| {
+        actions::mount(&cfg.primary_uuid);
+        let kind = JobKind::Verify { full: true };
+        Ok(vec![store.enqueue(&kind, &cfg.primary_uuid, 0, tidy)?])
     })?;
-    println!("{} files, {} read", sum.files, gb(sum.read));
-    if sum.unlisted > 0 {
-        println!(
-            "kit: {} files its SHA256SUMS does not list were not checked",
-            sum.unlisted
-        );
+    let Some((_lock, ids)) = queued else {
+        println!("'preserver verify --list' shows what it finds");
+        return Ok(());
+    };
+    for id in &ids {
+        lane::foreground(paths, id)?;
     }
-    for line in baselines(&sum) {
-        println!("{line}");
-    }
-    print!("{}{NOT_CHECKED}", findings(&sum.bad));
-    fail_on(&sum.bad)
+    let bad = file.load()?.bad;
+    print!("{}{NOT_CHECKED}", findings(&bad));
+    fail_on(&bad)
 }
 
 #[cfg(test)]

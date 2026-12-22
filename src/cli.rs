@@ -142,9 +142,14 @@ pub enum Command {
     },
     /// Read the archive back and compare every file with its checksum
     ///
-    /// Writes nothing on the drive. A stopped run (Ctrl-C) goes on where it was the next time.
-    /// Exits with 1 while there are findings.
+    /// Writes nothing on the drive. With the daemon running it queues the check and exits with
+    /// 0; otherwise it runs here and exits with 1 while there are findings, as --list does. A
+    /// stopped run (Ctrl-C) goes on where it was. The daemon also reads a quarter of the
+    /// archive each week by itself, unless [verify] in config.toml says otherwise.
     Verify {
+        /// Run here even when the daemon runs, instead of queueing for it
+        #[arg(long, conflicts_with_all = ["list", "accept"])]
+        foreground: bool,
         /// Print the findings of earlier runs and when each part was last checked
         #[arg(long, conflicts_with = "accept")]
         list: bool,
@@ -362,9 +367,13 @@ pub fn run(cli: Cli) -> Result<()> {
             let (paths, cfg) = load()?;
             write_iso::cli(&paths, &cfg, &iso, drive.as_deref())
         }
-        Command::Verify { list, accept } => {
+        Command::Verify {
+            foreground,
+            list,
+            accept,
+        } => {
             let (mut paths, cfg) = load()?;
-            scrub::cli(&mut paths, &cfg, list, accept.as_deref())
+            scrub::cli(&mut paths, &cfg, foreground, list, accept.as_deref())
         }
         Command::Install { uninstall } => platform::install(uninstall),
     }

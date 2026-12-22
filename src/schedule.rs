@@ -1,4 +1,5 @@
-//! `[schedule]` in config.toml: when the daemon queues the GitHub, local-folder and public jobs.
+//! `[schedule]` in config.toml: when the daemon queues the GitHub, local-folder and public jobs,
+//! and `[verify]`, when it reads the next quarter of the archive back.
 //! A missed occurrence (machine off) fires once when the daemon next looks, like systemd's
 //! `Persistent=true`, from the `last_run` the status files already keep.
 
@@ -6,7 +7,7 @@ use crate::catalog::Catalog;
 use crate::config::Config;
 use crate::paths::Paths;
 use crate::public;
-use crate::queue::{BlockReason, Job, JobKind, JobState, Store};
+use crate::queue::{BlockReason, Job, JobKind, JobState, Lane, Store};
 use crate::status::Status;
 use anyhow::{Context, Result, bail};
 use jiff::civil::Time;
@@ -158,7 +159,7 @@ fn try_tick(paths: &Paths, now: &Zoned, public_queued: &mut Option<Timestamp>) -
     let unfinished = |j: &&Job| !matches!(j.state, JobState::Done | JobState::Canceled);
     let last = |name: &str| Status::read(&paths.status_file(name)).last_run;
 
-    let personal = [
+    let timed = [
         (
             cfg.schedule.personal,
             JobKind::Github { transport: None },
@@ -171,10 +172,21 @@ fn try_tick(paths: &Paths, now: &Zoned, public_queued: &mut Option<Timestamp>) -
             0,
             "local",
         ),
+        // After a full run a person asked for, which has priority 0.
+        (
+            cfg.verify.every,
+            JobKind::Verify { full: false },
+            1,
+            "verify",
+        ),
     ];
-    for (s, kind, priority, name) in personal {
+    for (s, kind, priority, name) in timed {
         let Some(s) = s else { continue };
-        let pending = jobs.iter().filter(unfinished).find(|j| j.kind.same(&kind));
+        // An unfinished full verify covers the weekly quarter.
+        let same = |j: &&Job| {
+            j.kind.same(&kind) || (kind.lane() == Lane::Verify && j.kind.lane() == Lane::Verify)
+        };
+        let pending = jobs.iter().filter(unfinished).find(same);
         match (due(&s, pending, last(name), now), pending) {
             (Some(Act::Create), _) => {
                 let id = store.create(&kind, &cfg.primary_uuid, priority)?.id;
@@ -439,6 +451,53 @@ mod tests {
         assert_eq!(store.job(&kit.id).unwrap().state, JobState::Paused);
         let kits = store.jobs().unwrap();
         assert_eq!(kits.iter().filter(|j| j.kind == JobKind::Kit).count(), 1);
+    }
+
+    #[test]
+    fn verify_is_queued_without_a_schedule_table_unless_it_is_off() {
+        let tmp = crate::testutil::TempDir::new();
+        let paths = crate::testutil::paths(tmp.path());
+        let store = Store::new(paths.queue.clone());
+        std::fs::create_dir_all(&paths.cfg).unwrap();
+        let config = |more: &str| {
+            let text = format!("owners = [\"a\"]\nprimary_uuid = \"0123-ABCD\"\n{more}");
+            std::fs::write(paths.cfg.join("config.toml"), text).unwrap();
+        };
+        let tick = |now: &str| {
+            try_tick(&paths, &at(now), &mut None).unwrap();
+            store.jobs().unwrap()
+        };
+        config("[verify]\nevery = \"off\"\n");
+        assert_eq!(tick("2026-11-14T12:00:00").len(), 0);
+        config("");
+        tick("2026-11-14T12:00:00");
+        let jobs = tick("2026-11-14T12:00:30");
+        assert_eq!(jobs.len(), 1, "one job, nothing else");
+        assert_eq!(jobs[0].kind, JobKind::Verify { full: false });
+
+        // Paused stays paused, and nothing is queued beside it.
+        let mut j = jobs[0].clone();
+        j.state = JobState::Paused;
+        store.save(&mut j).unwrap();
+        let jobs = tick("2027-11-14T12:00:00");
+        assert_eq!((jobs.len(), jobs[0].state), (1, JobState::Paused));
+        assert_eq!(store.control(Some(&j.id)).retry, 0);
+        store.remove(&j.id).unwrap();
+
+        // An unfinished full run covers the occurrence; any run counts as the last.
+        let full = JobKind::Verify { full: true };
+        let j = store
+            .create(&full, &"0123-ABCD".parse().unwrap(), 0)
+            .unwrap();
+        assert_eq!(tick("2026-11-14T12:00:00").len(), 1);
+        store.remove(&j.id).unwrap();
+        let ran = Status {
+            last_run: Some("2026-11-14T12:00:00Z".parse().unwrap()),
+            ..Status::default()
+        };
+        ran.write(&paths.status_file("verify")).unwrap();
+        assert_eq!(tick("2026-11-21T11:59:59").len(), 0);
+        assert_eq!(tick("2026-11-21T12:00:00").len(), 1, "a week later");
     }
 
     #[test]
