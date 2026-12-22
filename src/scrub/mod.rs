@@ -6,10 +6,11 @@
 //! personal tree, whose hashes are on the host only (`personal.rs`). A run is a queue job
 //! (`lane.rs`): a full one goes once round, a rotating one reads a quarter of the archive.
 //!
-//! A mirror run may change a tree or a git mirror at any time: no lock is shared with it. Its
-//! commit is recognised instead (`Stamp`), and only damage in a tree that stood still counts. A
-//! repair may put a good file in the place of a bad one: a verdict counts only while the file it
-//! is about is still there (`Sight`).
+//! A mirror run may change a tree or a git mirror at any time: a commit is recognised (`Stamp`),
+//! and only damage in a tree that stood still counts. A repair may put a good file in the place of
+//! a bad one: a verdict counts only while the file it is about is still there (`Sight`). Whoever
+//! renames or deletes a directory waits until nothing here has a file in it open, which is until
+//! the next chunk (`gate`).
 
 pub(crate) mod lane;
 pub(crate) mod personal;
@@ -20,6 +21,7 @@ use crate::actions;
 use crate::catalog::{self, Catalog};
 use crate::config::{Config, DriveId, USER_MODELS};
 use crate::copy::exec::HashRead;
+use crate::gate::{self, Gate};
 use crate::git::mirror::{Published, check_index, check_pack, nothing_fetched, published};
 use crate::kit;
 use crate::mirror::alpine::apk_holds;
@@ -176,12 +178,17 @@ enum Listed {
     Here(Listing, Vec<Entry>, Option<Stamp>),
 }
 
-/// One file being read: counts the bytes and asks `stop` before every read.
+/// One file being read: counts the bytes, asks `stop` before every read and looks for a mover
+/// before every `CHUNK`.
 struct Reading<'r, 'e> {
     run: &'r mut Run<'e>,
     at: &'r Pos,
     f: File,
     stopped: bool,
+    /// Where the next look for a mover is due.
+    ask: u64,
+    /// One waits: the file has to be closed, and read again behind it.
+    aside: bool,
 }
 
 impl Read for Reading<'_, '_> {
@@ -189,6 +196,13 @@ impl Read for Reading<'_, '_> {
         if (self.run.env.stop)() {
             self.stopped = true;
             return Err(io::Error::other("stopped"));
+        }
+        if self.run.into_file >= self.ask {
+            self.ask = self.run.into_file + CHUNK as u64;
+            self.aside = self.run.gate.wanted();
+        }
+        if self.aside {
+            return Err(io::Error::other("making way"));
         }
         let n = loop {
             match self.f.read(buf) {
@@ -219,8 +233,8 @@ struct Seen {
     confirmed: bool,
 }
 
-/// What stood at a path before it was read. A repair or a kit assembly may put a good file there
-/// at any time, and the verdict on the old one is worth nothing then.
+/// What stood at a path before it was read. A repair or a backup may put a good file there at any
+/// time, and the verdict on the old one is worth nothing then.
 struct Sight {
     at: Pos,
     /// `None` when it could not be opened. Kept open, or its inode number could pass to another.
@@ -270,8 +284,12 @@ struct Run<'a> {
     /// The unit and path `seen` is about.
     seen_at: (String, String),
     pending: Vec<Change>,
-    /// What the pending bad verdict is about; for `kit/`, whose verdicts are saved together, its
-    /// SHA256SUMS, which every assembly makes anew.
+    gate: Gate,
+    /// Held while anything on the drive may be open.
+    reading: Option<gate::Reading>,
+    /// How often this run made way for a mover.
+    asides: u64,
+    /// What the pending bad verdict is about.
     sight: Option<Sight>,
     book: Book,
     /// The records as they were when a personal tree was listed; `check` brings one up to date
@@ -280,8 +298,6 @@ struct Run<'a> {
     /// The stat of the personal file read last, taken before its bytes.
     stat: Option<Stat>,
     settle: Vec<Settle>,
-    /// Set while the kit lock is held: locks are never nested, so nothing is saved until then.
-    hold: bool,
     /// A run around the ring, the only thing that may move the cursor. A look at the findings of
     /// a few units (`recheck`) runs beside one and leaves the cursor and the rounds alone.
     ring: bool,
@@ -571,8 +587,10 @@ impl<'a> Run<'a> {
             seen: Vec::new(),
             seen_at: (String::new(), String::new()),
             pending: Vec::new(),
+            gate: Gate::new(env.paths),
+            reading: None,
+            asides: 0,
             sight: None,
-            hold: false,
             saved: Instant::now(),
             buf: vec![0; CHUNK],
             sum: Summary::default(),
@@ -587,6 +605,36 @@ impl<'a> Run<'a> {
         }
     }
 
+    /// Before anything on the drive is opened, and again once a mover is through.
+    fn enter(&mut self) -> Result<()> {
+        // First, or the mover this waits for would wait for this.
+        self.reading = None;
+        self.reading = Some(self.gate.enter(self.env.stop)?.ok_or(Halt::Stopped)?);
+        Ok(())
+    }
+
+    /// Lets a waiting mover through. Nothing but `sight` may be open.
+    fn give_way(&mut self) -> Result<()> {
+        if !self.gate.wanted() {
+            return Ok(());
+        }
+        self.sight = None;
+        // A deleted file's inode number is free for another.
+        self.seen.clear();
+        self.asides += 1;
+        self.enter()
+    }
+
+    /// The lock an assembly swaps `kit/` under and a copy reads it under. Waited for outside the
+    /// gate: whoever has it may be a mover.
+    fn lock_kit(&mut self) -> Result<File> {
+        self.reading = None;
+        let file = self.env.paths.lock_file("kit");
+        let lock = status::lock_or_stop(&file, self.env.stop)?.ok_or(Halt::Stopped)?;
+        self.enter()?;
+        Ok(lock)
+    }
+
     /// Saves what is pending with the cursor; without anything pending only when `now`, or
     /// once the last save is `SAVE_EVERY` ago. The personal records go first: the cursor must
     /// not pass a file that got none. On a drive that went away none may have been written, so
@@ -596,7 +644,7 @@ impl<'a> Run<'a> {
     /// is looked at under the lock: whoever replaces a file takes its finding off the list
     /// afterwards, under the same lock, so either this sees the new file or that sees the finding.
     fn flush(&mut self, now: bool) -> Result<bool> {
-        if self.hold || (self.pending.is_empty() && !now && self.saved.elapsed() < SAVE_EVERY) {
+        if self.pending.is_empty() && !now && self.saved.elapsed() < SAVE_EVERY {
             return Ok(true);
         }
         let mut gone = false;
@@ -614,11 +662,7 @@ impl<'a> Run<'a> {
         let failing = self.file.edit(|st| {
             if let Some(s) = sight.filter(|s| !s.holds(&self.archive)) {
                 holds = false;
-                pending.retain(|c| match c {
-                    _ if s.at.unit == KIT => c.unit() != KIT,
-                    Change::File(at, Some(_)) => *at != s.at,
-                    _ => true,
-                });
+                pending.retain(|c| !matches!(c, Change::File(at, Some(_)) if *at == s.at));
             }
             if !self.ring {
                 // One a person accepted as gone meanwhile: `--accept` waits for a run only.
@@ -1029,37 +1073,47 @@ impl<'a> Run<'a> {
         std::fs::symlink_metadata(dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     }
 
-    /// Opens one file without following a link and gives it to `go` with its length. The outer
-    /// error is a stop.
+    /// Opens one file without following a link and gives it to `go` with its length, from the
+    /// start again when it had to make way for a mover. The outer error is a stop.
     fn read<R>(
         &mut self,
         at: &Pos,
-        go: impl FnOnce(&mut Reading<'_, '_>, u64) -> io::Result<R>,
+        mut go: impl FnMut(&mut Reading<'_, '_>, u64) -> io::Result<R>,
     ) -> Result<io::Result<R>> {
-        let opened = platform::open_beneath(&self.archive, &at.path())
-            .and_then(|f| Ok((f.metadata()?.len(), f)));
-        let (len, f) = match opened {
-            Ok(o) => o,
-            Err(e) => return Ok(Err(e)),
-        };
-        // Without it the bytes may come from memory; the read itself still stands.
-        if let Err(e) = platform::drop_cache(&f) {
-            tracing::debug!("drop cache of {}: {e}", at.path());
+        loop {
+            let opened = platform::open_beneath(&self.archive, &at.path())
+                .and_then(|f| Ok((f.metadata()?.len(), f)));
+            let (len, f) = match opened {
+                Ok(o) => o,
+                Err(e) => return Ok(Err(e)),
+            };
+            // Without it the bytes may come from memory; the read itself still stands.
+            if let Err(e) = platform::drop_cache(&f) {
+                tracing::debug!("drop cache of {}: {e}", at.path());
+            }
+            self.into_file = 0;
+            let mut r = Reading {
+                run: self,
+                at,
+                f,
+                stopped: false,
+                ask: 0,
+                aside: false,
+            };
+            let out = go(&mut r, len);
+            let Reading {
+                f, stopped, aside, ..
+            } = r;
+            drop(f);
+            self.into_file = 0;
+            if stopped {
+                return Err(anyhow!(Halt::Stopped));
+            }
+            if !aside {
+                return Ok(out);
+            }
+            self.give_way()?;
         }
-        self.into_file = 0;
-        let mut r = Reading {
-            run: self,
-            at,
-            f,
-            stopped: false,
-        };
-        let out = go(&mut r, len);
-        let stopped = r.stopped;
-        self.into_file = 0;
-        if stopped {
-            return Err(anyhow!(Halt::Stopped));
-        }
-        Ok(out)
     }
 
     /// The sha256 of a file. `again` is the second look at a bad one, which another name's hash
@@ -1287,6 +1341,7 @@ impl<'a> Run<'a> {
         if (self.env.stop)() {
             return Err(anyhow!(Halt::Stopped));
         }
+        self.give_way()?;
         self.tick(&e.at);
         self.sum.files += 1;
         let mut turn = 0;
@@ -1295,10 +1350,12 @@ impl<'a> Run<'a> {
                 return Ok(None);
             };
             self.doubted.insert(e.at.clone());
-            // What is replaced in place, but for the kit, which has one for all of it.
+            // What is replaced in place.
             let replaced = matches!(e.want, Want::Sha256(_) | Want::Apk(..) | Want::Personal);
-            let sight = (replaced && !self.hold).then(|| Sight::of(&self.archive, e.at.clone()));
+            self.sight = replaced.then(|| Sight::of(&self.archive, e.at.clone()));
+            let asides = self.asides;
             let Some(mut second) = self.look(e, true)? else {
+                self.sight = None;
                 tracing::warn!(
                     "{} read differently twice (first: {}): suspect the cable, the port or the RAM",
                     e.at.path(),
@@ -1313,10 +1370,12 @@ impl<'a> Run<'a> {
                 continue;
             }
             if pruned {
+                self.sight = None;
                 return Ok(None);
             }
-            if sight.is_some() {
-                self.sight = sight;
+            // Making way closed `sight`, and the file may be another one since.
+            if replaced && self.asides != asides {
+                continue;
             }
             return Ok(Some(second));
         }
@@ -1337,9 +1396,7 @@ impl<'a> Run<'a> {
                 return Ok(true);
             }
             if found.is_some() && self.moved(unit, stamp) {
-                if !self.hold {
-                    self.sight = None;
-                }
+                self.sight = None;
                 return Ok(false);
             }
             self.pending.push(Change::File(e.at.clone(), found));
@@ -1358,27 +1415,17 @@ impl<'a> Run<'a> {
 
     /// Goes through one unit: the findings in `listed`, or the part of the ring that is due.
     fn unit(&mut self, unit: &str, listed: Option<&BTreeSet<Pos>>) -> Result<()> {
-        // An assembly swaps `kit/` and a copy reads it under the same lock.
-        let lock = if unit == KIT {
-            let file = self.env.paths.lock_file("kit");
-            let got = status::lock_or_stop(&file, self.env.stop)?;
-            Some(got.ok_or(Halt::Stopped)?)
+        // Held until what was seen is saved, also what a stop left of it: the assembly waiting for
+        // it looks at the kit's findings again afterwards. `verify-state` is a leaf below it.
+        let _kit = if unit == KIT {
+            Some(self.lock_kit()?)
         } else {
             None
         };
-        self.hold = lock.is_some();
-        if self.hold {
-            self.sight = Some(Sight::of(&self.archive, at(KIT, "", SUMS)));
-        }
         let done = self.unit_inner(unit, listed);
-        drop(lock);
-        self.hold = false;
+        let saved = self.flush(false);
         done?;
-        if !self.flush(false)? {
-            (self.env.say)("kit: it was built again meanwhile; left for the next run");
-        }
-        self.sight = None;
-        Ok(())
+        saved.map(drop)
     }
 
     fn unit_inner(&mut self, unit: &str, listed: Option<&BTreeSet<Pos>>) -> Result<()> {
@@ -1495,6 +1542,7 @@ impl<'a> Run<'a> {
     /// Reads the listed findings again, then the ring from the cursor: once round from where the
     /// round started, or until its budget is spent.
     fn go(&mut self) -> Result<()> {
+        self.enter()?;
         let (mut units, err) = present(&self.archive);
         if err.is_some() {
             self.halt_if_gone()?;
@@ -1511,10 +1559,17 @@ impl<'a> Run<'a> {
         });
         self.pending.push(Change::File(public, found));
 
-        let total = units
-            .iter()
-            .map(|u| self.size(u))
-            .fold(0, u64::saturating_add);
+        let mut total = 0u64;
+        for unit in &units {
+            // An assembly may be swapping it.
+            let _kit = if unit == KIT {
+                Some(self.lock_kit()?)
+            } else {
+                self.give_way()?;
+                None
+            };
+            total = total.saturating_add(self.size(unit));
+        }
         if !self.env.full && self.round.budget.is_none() {
             // Without the drive there is no telling how much there is.
             self.halt_if_gone()?;
@@ -1527,6 +1582,11 @@ impl<'a> Run<'a> {
         let recorded = self.book.load()?;
         let lost = |u: &&str| recorded.keys().any(|k| below(k, u));
         units.extend(personal::UNITS.into_iter().filter(lost).map(String::from));
+        // On a drive that went away since it began nothing is there, which drops no mark.
+        let marked = self.file.load()?.unread;
+        if !partly && !marked.is_subset(&units) {
+            self.halt_if_gone()?;
+        }
         // Before the run reads anything: one that ends early must not leave out what it did not
         // get to.
         let st = self.file.edit(|st| {
@@ -1582,11 +1642,6 @@ fn baselines(sum: &Summary) -> Vec<String> {
     }
     if sum.unsettled > 0 {
         out.push(format!(
-        // On a drive that went away since it began nothing is there, which drops no mark.
-        let marked = self.file.load()?.unread;
-        if !partly && !marked.is_subset(&units) {
-            self.halt_if_gone()?;
-        }
             "personal archives: no baseline yet for {} files, which read differently twice; the \
              next run tries again",
             sum.unsettled
@@ -1686,7 +1741,7 @@ fn recheck_placed(
         progress: &|_| {},
     };
     let mut run = Run::new(&env, file, None, None);
-    let mut looked = Ok(());
+    let mut looked = run.enter();
     for unit in units {
         if looked.is_ok() && listed.iter().any(|p| p.unit == *unit) {
             looked = run.unit(unit, Some(&listed));
@@ -1899,8 +1954,13 @@ fn accept_between_runs(paths: &Paths, drive: &DriveId, path: &str) -> Result<Str
     let file = StateFile::new(paths, drive);
     let path = path.trim_end_matches('/');
     if personal::UNITS.iter().any(|u| path == *u || below(path, u)) {
+        // Nobody renames or deletes a directory of these.
         return personal::accept(&Book::new(paths, drive), &file, path);
     }
+    let _kit = below(path, KIT)
+        .then(|| status::lock(&paths.lock_file("kit")))
+        .transpose()?;
+    let _reading = Gate::new(paths).enter(&|| false)?;
     let cat = Catalog::embedded()?;
     let help = Help {
         wanted: &|unit| wanted(&cat, true, unit),

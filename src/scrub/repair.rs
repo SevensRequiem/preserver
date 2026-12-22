@@ -27,6 +27,7 @@ use super::{
 use crate::catalog::Catalog;
 use crate::config::{Config, DriveId};
 use crate::copy::exec::{ensure_dir, plain_file};
+use crate::gate::Gate;
 use crate::mirror::generation::remove_any;
 use crate::net::download::{Expect, Fetch};
 use crate::paths::Paths;
@@ -38,6 +39,7 @@ use crate::resolve::{hex, unhex};
 use crate::{actions, copy, public};
 use anyhow::Result;
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
@@ -160,6 +162,23 @@ fn holds(path: &Path, sum: &str, stop: &dyn Fn() -> bool) -> Result<bool> {
     Ok(read_back(path, &mut io::sink(), stop)?.is_ok_and(|got| got == sum))
 }
 
+/// `holds` for a file another lane may move the directory of, as a copy does on its target: read
+/// again from the start behind it.
+fn holds_shared(path: &Path, sum: &str, gate: &Gate, stop: &dyn Fn() -> bool) -> Result<bool> {
+    loop {
+        let _reading = gate.enter(stop)?.ok_or(Stopped)?;
+        let aside = Cell::new(false);
+        let halt = || {
+            aside.set(gate.wanted());
+            aside.get() || stop()
+        };
+        match holds(path, sum, &halt) {
+            Err(e) if e.is::<Stopped>() && aside.get() => {}
+            r => return r,
+        }
+    }
+}
+
 /// The staged name for the archive at `rel`. Not the hash alone: it gets the mode and mtime of
 /// this one path, which a file for two places could not have.
 fn own_name(sum: &str, rel: &str) -> String {
@@ -275,7 +294,11 @@ pub(crate) fn plan(env: &Env, free: u64, up: &Upstream) -> Result<(Repair, Vec<F
     });
     let bad = st.bad.iter().filter(|f| !rep.good.contains(&f.at));
     let bad: Vec<String> = bad.map(|f| f.at.path()).collect();
-    let mut held = candidates(&archive, &copies.here, &bad, &want);
+    let gate = Gate::new(env.paths);
+    let mut held = {
+        let _reading = gate.enter(env.stop)?.ok_or(Stopped)?;
+        candidates(&archive, &copies.here, &bad, &want)
+    };
     rep.away = copies.away;
 
     let mut fetches = Vec::new();
@@ -287,7 +310,7 @@ pub(crate) fn plan(env: &Env, free: u64, up: &Upstream) -> Result<(Repair, Vec<F
         } else {
             held.remove(&m.sum).unwrap_or_default()
         };
-        m.url = upstream(env, up, &versions, m, &reuse)?;
+        m.url = upstream(env, up, &versions, m, &reuse, &gate)?;
         let mut f = Fetch {
             url: m.url.clone(),
             dest: dir.join(&m.name),
@@ -296,7 +319,7 @@ pub(crate) fn plan(env: &Env, free: u64, up: &Upstream) -> Result<(Repair, Vec<F
             expect: Expect::Sha256(unhex(&m.sum)?),
             reuse,
         };
-        keep_part(&mut f, &m.sum, env.stop)?;
+        keep_part(&mut f, &m.sum, &gate, env.stop)?;
         m.fetch = Some(fetches.len());
         fetches.push(f);
     }
@@ -306,11 +329,11 @@ pub(crate) fn plan(env: &Env, free: u64, up: &Upstream) -> Result<(Repair, Vec<F
 /// A part goes on from the network alone, without a look at the copies at hand. So they are read
 /// here, and the part goes only once one of them is good: a large file whose copies are all bad
 /// has to get on from run to run.
-fn keep_part(f: &mut Fetch, sum: &str, stop: &dyn Fn() -> bool) -> Result<()> {
+fn keep_part(f: &mut Fetch, sum: &str, gate: &Gate, stop: &dyn Fn() -> bool) -> Result<()> {
     if !f.url.is_empty() && f.part().exists() {
         let mut good = None;
         for p in &f.reuse {
-            if holds(p, sum, stop)? {
+            if holds_shared(p, sum, gate, stop)? {
                 good = Some(p.clone());
                 break;
             }
@@ -413,6 +436,7 @@ fn upstream(
     versions: &BTreeMap<(&str, &str), Option<Version>>,
     m: &Mend,
     reuse: &[PathBuf],
+    gate: &Gate,
 ) -> Result<String> {
     for at in &m.to {
         let version = versions.get(&(at.unit.as_str(), at.version.as_str()));
@@ -427,7 +451,7 @@ fn upstream(
             Some(e.url.clone())
         } else {
             for p in reuse {
-                if holds(p, &m.sum, env.stop)? {
+                if holds_shared(p, &m.sum, gate, env.stop)? {
                     return Ok(String::new());
                 }
             }

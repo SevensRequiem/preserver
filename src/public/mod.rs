@@ -7,6 +7,7 @@ pub(crate) mod versioned;
 
 use crate::catalog::{Catalog, Kind, Set, Source};
 use crate::config::{Config, DriveId, USER_MODELS};
+use crate::gate::Gate;
 use crate::git::http::Remote;
 use crate::git::mirror::{Trust, Via, refs_state, update};
 use crate::keys;
@@ -681,7 +682,11 @@ impl Public<'_> {
                 &tree,
             ])?;
             std::fs::create_dir_all(&tree).with_context(|| tree.display().to_string())?;
-            mirror::generation::recover(&tree)?;
+            // Only when there is one: a verify run starts its file again for it.
+            if std::fs::symlink_metadata(mirror::generation::journal_path(&tree)).is_ok() {
+                let _moving = Gate::new(self.paths).moving()?;
+                mirror::generation::recover(&tree)?;
+            }
             let ctx = Ctx {
                 dl: self.resolver.dl,
                 keys: self.verifier.keys,
@@ -775,7 +780,8 @@ impl Public<'_> {
             JobState::Done => {
                 let Some(staged) = staged else { return };
                 let mut refused = Vec::new();
-                match staged.publish(&self.verifier, Timestamp::now(), &mut refused) {
+                let gate = Gate::new(self.paths);
+                match staged.publish(&self.verifier, &gate, Timestamp::now(), &mut refused) {
                     Ok(version) => self.record(set, "ok", &version, &notes),
                     Err(e) => {
                         let msg = format!("{e:#}");
@@ -1024,7 +1030,10 @@ impl Public<'_> {
     fn commit_repo(&self, set: &str, source: &str, root: &Path, g: &mut Gen) -> Result<()> {
         let set_dir = Self::public_dir(root).join(set);
         let tree = set_dir.join(source);
-        g.commit()?;
+        {
+            let _moving = Gate::new(self.paths).moving()?;
+            g.commit()?;
+        }
         // The swap has landed: a failure below must not turn the job into a failed one.
         if let Err(e) = self.record_repo(set, source, root, &set_dir, &tree) {
             tracing::warn!("{set}/{source}: committed, bookkeeping failed: {e:#}");
@@ -1302,8 +1311,8 @@ fn report(failed: &[(String, String, bool)]) -> Result<()> {
     bail!(text(&failed.iter().collect::<Vec<_>>()))
 }
 
-fn downloader(cfg: &Config, cfg_dir: &Path) -> Downloader {
-    let token = crate::config::hf_token(cfg_dir).unwrap_or_else(|e| {
+fn downloader(cfg: &Config, paths: &Paths) -> Downloader {
+    let token = crate::config::hf_token(&paths.cfg).unwrap_or_else(|e| {
         tracing::warn!("Hugging Face token: {e:#}");
         None
     });
@@ -1313,6 +1322,7 @@ fn downloader(cfg: &Config, cfg_dir: &Path) -> Downloader {
         CHECKPOINT,
     )
     .with_hf_token(token)
+    .with_gate(Gate::new(paths))
 }
 
 /// Queues the models added in Settings, after the catalog sets. A paused job stays paused.
@@ -1456,7 +1466,7 @@ pub(crate) fn queue_run(paths: &Paths, cfg: &Config) -> Result<()> {
         return Ok(());
     };
     let cat = Catalog::embedded()?;
-    let dl = downloader(cfg, &paths.cfg);
+    let dl = downloader(cfg, paths);
     work(
         &public(&cat, paths, cfg, &dl),
         &Store::new(paths.queue.clone()),
@@ -1479,7 +1489,7 @@ pub(crate) fn daemon_pass(paths: &Paths, pass: Pass) -> Result<()> {
     }
     let cfg = Config::load(&paths.cfg)?;
     let cat = Catalog::embedded()?;
-    let dl = downloader(&cfg, &paths.cfg);
+    let dl = downloader(&cfg, paths);
     let start = Timestamp::now();
     // Same lock order as run(): queue, then public.
     status::job(&mut paths.clone(), "public", |paths| {
@@ -1645,7 +1655,7 @@ pub(crate) fn run(
         if let Err(e) = &mounted {
             println!("note: {e:#}, so budgets are unchecked");
         }
-        let dl = downloader(cfg, &paths.cfg);
+        let dl = downloader(cfg, paths);
         let p = public(&cat, paths, cfg, &dl);
         let root = mounted.is_ok().then_some(paths.mnt.as_path());
         let mut out = std::io::stdout().lock();
@@ -1708,7 +1718,7 @@ fn foreground_work(
     store: &Store,
     ids: &[String],
 ) -> Result<()> {
-    let dl = downloader(cfg, &paths.cfg);
+    let dl = downloader(cfg, paths);
     status::job(paths, "public", |paths| {
         let p = public(cat, paths, cfg, &dl);
         work(&p, store, &dl, Pass::FRESH, &cfg.primary_uuid)?;
@@ -1740,7 +1750,7 @@ pub(crate) fn run_kit(paths: &mut Paths, cfg: &Config, dry: bool, foreground: bo
         if let Err(e) = &mounted {
             println!("note: {e:#}, so the budget is unchecked");
         }
-        let dl = downloader(cfg, &paths.cfg);
+        let dl = downloader(cfg, paths);
         let p = public(&cat, paths, cfg, &dl);
         let root = mounted.is_ok().then_some(paths.mnt.as_path());
         let mut out = std::io::stdout().lock();

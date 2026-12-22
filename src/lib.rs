@@ -6,6 +6,7 @@ mod config_edit;
 mod copy;
 mod crypt;
 mod daemon;
+mod gate;
 mod git;
 #[cfg(feature = "gui")]
 pub mod gui;

@@ -11,10 +11,12 @@
 
 use super::hash::{Resumable, S256, S512};
 use super::throttle::Throttle;
+use crate::gate::Gate;
 use crate::platform;
 use crate::resolve::hex;
 use crate::resolve::listing::join;
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -33,6 +35,8 @@ const CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
 const BLOCK: u64 = 128;
 const MAX_REDIRECTS: usize = 10;
 const CHUNK: usize = 64 << 10;
+/// Bytes of a `reuse` candidate between looks for a mover: each opens and locks a file.
+const ASK_EVERY: u64 = 1 << 20;
 const SIDECAR_VERSION: u8 = 1;
 
 /// The status of a document request that answered neither 200 nor a redirect. It sits under
@@ -367,6 +371,8 @@ pub(crate) struct Downloader {
     interval: Duration,
     /// Sent as `Authorization: Bearer` only to huggingface.co (`hf_host`).
     hf_token: Option<String>,
+    /// Held while a `reuse` candidate is read: a copy may delete the directory it is in.
+    gate: Option<Gate>,
     /// Every fetch fails as on a full disk.
     #[cfg(test)]
     pub(crate) disk_full: AtomicBool,
@@ -385,9 +391,15 @@ impl Downloader {
             checkpoint,
             interval: CHECKPOINT_EVERY,
             hf_token: None,
+            gate: None,
             #[cfg(test)]
             disk_full: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn with_gate(mut self, gate: Gate) -> Self {
+        self.gate = Some(gate);
+        self
     }
 
     pub(crate) fn with_hf_token(mut self, token: Option<String>) -> Self {
@@ -461,7 +473,7 @@ impl Downloader {
         if self.disk_full.load(Ordering::Relaxed) {
             return Err(Fail::Disk(io::ErrorKind::StorageFull.into()));
         }
-        if Self::adopt_any(f, stop, done)? {
+        if self.adopt_any(f, stop, done)? {
             return Ok(());
         }
         if f.url.is_empty() {
@@ -799,10 +811,31 @@ impl Downloader {
     }
 
     /// Takes the first `reuse` candidate that proves good, in order; `Ok(false)` when none does.
-    pub(crate) fn adopt_any(f: &Fetch, stop: &AtomicBool, done: &AtomicU64) -> Result<bool, Fail> {
+    /// One that a mover waits for is let go and tried again behind it.
+    pub(crate) fn adopt_any(
+        &self,
+        f: &Fetch,
+        stop: &AtomicBool,
+        done: &AtomicU64,
+    ) -> Result<bool, Fail> {
         for from in &f.reuse {
-            if Self::adopt(f, from, stop, done)? {
-                return Ok(true);
+            loop {
+                // Relaxed: the flag carries no data, as in `copy`.
+                let _reading = match &self.gate {
+                    Some(g) => Some(
+                        g.enter(&|| stop.load(Ordering::Relaxed))
+                            .map_err(|e| Fail::Permanent(format!("{e:#}")))?
+                            .ok_or(Fail::Stopped)?,
+                    ),
+                    None => None,
+                };
+                let aside = Cell::new(false);
+                if self.adopt(f, from, stop, done, &aside)? {
+                    return Ok(true);
+                }
+                if !aside.get() {
+                    break;
+                }
             }
         }
         Ok(false)
@@ -812,8 +845,16 @@ impl Downloader {
     /// (or copied where links are impossible) to `<dest>.reuse`, read back while hashing and
     /// renamed to `dest` only on a match. `Ok(false)` sends the caller to the network. Tried
     /// only while no `.part` exists: a bad candidate is read again only after a download of the
-    /// same file failed verification and took its `.part` with it.
-    fn adopt(f: &Fetch, from: &Path, stop: &AtomicBool, done: &AtomicU64) -> Result<bool, Fail> {
+    /// same file failed verification and took its `.part` with it. `aside` is set when it made way
+    /// for a mover, which says nothing about the candidate.
+    fn adopt(
+        &self,
+        f: &Fetch,
+        from: &Path,
+        stop: &AtomicBool,
+        done: &AtomicU64,
+        aside: &Cell<bool>,
+    ) -> Result<bool, Fail> {
         if matches!(f.expect, Expect::None | Expect::Apk(_)) || f.part().exists() {
             return Ok(false);
         }
@@ -849,7 +890,7 @@ impl Downloader {
         let mut h512 =
             matches!(f.expect, Expect::Sha512(_) | Expect::Both(..)).then(Resumable::<S512>::new);
         let mut buf = vec![0u8; CHUNK];
-        let mut got = 0u64;
+        let (mut got, mut ask) = (0u64, 0u64);
         let give_up = |got: u64| {
             done.fetch_sub(got, Ordering::Relaxed);
             remove(&tmp)
@@ -859,6 +900,14 @@ impl Downloader {
             if stop.load(Ordering::Relaxed) {
                 give_up(got)?;
                 return Err(Fail::Stopped);
+            }
+            if got >= ask {
+                ask = got + ASK_EVERY;
+                if self.gate.as_ref().is_some_and(Gate::wanted) {
+                    aside.set(true);
+                    give_up(got)?;
+                    return Ok(false);
+                }
             }
             let n = match reader.read(&mut buf) {
                 Ok(0) => break,
@@ -2104,6 +2153,33 @@ mod tests {
         d_fetch(&f).unwrap();
         assert_eq!(std::fs::read(&f.dest).unwrap(), data);
         assert_eq!(srv.hits().len(), 1);
+    }
+
+    /// A copy that deletes the directory a candidate is in: it goes first, and nothing is read
+    /// meanwhile.
+    #[test]
+    fn adopt_waits_behind_a_mover() {
+        let tmp = TempDir::new();
+        let data = body(200_000, 13);
+        let srv = Server::start("127.0.0.1", Behaviour::new(data.clone()));
+        let f = reusing(&srv, tmp.path(), &data, Some(&data));
+        let gate = Gate::new(&crate::testutil::paths(tmp.path()));
+        let dl = dl(0).with_gate(gate.clone());
+        let other = gate.enter(&|| false).unwrap().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _moving = gate.moving().unwrap();
+                std::fs::remove_file(&f.reuse[0]).unwrap();
+            });
+            while !gate.wanted() {
+                std::thread::yield_now();
+            }
+            let adopting =
+                s.spawn(|| dl.adopt_any(&f, &AtomicBool::new(false), &AtomicU64::new(0)));
+            drop(other);
+            assert!(!adopting.join().unwrap().unwrap());
+        });
+        assert!(!f.dest.exists());
     }
 
     #[test]

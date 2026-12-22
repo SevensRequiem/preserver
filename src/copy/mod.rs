@@ -10,6 +10,7 @@ pub(crate) mod rules;
 use crate::actions;
 use crate::catalog::Catalog;
 use crate::config::{Config, DriveId, USER_MODELS, user_models};
+use crate::gate::Gate;
 use crate::paths::Paths;
 use crate::platform::{self, DriveAt, FsInfo};
 use crate::public::versioned::{plain_dirs, read_meta, read_set_file, read_sums, version_dirs};
@@ -75,6 +76,8 @@ pub(crate) struct Env<'a> {
     /// The kit lock, held while the primary's `kit/` is read (scanned, then copied), so
     /// assembly never swaps it mid-read.
     pub kit_lock: &'a Path,
+    /// Passed before a directory a repair may read is renamed on the target.
+    pub gate: &'a Gate,
     /// The records of the personal archives on a drive, mounted at the path.
     pub book: &'a (dyn Fn(&DriveId, &Path) -> Book + Sync),
 }
@@ -101,6 +104,7 @@ fn with_real_env<T>(paths: &Paths, say: &(dyn Fn(&str) + Sync), f: impl FnOnce(&
         cluster: &|p| platform::block_size(p).unwrap_or(4096),
         say,
         kit_lock: &paths.lock_file("kit"),
+        gate: &Gate::new(paths),
         book: &|id, mnt| {
             let mut paths = paths.clone();
             paths.mnt = mnt.to_path_buf();
@@ -634,6 +638,7 @@ fn execute(
         free: env.free,
         floor: plan.reserve_floor,
         root: &root,
+        gate: env.gate,
     };
 
     // Why the target's kit was left as it was, when it had to be. Said at once: a later
@@ -644,7 +649,7 @@ fn execute(
         say_kept(why);
     }
     for d in plan.deletes.iter().filter(|d| *d != "kit") {
-        exec::delete_set(&dst, d)?;
+        exec::delete_set(&dst, d, env.gate)?;
     }
     // The kit goes before the rest of personal, whose room the plan may have counted on it.
     let mut early = Vec::new();

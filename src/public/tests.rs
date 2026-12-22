@@ -431,6 +431,25 @@ fn budget_refusal_skips_the_set() {
     assert_eq!(env.status()["state"].as_str(), Some("ok"));
 }
 
+/// Windows renames no directory a verify run has a file open in.
+#[test]
+fn a_version_is_pruned_only_once_nobody_reads_it() {
+    let env = Env::new();
+    let cat = catalog(1, vec![env.fixed("moving", "d/b.bin")]);
+    env.routes(&[("d/b.bin", &[1; 100])]);
+    assert_eq!(env.sync(&cat).state, JobState::Done);
+    let old = version_dirs(&env.set_dir());
+    let dir = env.set_dir().join(&old[0]);
+    env.routes(&[("d/b.bin", &[2; 100])]);
+    std::fs::remove_file(&env.paths.tofu).unwrap();
+    let there = || dir.exists();
+    let (job, asked) = crate::gate::beside_a_reader(&env.paths, there, || env.sync(&cat));
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert!(asked);
+    let new = version_dirs(&env.set_dir());
+    assert!(new.len() == 1 && new != old, "{new:?}");
+}
+
 #[test]
 fn keep_prunes_and_unchanged_files_are_hard_links() {
     let env = Env::new();
@@ -1568,6 +1587,23 @@ fn a_synthetic_repo_mirror_runs_end_to_end() {
     let job = env.sync(&cat);
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);
     assert_eq!(paths_hit(&env), ["repo/dists/s/Release"]);
+}
+
+/// Windows renames and removes no directory a verify run has a file open in.
+#[test]
+fn a_mirror_run_changes_its_tree_only_once_nobody_reads_it() {
+    let mut env = Env::new();
+    env.walkers = SYNTH;
+    let cat = catalog(2, vec![publish_repo(&env, &[("pool/old/a", b"aaa")])]);
+    assert_eq!(env.sync(&cat).state, JobState::Done);
+    let cat = catalog(2, vec![publish_repo(&env, &[("pool/new/a", b"aab")])]);
+    let tree = env.set_dir().join("r/pool");
+    // New files are placed before; nothing goes until the commit.
+    let there = || tree.join("old/a").exists();
+    let (job, asked) = crate::gate::beside_a_reader(&env.paths, there, || env.sync(&cat));
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert!(asked);
+    assert!(tree.join("new/a").exists() && !tree.join("old").exists());
 }
 
 #[test]

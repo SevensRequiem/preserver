@@ -519,35 +519,130 @@ fn a_file_mended_while_a_run_holds_the_old_verdict_is_no_finding() {
     }
 }
 
-/// The kit's verdicts are saved once its lock is free, and an assembly may be waiting for that.
+/// An assembly that waits for the kit's lock finds the verdicts saved and nothing of the kit open,
+/// swaps it and looks at the findings again, as the kit job does.
 #[test]
 fn a_kit_built_again_before_its_verdicts_are_saved_has_no_findings() {
     let fx = Fx::new();
     let files: [(&str, &[u8]); 2] = [("README.txt", b"read me"), ("KIT.toml", b"format = 3\n")];
     fx.tree(KIT, &files);
     fx.tree("kit-new", &files);
+    fx.version("public/demo", V1, &[("s/a.bin", b"a")]);
     assert_eq!(fx.found(), []);
     fx.rot("kit/README.txt");
     let assembly = RefCell::new(None);
     let here = || {
         assembly.borrow_mut().get_or_insert_with(|| {
-            // Holds the run back between the kit's lock and the save.
+            // Holds the run back before the save.
             let state = status::lock(&fx.paths.lock_file("verify-state")).unwrap();
-            let (kit, new) = (fx.path(KIT), fx.path("kit-new"));
-            let lock = fx.paths.lock_file("kit");
+            let (paths, drive) = (fx.paths.clone(), fx.drive.clone());
             std::thread::spawn(move || {
-                let _kit = status::lock(&lock).unwrap();
-                std::fs::rename(&kit, kit.with_file_name("kit-old")).unwrap();
-                std::fs::rename(new, kit).unwrap();
+                let lock = paths.lock_file("kit");
+                // A run that lets go of the kit before it saves would do so within this.
+                for _ in 0..50 {
+                    assert!(status::try_lock(&lock).unwrap().is_none(), "not saved yet");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
                 drop(state);
+                let held = status::lock(&lock).unwrap();
+                assert_eq!(
+                    listed(&paths, &drive),
+                    [("kit/README.txt".into(), String::new())]
+                );
+                let kit = paths.archive().join(KIT);
+                assert_eq!(open_below(&kit), [""; 0]);
+                std::fs::rename(&kit, kit.with_file_name("kit-old")).unwrap();
+                std::fs::rename(kit.with_file_name("kit-new"), &kit).unwrap();
+                drop(held);
+                recheck(&paths, &drive, &[KIT.to_string()], &|| true, &|| false).unwrap();
             })
         });
         true
     };
-    let sum = fx.run_with(&here, &|| false).unwrap();
-    assembly.into_inner().unwrap().join().unwrap();
+    // The run is still going, at a file of the next unit, when the assembly is through.
+    let progress = |p: &Passed| {
+        if p.at.unit != KIT
+            && let Some(done) = assembly.borrow_mut().take()
+        {
+            done.join().unwrap();
+        }
+    };
+    let sum = run(&Env {
+        paths: &fx.paths,
+        drive: &fx.drive,
+        id: BY_HAND,
+        full: true,
+        wanted: &|_| true,
+        here: &here,
+        stop: &|| false,
+        say: &|_| {},
+        progress: &progress,
+    })
+    .unwrap();
+    assert!(fx.path("kit-old").exists());
     assert_eq!(sum.bad, []);
     assert_eq!(fx.found(), []);
+}
+
+/// What this process has open below `dir`. Windows has no such list, but there the rename of a
+/// directory fails for it.
+fn open_below(dir: &Path) -> Vec<String> {
+    let Ok(fds) = std::fs::read_dir("/proc/self/fd") else {
+        return Vec::new();
+    };
+    fds.filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+        .filter(|p| p.starts_with(dir))
+        .map(|p| p.display().to_string())
+        .collect()
+}
+
+/// Whoever is about to rename a directory waits for one chunk, not for the file, and the file is
+/// read again behind it.
+#[test]
+fn a_run_lets_a_mover_through_between_two_chunks() {
+    for rotted in [false, true] {
+        let fx = Fx::new();
+        let data = vec![7; 4 * CHUNK];
+        fx.version("public/demo", V1, &[("s/a.bin", &data)]);
+        let path = format!("public/demo/{V1}/s/a.bin");
+        if rotted {
+            fx.rot(&path);
+        }
+        // Once in the first look at the file and once in the second.
+        for at_ask in [4, 9] {
+            let asked = Cell::new(0);
+            let mover = RefCell::new(None);
+            let stop = || {
+                asked.set(asked.get() + 1);
+                if asked.get() == at_ask {
+                    let gate = Gate::new(&fx.paths);
+                    let (inner, dir) = (gate.clone(), fx.path("public/demo"));
+                    let thread = std::thread::spawn(move || {
+                        let _moving = inner.moving().unwrap();
+                        assert_eq!(open_below(&dir), [""; 0]);
+                        let aside = dir.with_file_name("aside");
+                        std::fs::rename(&dir, &aside).unwrap();
+                        std::fs::rename(&aside, &dir).unwrap();
+                    });
+                    while !gate.wanted() && !thread.is_finished() {
+                        std::thread::yield_now();
+                    }
+                    mover.replace(Some(thread));
+                }
+                // The mover is through before the run is.
+                assert!(asked.get() < at_ask + 3 || mover.borrow().as_ref().unwrap().is_finished());
+                false
+            };
+            let sum = fx.run_with(&|| true, &stop).unwrap();
+            mover.into_inner().unwrap().join().unwrap();
+            let want = if rotted {
+                one(&path, Kind::Mismatch)
+            } else {
+                vec![]
+            };
+            assert_eq!(kinds(&sum.bad), want, "at {at_ask}");
+        }
+    }
 }
 
 #[test]
@@ -576,6 +671,70 @@ fn a_version_pruned_or_a_drive_pulled_while_reading_is_no_finding() {
     assert_eq!(fx.file().load().unwrap().bad, []);
 }
 
+#[cfg(unix)]
+fn link_dir(to: &Path, at: &Path) {
+    std::os::unix::fs::symlink(to, at).unwrap();
+}
+
+#[cfg(unix)]
+fn unlink_dir(at: &Path) {
+    std::fs::remove_file(at).unwrap();
+}
+
+/// A junction: a symlink needs a privilege there.
+#[cfg(windows)]
+fn link_dir(to: &Path, at: &Path) {
+    let out = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([at, to])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}
+
+#[cfg(windows)]
+fn unlink_dir(at: &Path) {
+    std::fs::remove_dir(at).unwrap();
+}
+
+/// A full run that finds nothing on a drive that went away: what it does not see is still unread.
+#[test]
+fn a_drive_that_goes_at_the_start_of_a_run_keeps_what_is_still_unread() {
+    let fx = Fx::new();
+    for unit in ["public/a", "public/b", "public/c"] {
+        fx.version(unit, V1, &[("s/a.bin", b"a")]);
+    }
+    let asked = Cell::new(0);
+    let stop = || {
+        asked.set(asked.get() + 1);
+        asked.get() > 3
+    };
+    let e = fx.run_with(&|| true, &stop).unwrap_err();
+    assert_eq!(e.downcast_ref(), Some(&Halt::Stopped));
+    let unread = || fx.file().load().unwrap().unread;
+    let before = unread();
+    assert!(before.contains("public/c"), "{before:?}");
+
+    // Told that it goes on with the last run, before it looks at the drive.
+    let archive = fx.paths.archive();
+    let e = run(&Env {
+        paths: &fx.paths,
+        drive: &fx.drive,
+        id: BY_HAND,
+        full: true,
+        wanted: &|_| true,
+        here: &|| archive.exists(),
+        stop: &|| false,
+        say: &|_| {
+            let _ = std::fs::rename(&archive, archive.with_extension("away"));
+        },
+        progress: &|_| {},
+    })
+    .unwrap_err();
+    assert_eq!(e.downcast_ref(), Some(&Halt::NoDrive));
+    assert_eq!(unread(), before);
+}
+
 /// The answer that the drive is there may be out of date a moment later.
 #[test]
 fn a_drive_that_goes_after_it_was_asked_for_is_no_prune() {
@@ -590,6 +749,12 @@ fn a_drive_that_goes_after_it_was_asked_for_is_no_prune() {
         fx.rot(&rel);
         assert_eq!(fx.found(), one(&rel, kind));
 
+        // The run has a file open here. A real unplug does not ask, but Windows renames no
+        // directory above an open file, so the drive is a link that goes.
+        let mnt = &fx.paths.mnt;
+        let disk = mnt.with_file_name("disk");
+        std::fs::rename(mnt, &disk).unwrap();
+        link_dir(&disk, mnt);
         let archive = fx.paths.archive();
         let here = || {
             let there = archive.exists();
@@ -671,70 +836,6 @@ fn a_file_linked_into_two_versions_is_read_once() {
 }
 
 #[test]
-#[cfg(unix)]
-fn link_dir(to: &Path, at: &Path) {
-    std::os::unix::fs::symlink(to, at).unwrap();
-}
-
-#[cfg(unix)]
-fn unlink_dir(at: &Path) {
-    std::fs::remove_file(at).unwrap();
-}
-
-/// A junction: a symlink needs a privilege there.
-#[cfg(windows)]
-fn link_dir(to: &Path, at: &Path) {
-    let out = std::process::Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .args([at, to])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-}
-
-#[cfg(windows)]
-fn unlink_dir(at: &Path) {
-    std::fs::remove_dir(at).unwrap();
-}
-
-/// A full run that finds nothing on a drive that went away: what it does not see is still unread.
-#[test]
-fn a_drive_that_goes_at_the_start_of_a_run_keeps_what_is_still_unread() {
-    let fx = Fx::new();
-    for unit in ["public/a", "public/b", "public/c"] {
-        fx.version(unit, V1, &[("s/a.bin", b"a")]);
-    }
-    let asked = Cell::new(0);
-    let stop = || {
-        asked.set(asked.get() + 1);
-        asked.get() > 3
-    };
-    let e = fx.run_with(&|| true, &stop).unwrap_err();
-    assert_eq!(e.downcast_ref(), Some(&Halt::Stopped));
-    let unread = || fx.file().load().unwrap().unread;
-    let before = unread();
-    assert!(before.contains("public/c"), "{before:?}");
-
-    // Told that it goes on with the last run, before it looks at the drive.
-    let archive = fx.paths.archive();
-    let e = run(&Env {
-        paths: &fx.paths,
-        drive: &fx.drive,
-        id: BY_HAND,
-        full: true,
-        wanted: &|_| true,
-        here: &|| archive.exists(),
-        stop: &|| false,
-        say: &|_| {
-            let _ = std::fs::rename(&archive, archive.with_extension("away"));
-        },
-        progress: &|_| {},
-    })
-    .unwrap_err();
-    assert_eq!(e.downcast_ref(), Some(&Halt::NoDrive));
-    assert_eq!(unread(), before);
-}
-
 fn a_stopped_run_goes_on_and_comes_round_once() {
     let fx = Fx::new();
     for u in ["public/a", "public/b", "public/c"] {
@@ -749,12 +850,6 @@ fn a_stopped_run_goes_on_and_comes_round_once() {
             Ok(())
         })
         .unwrap();
-        // The run has a file open here. A real unplug does not ask, but Windows renames no
-        // directory above an open file, so the drive is a link that goes.
-        let mnt = &fx.paths.mnt;
-        let disk = mnt.with_file_name("disk");
-        std::fs::rename(mnt, &disk).unwrap();
-        link_dir(&disk, mnt);
 
     let mut files = 0;
     let mut stops = 0;

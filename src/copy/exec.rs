@@ -5,6 +5,7 @@
 //! is visible on the target before it read back right.
 
 use super::plan::{Action, FileEnt, Have, SetStep};
+use crate::gate::Gate;
 use crate::platform;
 use crate::public::versioned::{clear_other_stages, plain_dirs, read_set_file, version_dirs};
 use crate::resolve::hex;
@@ -90,6 +91,7 @@ pub(crate) struct Ctx<'a> {
     /// Free bytes never to go below.
     pub floor: u64,
     pub root: &'a Path,
+    pub gate: &'a Gate,
 }
 
 /// A path relative to an archive, as SHA256SUMS lists it: plain names only.
@@ -334,32 +336,44 @@ pub(crate) fn copy_personal(
 }
 
 /// Moves a directory out of sight in one rename, then deletes it. std's `remove_dir_all`
-/// does not follow links.
-fn retire(dir: &Path, to: &Path) -> Result<()> {
+/// does not follow links. With a `gate` it waits for a repair that reads it; nothing reads a
+/// target's kit.
+fn retire(dir: &Path, to: &Path, gate: Option<&Gate>) -> Result<()> {
     if std::fs::symlink_metadata(dir).is_err() {
         return Ok(());
     }
     if std::fs::symlink_metadata(to).is_ok() {
         std::fs::remove_dir_all(to).with_context(|| to.display().to_string())?;
     }
-    std::fs::rename(dir, to).with_context(|| dir.display().to_string())?;
+    move_aside(dir, to, gate)?;
     std::fs::remove_dir_all(to).with_context(|| to.display().to_string())
 }
 
+fn retire_version(set_dir: &Path, v: &str, gate: &Gate) -> Result<()> {
+    let to = set_dir.join(".staging").join(format!(".old~{v}"));
+    retire(&set_dir.join(v), &to, Some(gate))
+}
+
+fn move_aside(dir: &Path, to: &Path, gate: Option<&Gate>) -> Result<()> {
+    let _moving = gate.map(Gate::moving).transpose()?;
+    std::fs::rename(dir, to).with_context(|| dir.display().to_string())
+}
+
 /// Removes a set the plan dropped, in one rename first so no half-deleted version is seen.
-pub(crate) fn delete_set(archive: &Path, name: &str) -> Result<()> {
+pub(crate) fn delete_set(archive: &Path, name: &str, gate: &Gate) -> Result<()> {
     let dir = archive.join("public").join(name);
     plain_dirs(&[&dir])?;
     retire(
         &dir,
         &archive.join("public").join(format!(".removing~{name}")),
+        Some(gate),
     )
 }
 
 pub(crate) fn delete_kit(archive: &Path) -> Result<()> {
     remove_if_there(&archive.join("kit.tar"))?;
     plain_dirs(&[&archive.join("kit")])?;
-    retire(&archive.join("kit"), &archive.join(".kit-old"))
+    retire(&archive.join("kit"), &archive.join(".kit-old"), None)
 }
 
 /// A regular file at `base/rel`, with plain directories all the way: the old version lives on
@@ -454,7 +468,7 @@ pub(crate) fn copy_set(
     let reuse_from = match &old {
         Some(o) if in_place => {
             plain_dirs(&[o])?;
-            std::fs::rename(o, &retired).with_context(|| o.display().to_string())?;
+            move_aside(o, &retired, Some(ctx.gate))?;
             Some(retired.clone())
         }
         Some(o) if links => Some(o.clone()),
@@ -532,12 +546,12 @@ pub(crate) fn copy_set(
     ])?;
 
     let dest = set_dir.join(&step.version);
-    retire(&dest, &stage_root.join(format!(".old~{}", step.version)))?;
+    retire_version(set_dir, &step.version, ctx.gate)?;
     std::fs::rename(&stage, &dest).with_context(|| dest.display().to_string())?;
     platform::sync_dir(set_dir)?;
     for v in version_dirs(set_dir) {
         if v != step.version {
-            retire(&set_dir.join(&v), &stage_root.join(format!(".old~{v}")))?;
+            retire_version(set_dir, &v, ctx.gate)?;
         }
     }
     Ok(())
@@ -772,7 +786,7 @@ pub(crate) fn copy_kit_tar(
     platform::sync_paths(archive, &[dst.clone(), archive.to_path_buf()])?;
     verify(&[(dst, h)])?;
     plain_dirs(&[&archive.join("kit")])?;
-    retire(&archive.join("kit"), &archive.join(".kit-old"))
+    retire(&archive.join("kit"), &archive.join(".kit-old"), None)
 }
 
 /// The kit as a tree, for filesystems that keep links and names: staged, read back, swapped in.
@@ -791,7 +805,7 @@ pub(crate) fn copy_kit_tree(
     all_listed(listed, entries)?;
     let read = if in_place {
         let r = read_listed(ctx, src, entries, listed)?;
-        retire(&live, &archive.join(".kit-old"))?;
+        retire(&live, &archive.join(".kit-old"), None)?;
         Some(r)
     } else {
         None
@@ -818,7 +832,7 @@ pub(crate) fn copy_kit_tree(
     }
     platform::sync_fs(&stage)?;
     verify(&check)?;
-    retire(&live, &archive.join(".kit-old"))?;
+    retire(&live, &archive.join(".kit-old"), None)?;
     std::fs::rename(&stage, &live).with_context(|| live.display().to_string())?;
     remove_if_there(&archive.join("kit.tar"))?;
     platform::sync_dir(archive)?;
@@ -830,8 +844,12 @@ mod tests {
     use super::*;
     use crate::testutil::TempDir;
 
+    /// No set is copied here, so nothing takes it.
+    static GATE: std::sync::LazyLock<Gate> = std::sync::LazyLock::new(Gate::default);
+
     fn ctx<'a>(prog: &'a Prog, stop: &'a (dyn Fn() -> bool + Sync), root: &'a Path) -> Ctx<'a> {
         Ctx {
+            gate: &GATE,
             stop,
             prog,
             free: &|_| Ok((u64::MAX / 2, u64::MAX / 2)),

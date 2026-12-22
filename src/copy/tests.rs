@@ -148,6 +148,7 @@ impl Fake {
             cluster: &|_| if cap.is_some() { 1 } else { 4096 },
             say: &say,
             kit_lock: &self.kit_lock(),
+            gate: &self.gate(),
             book: &|id, mnt| {
                 assert!(id.matches(PRIMARY) && mnt == self.primary());
                 self.book()
@@ -174,6 +175,10 @@ impl Fake {
         self.book()
             .publish(&tmp, &dest, tee.finish().unwrap())
             .unwrap();
+    }
+
+    fn gate(&self) -> crate::gate::Gate {
+        crate::gate::Gate::new(&crate::testutil::paths(self.tmp.path()))
     }
 
     fn kit_lock(&self) -> PathBuf {
@@ -368,6 +373,7 @@ fn a_bundle_written_while_the_copy_runs_is_not_taken_for_rot() {
         false
     };
     let ctx = Ctx {
+        gate: &f.gate(),
         stop: &stop,
         prog: &prog,
         free: &|_| Ok((1 << 40, 1 << 41)),
@@ -405,6 +411,7 @@ fn a_file_the_primary_cannot_read_does_not_stop_the_rest() {
     write(&dst.join("mem"), b"the last good copy");
     let prog = Prog::default();
     let ctx = Ctx {
+        gate: &f.gate(),
         stop: &|| false,
         prog: &prog,
         free: &|_| Ok((1 << 40, 1 << 41)),
@@ -441,6 +448,7 @@ fn a_file_the_primary_cannot_read_does_not_stop_the_rest() {
 #[test]
 fn a_file_that_cannot_be_opened_is_named_and_the_rest_is_copied() {
     const LOCKED: &str = "github-repos-personal/o/r/2026-11-01.bundle.age";
+    const OWN: &str = "kit-extra/notes.txt";
     let f = Fake::new();
     f.back_up(LOCKED, b"a bundle");
     let src = f.primary().join("preserver");
@@ -455,9 +463,8 @@ fn a_file_that_cannot_be_opened_is_named_and_the_rest_is_copied() {
     mode(0o000);
     if std::fs::File::open(&from[0]).is_ok() {
         return; // root reads anything
-    const OWN: &str = "kit-extra/notes.txt";
     }
-    let job = f.copy(&["personal", "specs"]);
+    let job = f.copy(&["personal", "kit", "specs"]);
     assert_eq!(job.state, JobState::Failed);
     let error = job.error.unwrap();
     // Verify and its repair never read a person's own files.
@@ -476,7 +483,7 @@ fn a_file_that_cannot_be_opened_is_named_and_the_rest_is_copied() {
     assert!(f.dst().join("public/specs/2026-11-01").is_dir());
     assert!(!f.dst().join(LOCKED).exists());
     mode(0o600);
-    let job = f.copy(&["personal", "kit", "specs"]);
+    let job = f.copy(&["personal", "specs"]);
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);
 }
 
@@ -1383,6 +1390,41 @@ fn an_in_place_replacement_fits_in_the_room_the_old_version_gives_back() {
         vec![2u8; 100_000]
     );
     assert!(!keys.join(".staging/.retired").exists());
+}
+
+/// A repair reads the copies on a target, and Windows renames no directory with an open file.
+#[test]
+fn a_version_on_the_target_goes_only_once_nobody_reads_it() {
+    let paths = |f: &Fake| crate::testutil::paths(f.tmp.path());
+    for in_place in [false, true] {
+        let f = Fake::new();
+        *f.fstype.lock().unwrap() = "vfat".into();
+        big(&f, "2026-11-01", 1);
+        assert_eq!(f.copy(&["keys"]).state, JobState::Done);
+        std::fs::remove_dir_all(f.primary().join("preserver/public/keys/2026-11-01")).unwrap();
+        big(&f, "2026-11-14", 2);
+        if in_place {
+            *f.capacity.lock().unwrap() = Some(du(&f.target()) + 100_000);
+        }
+        let keys = f.dst().join("public/keys");
+        let there = || keys.join("2026-11-01/gnu-keyring/a.gpg").exists();
+        let (job, asked) = crate::gate::beside_a_reader(&paths(&f), there, || f.copy(&["keys"]));
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+        assert!(asked, "in place: {in_place}");
+        assert_eq!(version_dirs(&keys), ["2026-11-14"]);
+
+        // Too big for the room its old version gives back, so the set goes.
+        let data = vec![3; 150_000];
+        let files: [(&str, &[u8]); 2] =
+            [("gnu-keyring/a.gpg", &data), ("fedora-keys/b.gpg", &data)];
+        f.version("keys", "2026-11-20", &files);
+        *f.capacity.lock().unwrap() = Some(du(&f.target()) + 50_000);
+        let there = || keys.join("2026-11-14/gnu-keyring/a.gpg").exists();
+        let (job, asked) = crate::gate::beside_a_reader(&paths(&f), there, || f.copy(&["keys"]));
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+        assert!(asked, "dropped, in place: {in_place}");
+        assert!(!keys.exists());
+    }
 }
 
 #[test]

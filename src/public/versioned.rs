@@ -7,6 +7,7 @@
 
 use crate::catalog::{Kind, Resolve, Set, Source};
 use crate::copy::exec::plain_file;
+use crate::gate::Gate;
 use crate::mirror::generation::valid_path;
 use crate::net::download::{Expect, Fetch, part_expect};
 use crate::platform;
@@ -730,6 +731,7 @@ impl Staged {
     pub(crate) fn publish(
         self,
         verifier: &Verifier,
+        gate: &Gate,
         now: Timestamp,
         refused: &mut Vec<bad::Entry>,
     ) -> Result<String> {
@@ -830,7 +832,7 @@ impl Staged {
             .into_iter()
             .filter(|v| *v != version);
         let old: Vec<String> = others.skip(self.set.keep.saturating_sub(1)).collect();
-        prune(&self.dir, &old);
+        prune(&self.dir, &old, gate);
         Ok(version)
     }
 }
@@ -839,12 +841,19 @@ impl Staged {
 pub(crate) const PRUNED: &str = "pruned-";
 
 /// Deletes the versions `old` of the set in `dir`. Each is renamed into `.staging/` first, so
-/// a half-deleted version is never visible.
-fn prune(dir: &Path, old: &[String]) {
+/// a half-deleted version is never visible, and behind the `gate`, or a verify run could have a
+/// file of it open. The new version is published: what goes wrong here is no failure of it.
+fn prune(dir: &Path, old: &[String], gate: &Gate) {
     let staging = dir.join(".staging");
-    for v in old {
-        if let Err(e) = std::fs::rename(dir.join(v), staging.join(format!("{PRUNED}{v}"))) {
-            tracing::warn!("prune {}: {e}", dir.join(v).display());
+    if !old.is_empty() {
+        let moving = gate.moving();
+        if let Err(e) = &moving {
+            tracing::warn!("prune {}: {e:#}", dir.display());
+        }
+        for v in old {
+            if let Err(e) = std::fs::rename(dir.join(v), staging.join(format!("{PRUNED}{v}"))) {
+                tracing::warn!("prune {}: {e}", dir.join(v).display());
+            }
         }
     }
     clear_pruned(dir);

@@ -84,6 +84,7 @@ impl Arch {
             cluster: &|_| 4096,
             say: &|_| {},
             kit_lock: &self.paths().lock_file("kit"),
+            gate: &crate::gate::Gate::new(self.paths()),
             book: &|_, _| self.book(),
         };
         copy::work(store, &env, Pass::FRESH).unwrap();

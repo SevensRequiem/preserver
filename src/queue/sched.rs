@@ -271,7 +271,7 @@ impl<'a> Pool<'a> {
         while let Some(i) = self.next() {
             let f = &self.fetches[i];
             let r = match &self.adopt_only[i] {
-                Some(why) => match Downloader::adopt_any(f, &self.stop, done) {
+                Some(why) => match dl.adopt_any(f, &self.stop, done) {
                     Ok(true) => Ok(()),
                     Ok(false) => Err(Fail::Permanent(why.clone())),
                     Err(e) => Err(e),
