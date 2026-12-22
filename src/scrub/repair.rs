@@ -1,5 +1,7 @@
 //! `preserver verify --repair`: puts back the files of the public sets and of the kit's inputs
-//! that verify found bad, and has `kit/` built again.
+//! that verify found bad, and has `kit/` built again. The files of a repo tree are not its
+//! business: every run of the tree's mirror job looks at its findings (`Gen::suspects`), and
+//! `--repair` only queues one.
 //!
 //! Invariant: nothing under `public/` or `.state/kit/` is replaced, and nothing at all deleted
 //! there, before a file with the recorded hash stands complete in `.state/repair/`, read back
@@ -12,8 +14,11 @@
 //! only through `StateFile::edit`, in which verify looks whether the bad file it read is still
 //! the one in place. So the findings are read again after the renames, never before.
 
-use super::state::{Change, Kind, Pos, StateFile};
-use super::{CHUNK, KIT, KIT_INPUTS, fail_on, findings, handed_over, plain_dir, recheck_placed};
+use super::state::{Change, Finding, Kind, Pos, StateFile};
+use super::{
+    CHUNK, KIT, KIT_INPUTS, fail_on, findings, handed_over, plain_dir, recheck_placed, wanted,
+};
+use crate::catalog::Catalog;
 use crate::config::{Config, DriveId};
 use crate::copy::exec::ensure_dir;
 use crate::mirror::generation::remove_any;
@@ -486,8 +491,33 @@ pub(crate) fn settle(env: &Env, rep: Repair, ok: &[usize], job: &str) -> Result<
     })
 }
 
-/// `preserver verify --repair`: queues the repair for the daemon or runs it here. What it cannot
-/// mend is printed with what a person can do.
+/// The jobs that mend the findings, and the findings none of them does: one repair for the public
+/// sets' versions and the kit, and the mirror job of each repo tree whose source is enabled.
+pub(super) fn jobs(cat: &Catalog, bad: &[Finding]) -> (Vec<JobKind>, Vec<Finding>) {
+    let mut repair = false;
+    let mut trees = BTreeSet::new();
+    let mut rest = Vec::new();
+    for f in bad {
+        let tree = f.at.unit.strip_prefix("public/");
+        let tree = tree.and_then(|t| t.split_once('/'));
+        if f.mendable() || f.at.unit == KIT {
+            repair = true;
+        } else if let (true, Some(t)) = (f.payload() && wanted(cat, false, &f.at.unit), tree) {
+            trees.insert(t);
+        } else {
+            rest.push(f.clone());
+        }
+    }
+    let mirrors = trees.into_iter().map(|(set, source)| JobKind::Mirror {
+        set: set.into(),
+        source: source.into(),
+    });
+    let jobs = repair.then_some(JobKind::Repair);
+    (jobs.into_iter().chain(mirrors).collect(), rest)
+}
+
+/// `preserver verify --repair`: queues the jobs that mend what is found for the daemon or runs
+/// them here. What they cannot mend is printed with what a person can do.
 pub(crate) fn cli(paths: &mut Paths, cfg: &Config, foreground: bool) -> Result<()> {
     let file = StateFile::new(paths, &cfg.primary_uuid);
     let bad = file.load()?.bad;
@@ -495,26 +525,28 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, foreground: bool) -> Result<(
         println!("no findings to repair; 'preserver verify' looks for damage");
         return Ok(());
     }
-    let (mend, rest): (Vec<_>, Vec<_>) = bad
-        .iter()
-        .cloned()
-        .partition(|f| f.mendable() || f.at.unit == KIT);
+    let (jobs, rest) = jobs(&Catalog::embedded()?, &bad);
     if !rest.is_empty() {
         print!("Not for --repair:\n{}", findings(&rest));
     }
-    if mend.is_empty() {
+    let off: BTreeSet<&str> = rest
+        .iter()
+        .filter(|f| f.payload())
+        .map(|f| f.at.unit.as_str())
+        .collect();
+    for unit in off {
+        println!("{unit}: its source is off or not in the catalog, so nothing fetches it again");
+    }
+    if jobs.is_empty() {
         return fail_on(&bad);
     }
     let store = Store::new(paths.queue.clone());
     let queued = actions::handoff(paths, "queue", foreground, |tidy| {
         actions::mount(&cfg.primary_uuid);
         actions::mount_copies(paths);
-        Ok(vec![store.enqueue(
-            &JobKind::Repair,
-            &cfg.primary_uuid,
-            0,
-            tidy,
-        )?])
+        jobs.iter()
+            .map(|kind| store.enqueue(kind, &cfg.primary_uuid, 0, tidy))
+            .collect()
     })?;
     let Some((_lock, ids)) = queued else {
         return handed_over(foreground);

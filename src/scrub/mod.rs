@@ -38,7 +38,7 @@ use jiff::Timestamp;
 use personal::{Book, Records, Settle, Stat, Verdict, below};
 use sha2::{Digest, Sha256};
 use state::{Change, Finding, Kind, Listing, MAX_FINDINGS, Pos, Record, Round, State, StateFile};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -1686,6 +1686,13 @@ fn recheck_placed(
     })
 }
 
+/// The files of the repo tree `unit` that have a finding, for its mirror job to look at.
+pub(crate) fn suspects(paths: &Paths, drive: &DriveId, unit: &str) -> Result<HashSet<String>> {
+    let bad = StateFile::new(paths, drive).load()?.bad;
+    let of_unit = bad.into_iter().filter(|f| f.payload() && f.at.unit == unit);
+    Ok(of_unit.map(|f| f.at.rel).collect())
+}
+
 /// How a damaged part of an in-place tree is replaced or a personal finding settled, `None` for
 /// the other units and for what no run of the mirror can mend.
 fn remedy(f: &Finding) -> Option<String> {
@@ -1722,16 +1729,13 @@ fn remedy(f: &Finding) -> Option<String> {
     } else {
         format!("run `preserver public {set}`")
     };
-    let gone = f.kind == Kind::Missing;
     Some(match shape(&f.at.unit) {
-        _ if lost => format!("{run} to fetch it again"),
-        Shape::Versioned | Shape::Personal => return None,
-        Shape::Repo if f.at.rel.is_empty() => return None,
-        Shape::Repo if gone => format!("{run} to fetch it again"),
-        Shape::Repo if f.at.rel == LIVE => {
-            format!("delete it and {run}, which checks the whole tree and writes a new one")
-        }
-        Shape::Repo => format!("delete it and {run}"),
+        _ if lost || f.payload() => format!("{run} to fetch it again"),
+        Shape::Repo if f.at.rel == LIVE => format!(
+            "the next new generation rewrites it; for one now, or when the mirror job fails over \
+             it, delete it and {run}, which checks the whole tree"
+        ),
+        Shape::Versioned | Shape::Personal | Shape::Repo => return None,
         Shape::Git => format!("move {} aside and {run}, which fetches it again", f.at.unit),
     })
 }
@@ -1870,10 +1874,14 @@ fn findings(bad: &[Finding]) -> String {
             let _ = writeln!(out, "            not repaired: {}", f.tried);
         }
     }
-    if bad.iter().any(|f| f.mendable() || f.at.unit == KIT) {
+    if bad
+        .iter()
+        .any(|f| f.mendable() || f.payload() || f.at.unit == KIT)
+    {
         out.push_str(
             "`preserver verify --repair` mends the files of the public sets' versions and the \
-             kit, from another version, a mounted copy or upstream.\n",
+             kit, from another version, a mounted copy or upstream, and has the mirror job of a \
+             repo tree fetch its damaged files again.\n",
         );
     }
     if !bad.is_empty() {

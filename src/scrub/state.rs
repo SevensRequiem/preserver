@@ -91,9 +91,17 @@ impl Finding {
     /// A file of a public set's version or of the kit's inputs that fails its version's
     /// SHA256SUMS: any file with the recorded hash mends it. `kit/` is built again instead.
     pub(super) fn mendable(&self) -> bool {
-        shape(&self.at.unit) == Shape::Versioned
-            && self.at.unit != KIT
-            && !self.at.rel.is_empty()
+        self.of_one_file() && shape(&self.at.unit) == Shape::Versioned && self.at.unit != KIT
+    }
+
+    /// A file of a repo tree that is not what the repository's metadata says: the source's mirror
+    /// job fetches it again.
+    pub(super) fn payload(&self) -> bool {
+        self.of_one_file() && shape(&self.at.unit) == Shape::Repo
+    }
+
+    fn of_one_file(&self) -> bool {
+        !self.at.rel.is_empty()
             && matches!(self.kind, Kind::Mismatch | Kind::Missing | Kind::Unreadable)
     }
 

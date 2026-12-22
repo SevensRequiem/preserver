@@ -1596,6 +1596,51 @@ fn only_enabled_sources_are_wanted_back() {
     assert!(wanted(&cat, true, "public/user-models"));
 }
 
+#[test]
+fn a_repair_queues_the_mirror_jobs_of_damaged_trees() {
+    let cat = Catalog::embedded().unwrap();
+    let (set, src) = cat
+        .sets
+        .iter()
+        .flat_map(|set| set.sources.iter().map(move |s| (set, s)))
+        .find(|(_, s)| s.kind() == catalog::Kind::Repo && s.on())
+        .unwrap();
+    let tree = format!("public/{}/{}", set.name, src.name);
+    let bad = |unit: &str, rel: &str, kind: Kind| Finding {
+        at: at(unit, "", rel),
+        kind,
+        expect: String::new(),
+        size: None,
+        found: String::new(),
+        tried: String::new(),
+    };
+    // Not a list that is damaged, a whole tree that is gone, or a source nothing fetches.
+    let left = [
+        bad(&tree, LIVE, Kind::Record),
+        bad(&tree, "", Kind::Missing),
+        bad("public/none/x", "p/a", Kind::Mismatch),
+        bad("public/none/git/x.git", "packed-refs", Kind::Mismatch),
+    ];
+    let mut all = left.to_vec();
+    assert_eq!(repair::jobs(&cat, &all), (vec![], left.to_vec()));
+    all.extend([
+        bad(&tree, "p/a", Kind::Mismatch),
+        bad(&tree, "p/b", Kind::Missing),
+        bad(&tree, "p/c", Kind::Unreadable),
+    ]);
+    let mirror = JobKind::Mirror {
+        set: set.name.clone(),
+        source: src.name.clone(),
+    };
+    assert_eq!(
+        repair::jobs(&cat, &all),
+        (vec![mirror.clone()], left.to_vec())
+    );
+    all.push(bad(KIT, "README.txt", Kind::Mismatch));
+    let both = vec![JobKind::Repair, mirror];
+    assert_eq!(repair::jobs(&cat, &all), (both, left.to_vec()));
+}
+
 const BUNDLE: &str = "github-repos-personal/o/r/2026-12-01.bundle.age";
 
 impl Fx {

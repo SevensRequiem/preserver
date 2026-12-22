@@ -691,7 +691,14 @@ impl Public<'_> {
                 tree: tree.is_dir().then_some(tree.as_path()),
             };
             let anchor = (self.walkers.anchor)(&ctx, src)?;
-            let g = mirror::generation::begin(&tree, &src.url, anchor)?;
+            let mut g = mirror::generation::begin(&tree, &src.url, anchor)?;
+            // Damage the run would otherwise not see: it goes by size. A state file that cannot
+            // be read is for verify to report, no reason to stop mirroring.
+            let unit = format!("public/{id}");
+            match scrub::suspects(&self.paths_at(root), &jb.drive, &unit) {
+                Ok(s) => g.suspects = s,
+                Err(e) => tracing::warn!("{id}: its findings are not looked at: {e:#}"),
+            }
             let g16 = g.generation()[..16].to_string();
             versioned::clear_other_stages(&mirror::generation::staging_root(&tree), &g16);
             gens.insert(job.to_string(), g);
@@ -815,17 +822,22 @@ impl Public<'_> {
         } else {
             return;
         };
-        // What it replaced or pruned should not stay on the list until the next verify run.
+        self.recheck(job, root, &units);
+    }
+
+    /// Looks at the findings of `units` again: what a job replaced or pruned should not stay on
+    /// the list until the next verify run.
+    fn recheck(&self, job: &Job, root: &Path, units: &[String]) {
         let store = Store::new(self.paths.queue.clone());
         let looked = scrub::recheck(
             &self.paths_at(root),
             &job.drive,
-            &units,
+            units,
             &|| matches!((self.locate)(&job.drive), DriveAt::Mounted(p) if p == root),
             &|| halt_requested(&store, &job.id).is_some(),
         );
         if let Err(e) = looked {
-            tracing::warn!("{set}: its findings were not all looked at again: {e:#}");
+            tracing::warn!("{units:?}: not all findings were looked at again: {e:#}");
         }
     }
 
@@ -974,7 +986,8 @@ impl Public<'_> {
         ok: &[usize],
     ) {
         let id = format!("{set}/{source}");
-        if job.state == JobState::Done && self.mirror_source(set, source).is_none() {
+        let kind = self.mirror_source(set, source).map(Source::kind);
+        if job.state == JobState::Done && kind.is_none() {
             job.state = JobState::Canceled;
             return;
         }
@@ -995,6 +1008,14 @@ impl Public<'_> {
         }
         if job.state == JobState::Failed {
             self.record(&id, "failed", "", job.error.as_deref().unwrap_or_default());
+        }
+        if job.state == JobState::Done {
+            let unit = if kind == Some(Kind::Git) {
+                format!("public/{set}/git/{source}.git")
+            } else {
+                format!("public/{id}")
+            };
+            self.recheck(job, root, &[unit]);
         }
     }
 

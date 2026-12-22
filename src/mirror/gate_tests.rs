@@ -15,6 +15,7 @@ use crate::net::testserver::{Behaviour, Server};
 use crate::platform::DriveAt;
 use crate::queue::{Planned, Stop};
 use crate::resolve::hex;
+use crate::scrub::tests::{listed, verify};
 use base64ct::{Base64, Encoding};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -518,6 +519,112 @@ fn a_stale_file_and_a_failed_fetch_leave_no_done_line<U: Upstream>() {
     assert!(!r.done().contains(&r.up.path("b")), "{:?}", r.done());
 }
 
+impl<U: Upstream> Rig<U> {
+    /// The first generation, live and good.
+    fn first() -> Self {
+        let mut r = Self::new();
+        r.up.put(1, FILES);
+        let job = r.go();
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+        r.up.hits();
+        r
+    }
+
+    /// Flips the last byte of a payload file on the drive and has verify find that.
+    fn rot(&self, name: &str) -> PathBuf {
+        let path = self.tree().join(self.up.path(name));
+        let mut data = std::fs::read(&path).unwrap();
+        *data.last_mut().unwrap() ^= 0x40;
+        std::fs::write(&path, data).unwrap();
+        verify(&self.env.paths, &"0123-ABCD".parse().unwrap());
+        assert_eq!(self.findings(), [self.finding(name)]);
+        path
+    }
+
+    fn finding(&self, name: &str) -> String {
+        let source = &self.cat.sets[0].sources[0].name;
+        format!("public/demo/{source}/{}", self.up.path(name))
+    }
+
+    fn findings(&self) -> Vec<String> {
+        let bad = listed(&self.env.paths, &"0123-ABCD".parse().unwrap());
+        bad.into_iter().map(|(path, _)| path).collect()
+    }
+
+    fn payload_hits(&mut self) -> Vec<String> {
+        let all = self.payload_routes(CHANGED);
+        let hits = self.up.hits();
+        hits.into_iter().filter(|h| all.contains(h)).collect()
+    }
+}
+
+fn a_mirror_run_heals_what_verify_found<U: Upstream>() {
+    let mut r = Rig::<U>::first();
+    let (before, generation) = (r.visible(), r.generation());
+    r.rot("b");
+    let job = r.go();
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert_eq!(r.payload_hits(), [r.up.route(&r.up.path("b"))]);
+    assert_eq!(r.visible(), before);
+    assert_eq!(r.generation(), generation);
+    assert_eq!(r.findings(), Vec::<String>::new());
+    verify(&r.env.paths, &"0123-ABCD".parse().unwrap());
+    assert_eq!(r.findings(), Vec::<String>::new());
+
+    // One that is good after all takes no request.
+    let path = r.rot("c");
+    std::fs::write(&path, r.up.served(&r.up.path("c"))).unwrap();
+    assert_eq!(r.go().state, JobState::Done);
+    assert_eq!(r.payload_hits(), Vec::<String>::new());
+    assert_eq!(r.findings(), Vec::<String>::new());
+
+    // One the next generation drops has nothing left to be mended.
+    r.rot("d");
+    r.up.put(2, &FILES[..3]);
+    assert_eq!(r.go().state, JobState::Done);
+    assert!(!r.tree().join(r.up.path("d")).exists());
+    assert_eq!(r.findings(), Vec::<String>::new());
+
+    // What verify knows is a help, not a condition.
+    for dir in std::fs::read_dir(&r.env.paths.verify).unwrap() {
+        std::fs::write(dir.unwrap().path().join("state.json"), b"{").unwrap();
+    }
+    assert_eq!(r.go().state, JobState::Done);
+}
+
+fn a_damaged_file_stays_while_upstream_has_no_good_one<U: Upstream>() {
+    let mut r = Rig::<U>::first();
+    let good = r.visible();
+    let rotten = r.rot("b");
+    let damaged = r.visible();
+    let rel = r.up.path("b");
+    let served = r.up.served(&rel);
+    let key = r.up.route(&rel);
+
+    r.up.remove("b");
+    assert_eq!(r.go().state, JobState::Failed);
+    assert_eq!(r.visible(), damaged);
+    assert_eq!(r.findings(), [r.finding("b")]);
+
+    r.up.parts().1.insert(key.clone(), served.clone());
+    r.up.corrupt("b");
+    assert_eq!(r.go().state, JobState::Failed);
+    assert_eq!(r.visible(), damaged);
+
+    r.up.parts().0.set(|b| b.routes = Some(HashMap::new()));
+    assert_eq!(r.go().state, JobState::Failed);
+    assert_eq!(r.visible(), damaged);
+    assert_eq!(r.findings(), [r.finding("b")]);
+
+    r.up.parts().1.insert(key, served);
+    r.up.push();
+    let job = r.go();
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert_eq!(r.visible(), good);
+    assert!(rotten.is_file());
+    assert_eq!(r.findings(), Vec::<String>::new());
+}
+
 macro_rules! gates {
     ($($module:ident: $up:ty),*) => {$(
         mod $module {
@@ -556,6 +663,16 @@ macro_rules! gates {
             #[test]
             fn stale_file() {
                 a_stale_file_and_a_failed_fetch_leave_no_done_line::<$up>();
+            }
+
+            #[test]
+            fn healed() {
+                a_mirror_run_heals_what_verify_found::<$up>();
+            }
+
+            #[test]
+            fn not_healed() {
+                a_damaged_file_stays_while_upstream_has_no_good_one::<$up>();
             }
         }
     )*};
