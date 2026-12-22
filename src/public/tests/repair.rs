@@ -402,3 +402,30 @@ fn pausing_and_canceling_a_repair() {
     assert_eq!(std::fs::read(new.join("src/a.bin")).unwrap(), rotten);
     assert_eq!(fx.left().len(), 1);
 }
+
+#[test]
+fn canceling_a_repair_that_stands_still_drops_what_it_had() {
+    let fx = Fx::new();
+    let new = fx.sync();
+    rot(&new.join("src/a.bin"));
+    assert_eq!(fx.verify().len(), 1);
+    let store = &fx.env.store;
+    let id = store.enqueue(&JobKind::Repair, &fx.drive, 0, true).unwrap();
+    let part = fx
+        .env
+        .paths
+        .mnt
+        .join(REPAIR)
+        .join(format!("{}.part", sha_hex(A)));
+    write(&part, b"the by");
+    store.edit_control(Some(&id), |c| c.pause = true).unwrap();
+    fx.env.work_queue(&fx.cat);
+    assert_eq!(store.job(&id).unwrap().state, JobState::Paused);
+    assert!(part.is_file(), "a paused one goes on with it");
+
+    store.edit_control(Some(&id), |c| c.cancel = true).unwrap();
+    fx.env.work_queue(&fx.cat);
+    assert_eq!(store.job(&id).unwrap().state, JobState::Canceled);
+    assert!(!fx.env.paths.mnt.join(REPAIR).exists());
+    assert_eq!(fx.left().len(), 1);
+}

@@ -1397,7 +1397,7 @@ fn public<'a>(cat: &'a Catalog, paths: &'a Paths, cfg: &Config, dl: &'a Download
 }
 
 /// Runs the queue worker until nothing is runnable. The caller holds the queue lock.
-fn work(p: &Public, store: &Store, dl: &Downloader, pass: Pass) -> Result<()> {
+fn work(p: &Public, store: &Store, dl: &Downloader, pass: Pass, primary: &DriveId) -> Result<()> {
     let limit = Limit {
         dir: &p.paths.cfg,
         throttle: dl.throttle(),
@@ -1408,10 +1408,24 @@ fn work(p: &Public, store: &Store, dl: &Downloader, pass: Pass) -> Result<()> {
         dl,
         plan: &|job, root, ok, stop| p.plan(job, root, ok, stop),
         settle: &|job, root, ok| p.settle(job, root, ok),
-        drive: &platform::locate,
+        drive: p.locate,
         limit: &|| limit.refresh(),
     }
-    .run(pass)
+    .run(pass)?;
+
+    // A repair canceled while it stood still was never settled: what it had fetched goes here.
+    let waits = |j: &Job| {
+        j.kind == JobKind::Repair
+            && j.drive.matches(primary.as_str())
+            && !matches!(j.state, JobState::Done | JobState::Canceled)
+    };
+    if let DriveAt::Mounted(root) = (p.locate)(primary)
+        && !store.jobs()?.iter().any(waits)
+        && let Err(e) = repair::discard(&p.paths_at(&root).archive())
+    {
+        tracing::warn!("repair: {e:#}");
+    }
+    Ok(())
 }
 
 /// `preserver queue run`.
@@ -1427,6 +1441,7 @@ pub(crate) fn queue_run(paths: &Paths, cfg: &Config) -> Result<()> {
         &Store::new(paths.queue.clone()),
         &dl,
         Pass::FRESH,
+        &cfg.primary_uuid,
     )
 }
 
@@ -1447,7 +1462,8 @@ pub(crate) fn daemon_pass(paths: &Paths, pass: Pass) -> Result<()> {
     let start = Timestamp::now();
     // Same lock order as run(): queue, then public.
     status::job(&mut paths.clone(), "public", |paths| {
-        work(&public(&cat, paths, &cfg, &dl), &store, &dl, pass)?;
+        let p = public(&cat, paths, &cfg, &dl);
+        work(&p, &store, &dl, pass, &cfg.primary_uuid)?;
         report(&reap(&store, start)?)
     })
 }
@@ -1673,7 +1689,8 @@ fn foreground_work(
 ) -> Result<()> {
     let dl = downloader(cfg, &paths.cfg);
     status::job(paths, "public", |paths| {
-        work(&public(cat, paths, cfg, &dl), store, &dl, Pass::FRESH)?;
+        let p = public(cat, paths, cfg, &dl);
+        work(&p, store, &dl, Pass::FRESH, &cfg.primary_uuid)?;
         let mut failed = Vec::new();
         for id in ids {
             let job = store.job(id)?;

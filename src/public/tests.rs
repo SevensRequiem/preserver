@@ -138,17 +138,9 @@ impl Env {
     }
 
     fn work_with(&self, cat: &Catalog, free: (u64, u64)) {
+        let drive = "0123-ABCD".parse().unwrap();
         self.with(cat, free, |p| {
-            Worker {
-                store: &self.store,
-                dl: &self.dl,
-                plan: &|job, root, ok, stop| p.plan(job, root, ok, stop),
-                settle: &|job, root, ok| p.settle(job, root, ok),
-                drive: &|_| DriveAt::Mounted(self.paths.mnt.clone()),
-                limit: &|| {},
-            }
-            .run(Pass::FRESH)
-            .unwrap();
+            work(p, &self.store, &self.dl, Pass::FRESH, &drive).unwrap();
         });
     }
 
