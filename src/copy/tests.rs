@@ -380,10 +380,78 @@ fn a_bundle_written_while_the_copy_runs_is_not_taken_for_rot() {
         sha256: String::new(),
     };
     let mut damaged = Vec::new();
-    let done = exec::copy_personal(&ctx, &src, &dst, &[file], Some(&book), &mut damaged).unwrap();
+    let done = exec::copy_personal(
+        &ctx,
+        &src,
+        &dst,
+        &[file],
+        Some(&book),
+        &|| true,
+        &mut damaged,
+    )
+    .unwrap();
     assert_eq!(damaged, Vec::<String>::new());
     assert_eq!(done[0].1, hex(&Sha256::digest(b"evening, longer")));
     assert_eq!(read(&dst.join(BUNDLE)), "evening, longer");
+}
+
+/// `/proc/self/mem` is a regular file whose first byte cannot be read: EIO, as from a bad sector.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_the_primary_cannot_read_does_not_stop_the_rest() {
+    let f = Fake::new();
+    let dst = f.dst();
+    std::fs::create_dir_all(&dst).unwrap();
+    write(&dst.join("mem"), b"the last good copy");
+    let prog = Prog::default();
+    let ctx = Ctx {
+        stop: &|| false,
+        prog: &prog,
+        free: &|_| Ok((1 << 40, 1 << 41)),
+        floor: 0,
+        root: &dst,
+    };
+    let files = ["mem", "cmdline"].map(|rel| FileEnt {
+        rel: rel.into(),
+        len: 0,
+        sha256: String::new(),
+    });
+    let book = f.book();
+    let copy = |here: bool| {
+        let mut damaged = Vec::new();
+        let src = Path::new("/proc/self");
+        exec::copy_personal(&ctx, src, &dst, &files, Some(&book), &|| here, &mut damaged)
+            .map(|written| (written.len(), damaged))
+    };
+    assert_eq!(copy(true).unwrap(), (1, vec!["mem".to_string()]));
+    assert_eq!(read(&dst.join("mem")), "the last good copy");
+    assert!(dst.join("cmdline").exists());
+    assert!(!dst.join(exec::PERSONAL_TMP).exists());
+    // On a drive that went away nothing is damaged.
+    let err = copy(false).unwrap_err();
+    assert!(format!("{err:#}").contains("/proc/self/mem"), "{err:#}");
+}
+
+#[test]
+fn a_file_that_cannot_be_opened_is_named_and_the_rest_is_copied() {
+    const LOCKED: &str = "github-repos-personal/o/r/2026-11-01.bundle.age";
+    let f = Fake::new();
+    f.back_up(LOCKED, b"a bundle");
+    let from = f.primary().join("preserver").join(LOCKED);
+    let mode = |m| std::os::unix::fs::PermissionsExt::from_mode(m);
+    std::fs::set_permissions(&from, mode(0o000)).unwrap();
+    if std::fs::File::open(&from).is_ok() {
+        return; // root reads anything
+    }
+    let job = f.copy(&["personal", "specs"]);
+    assert_eq!(job.state, JobState::Failed);
+    let error = job.error.unwrap();
+    assert!(error.contains(LOCKED), "{error}");
+    assert!(f.dst().join("public/specs/2026-11-01").is_dir());
+    assert!(!f.dst().join(LOCKED).exists());
+    std::fs::set_permissions(&from, mode(0o600)).unwrap();
+    let job = f.copy(&["personal", "specs"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
 }
 
 /// The models added in Settings are no catalog set, and config.toml may have dropped one since:

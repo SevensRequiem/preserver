@@ -678,7 +678,8 @@ fn execute(
         .collect();
     let book = (env.book)(&job.drive, &primary);
     let mut damaged = Vec::new();
-    let written = exec::copy_personal(&ctx, &src, &dst, &todo, Some(&book), &mut damaged)?;
+    let here = || mounted(env, &job.drive).is_ok_and(|p| p == primary);
+    let written = exec::copy_personal(&ctx, &src, &dst, &todo, Some(&book), &here, &mut damaged)?;
     for (rel, sha256) in written {
         let (size, mtime_ns) = scanned.personal_meta[&rel];
         state.personal.insert(
@@ -748,7 +749,7 @@ fn execute(
     if !damaged.is_empty() {
         let names: Vec<&str> = damaged.iter().take(5).map(String::as_str).collect();
         failed.push(format!(
-            "{} personal files are damaged on the primary and were not copied, so the target keeps what it had of them: {}; run 'preserver verify', then 'preserver verify --repair'",
+            "{} personal files are damaged or unreadable on the primary and were not copied, so the target keeps what it had of them: {}; run 'preserver verify', then 'preserver verify --repair'",
             damaged.len(),
             names.join(", ")
         ));
@@ -856,8 +857,9 @@ fn kept_on_target(
         .files_total
         .fetch_add(unplanned.len() as u64, Ordering::Relaxed);
     let mut copied = Vec::new();
-    // Nothing in kit-extra/ has a record.
-    let written = exec::copy_personal(ctx, src, dst, &admitted, None, &mut Vec::new())?;
+    // Nothing in kit-extra/ has a record, and the target's kit may only go once every one of
+    // these is there: one that cannot be read is an error.
+    let written = exec::copy_personal(ctx, src, dst, &admitted, None, &|| false, &mut Vec::new())?;
     for (rel, sha256) in written {
         let (size, mtime_ns) = meta[&rel];
         state.personal.insert(

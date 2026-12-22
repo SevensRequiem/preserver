@@ -60,6 +60,18 @@ impl std::fmt::Display for Rotted {
 
 impl std::error::Error for Rotted {}
 
+/// A source file the primary cannot read, as with a bad sector. Never a failed write to the target.
+#[derive(Debug)]
+struct Unread(String, io::Error);
+
+impl std::fmt::Display for Unread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.0, self.1)
+    }
+}
+
+impl std::error::Error for Unread {}
+
 /// Counters the lane shows as progress, and the stop flag it sets. Relaxed throughout: they
 /// carry no data, and the lane joins the copy thread before it reads them for the record.
 #[derive(Default)]
@@ -145,7 +157,8 @@ pub(crate) fn copy_file(ctx: &Ctx, src: &Path, dst: &Path, expect: &str) -> Resu
 }
 
 /// `copy_file` staging in `tmp`, which is deleted first: a name only the copy writes. Bytes whose
-/// SHA-256 is not `good` are `Rotted`, and `dst` stays as it is.
+/// SHA-256 is not `good` are `Rotted`, a source that cannot be read is `Unread`, and `dst` stays
+/// as it is.
 fn copy_file_via(
     ctx: &Ctx,
     src: &Path,
@@ -157,7 +170,7 @@ fn copy_file_via(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Err(anyhow!(Vanished(src.display().to_string())));
         }
-        r => r.with_context(|| src.display().to_string())?,
+        r => r.map_err(|e| Unread(src.display().to_string(), e))?,
     };
     let meta = from.metadata()?;
     let (free, _) = (ctx.free)(ctx.root).with_context(|| ctx.root.display().to_string())?;
@@ -184,7 +197,7 @@ fn copy_file_via(
             }
             let n = from
                 .read(&mut buf)
-                .with_context(|| src.display().to_string())?;
+                .map_err(|e| Unread(src.display().to_string(), e))?;
             if n == 0 {
                 break;
             }
@@ -254,13 +267,15 @@ pub(crate) const PERSONAL_TMP: &str = ".state/personal.copying";
 /// Personal files are only added and replaced, never deleted: the target may be the last
 /// copy of something the primary has lost. So a file that rotted on the primary replaces nothing
 /// either: one nothing wrote since it was recorded in `book` has to hold what the record says, or
-/// it is named in `damaged` and the rest goes on. Returns `(rel, sha256)` per file written.
+/// it is named in `damaged` and the rest goes on. So is one that cannot be read, while `here`
+/// says the primary is still mounted. Returns `(rel, sha256)` per file written.
 pub(crate) fn copy_personal(
     ctx: &Ctx,
     src: &Path,
     dst: &Path,
     files: &[FileEnt],
     book: Option<&Book>,
+    here: &dyn Fn() -> bool,
     damaged: &mut Vec<String>,
 ) -> Result<Vec<(String, String)>> {
     let mut written = Vec::new();
@@ -285,6 +300,10 @@ pub(crate) fn copy_personal(
             let good = |got: &str| want.is_empty() || want.iter().any(|w| w == got);
             match copy_file_via(ctx, &from, &to, &tmp, &good) {
                 Err(e) if e.is::<Rotted>() => {}
+                Err(e) if e.is::<Unread>() && here() => {
+                    tracing::warn!("copy: {e:#}");
+                    break None;
+                }
                 r => break Some(r?),
             }
             // A backup may have replaced it, or be about to, since the records were read.
