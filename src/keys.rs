@@ -1,5 +1,6 @@
 //! The trust anchors, compiled in. `keys/FINGERPRINTS` lists every primary key in them and a
-//! test holds the two together; `keys/fetch.sh` fetches a missing one and never replaces one.
+//! test holds the two together. `keys/fetch.sh` fetches a missing one; it replaces one only as
+//! `--update NAME`, after listing what changed and a "yes" on the terminal.
 
 use crate::verify::sigsum::Policy;
 use std::sync::LazyLock;
