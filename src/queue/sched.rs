@@ -540,6 +540,8 @@ pub(crate) fn reset(store: &Store, lane: Lane, pass: Pass) -> Result<()> {
         };
         if requeue {
             job.state = JobState::Queued;
+            // A run that was killed left it, and the queue would show it for a job at rest.
+            job.progress.waiting = None;
             store.save(&mut job)?;
         }
     }
@@ -1804,6 +1806,20 @@ mod tests {
         );
         r.run();
         assert_eq!(r.store.job(&job.id).unwrap().state, JobState::Done);
+    }
+
+    #[test]
+    fn a_run_killed_during_a_pause_leaves_no_countdown() {
+        let r = Rig::new(1000, 0);
+        let mut j = r.job();
+        j.state = JobState::Running { pid: 1 };
+        j.progress.files_done = 3;
+        j.progress.waiting = Some("a.org limits the rate, next try in 10 min".into());
+        r.store.save(&mut j).unwrap();
+        reset(&r.store, Lane::Download, Pass::TICK).unwrap();
+        let j = r.store.job(&j.id).unwrap();
+        assert_eq!(j.state, JobState::Queued);
+        assert_eq!((j.progress.files_done, j.progress.waiting), (3, None));
     }
 
     #[test]
