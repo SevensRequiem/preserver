@@ -20,8 +20,8 @@ use crate::paths::Paths;
 use crate::platform::DriveAt;
 use crate::queue::bad::{self, Bad};
 use crate::queue::{
-    BlockReason, Halt, Job, JobKind, JobState, Lane, Pass, Planned, Stop, Stopped, Store, Work,
-    Worker, halt_requested, runnable, trunc,
+    BlockReason, Halt, Job, JobKind, JobState, Lane, PATIENCE, Pass, Planned, Stop, Stopped, Store,
+    Work, Worker, halt_requested, runnable, trunc,
 };
 use crate::resolve::{GH_API, HF_BASE, Item, NoRelease, Resolver, never, url_base};
 use crate::scrub::repair::{self, Repair};
@@ -1475,6 +1475,7 @@ fn work(p: &Public, store: &Store, dl: &Downloader, pass: Pass, primary: &DriveI
         settle: &|job, root, ok| p.settle(job, root, ok),
         drive: p.locate,
         limit: &|| limit.refresh(),
+        patience: PATIENCE,
     }
     .run(pass)?;
 

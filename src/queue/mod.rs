@@ -11,8 +11,8 @@ use crate::{actions, public};
 use anyhow::{Result, bail};
 pub(crate) use job::{BlockReason, Job, JobKind, JobState, Lane, Progress, Target};
 pub(crate) use sched::{
-    Halt, Pass, Planned, Stop, Stopped, Whole, Work, Worker, apply_control, halt_requested, reset,
-    runnable,
+    Halt, PATIENCE, Pass, Planned, Stop, Stopped, Whole, Work, Worker, apply_control,
+    halt_requested, reset, runnable,
 };
 use std::time::Duration;
 pub(crate) use store::Store;
@@ -55,10 +55,10 @@ fn print(jobs: &[Job]) {
             p.files_total,
             p.bytes_done >> 20,
             p.bytes_total >> 20,
-            j.error
-                .as_deref()
-                .map(|e| format!("  ({e})"))
-                .unwrap_or_default()
+            p.waiting
+                .iter()
+                .chain(&j.error)
+                .fold(String::new(), |s, e| s + "  (" + e + ")")
         );
     }
 }

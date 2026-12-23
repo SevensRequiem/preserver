@@ -13,7 +13,7 @@ use crate::mirror::rel_path;
 use crate::mirror::testrepo::Site as Debian;
 use crate::net::testserver::{Behaviour, Server};
 use crate::platform::DriveAt;
-use crate::queue::{Planned, Stop};
+use crate::queue::{PATIENCE, Planned, Stop};
 use crate::resolve::hex;
 use crate::scrub::tests::{listed, verify};
 use base64ct::{Base64, Encoding};
@@ -299,6 +299,7 @@ impl<U: Upstream> Rig<U> {
                 settle: &|job, root, ok| p.settle(job, root, ok),
                 drive: &|_| DriveAt::Mounted(e.paths.mnt.clone()),
                 limit: &|| {},
+                patience: PATIENCE,
             }
             .run(Pass::FRESH)
             .unwrap();

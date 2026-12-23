@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Deterministic bytes that differ per `seed`.
 pub(crate) fn body(len: u64, seed: u64) -> Vec<u8> {
@@ -40,6 +40,45 @@ pub(crate) struct Behaviour {
     /// Paths answered with this status and these raw header lines (each ending in CRLF) and no
     /// body, after the redirects.
     pub replies: HashMap<String, (u16, String)>,
+    /// Answers with a 429 once this many requests were served, for a while.
+    pub quota: Option<Quota>,
+}
+
+/// `files` requests, then 429s for `window` from the first of them, then `files` more.
+pub(crate) struct Quota {
+    pub files: usize,
+    pub window: Duration,
+    /// The `Retry-After` seconds of each 429.
+    pub after: u64,
+    pub used: usize,
+    pub until: Option<Instant>,
+}
+
+impl Quota {
+    pub(crate) fn new(files: usize, window: Duration, after: u64) -> Self {
+        Self {
+            files,
+            window,
+            after,
+            used: 0,
+            until: None,
+        }
+    }
+
+    fn refuses(&mut self) -> bool {
+        let now = Instant::now();
+        match self.until {
+            Some(t) if now < t => return true,
+            Some(_) => (self.used, self.until) = (0, None),
+            None => {}
+        }
+        if self.used == self.files {
+            self.until = Some(now + self.window);
+            return true;
+        }
+        self.used += 1;
+        false
+    }
 }
 
 impl Behaviour {
@@ -55,6 +94,7 @@ impl Behaviour {
             routes: None,
             redirects: HashMap::new(),
             replies: HashMap::new(),
+            quota: None,
         }
     }
 }
@@ -181,10 +221,14 @@ fn serve(mut sock: TcpStream, behaviour: &Mutex<Behaviour>, counts: &Stats) {
     }
     let req = Req { method, path, data };
     let (to, reply) = {
-        let b = behaviour.lock().unwrap();
+        let mut b = behaviour.lock().unwrap();
         (
             b.redirects.get(req.path.as_str()).cloned(),
-            b.replies.get(req.path.as_str()).cloned(),
+            b.replies.get(req.path.as_str()).cloned().or_else(|| {
+                let q = b.quota.as_mut()?;
+                q.refuses()
+                    .then(|| (429, format!("Retry-After: {}\r\n", q.after)))
+            }),
         )
     };
     if let Some((status, lines)) = reply.filter(|_| to.is_none()) {

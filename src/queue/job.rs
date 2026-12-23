@@ -199,6 +199,9 @@ pub(crate) struct Progress {
     pub bytes_total: u64,
     pub rate_bps: u64,
     pub current: Vec<String>,
+    /// What a running job stands still for: a host that limits the rate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
 }
 
 /// `<id>.json`: written by the worker only (tmp + rename), after creation.

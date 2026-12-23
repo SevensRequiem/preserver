@@ -156,6 +156,7 @@ impl Env {
                 settle: &|job, root, ok| p.settle(job, root, ok),
                 drive: &|_| DriveAt::Mounted(self.paths.mnt.clone()),
                 limit: &|| {},
+                patience: PATIENCE,
             }
             .run(Pass::FRESH)
             .unwrap();

@@ -330,7 +330,10 @@ fn job_label(j: &queue::Job) -> String {
         ),
     };
     let what = match j.state {
-        JobState::Running { .. } => running,
+        JobState::Running { .. } => match &p.waiting {
+            Some(w) => format!("{running}, {w}"),
+            None => running,
+        },
         JobState::Blocked(BlockReason::DriveAbsent) => "waiting for the drive".to_string(),
         JobState::Blocked(BlockReason::Unmounted) => "drive not mounted".to_string(),
         JobState::Blocked(BlockReason::NeedsTouch) => "waiting for your security key".to_string(),
@@ -1382,6 +1385,12 @@ mod tests {
                 running,
                 r#"{"files_done":3,"files_total":9}"#,
                 "Public kernel: files 3/9",
+            ),
+            (
+                set,
+                running,
+                r#"{"files_done":3,"files_total":9,"waiting":"a.org limits the rate"}"#,
+                "Public kernel: files 3/9, a.org limits the rate",
             ),
             (set, r#""queued""#, "{}", "Public kernel: queued"),
         ];

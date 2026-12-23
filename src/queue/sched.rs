@@ -2,8 +2,8 @@
 //! host, per-file retries with backoff, and the controls applied while it runs.
 //!
 //! File order is not a single FIFO. Each host's queue is plan order, a file waiting on backoff
-//! or `Retry-After` is not in that queue, and the earliest ready file across hosts starts next.
-//! One transfer's bytes stay in order. A batch whose failures are about single files does not
+//! or a 503's `Retry-After` is not in that queue, and the earliest ready file across hosts
+//! starts next. A 429 is about this client, not the file: it pauses the whole host (`Pace`). One transfer's bytes stay in order. A batch whose failures are about single files does not
 //! cancel the next batch of files that have not already failed in this run; a dead host, a
 //! dropped link or a full disk ends the run.
 
@@ -30,6 +30,10 @@ pub(crate) const PER_HOST: usize = 2;
 /// upstream serves (`Fail::Mismatch`).
 pub(crate) const TRIES: u32 = 6;
 
+/// How long a host may answer 429 and deliver nothing before the run ends without it: an hour,
+/// the longest window servers commonly count requests in, plus one longest pause.
+pub(crate) const PATIENCE: Duration = Duration::from_mins(60 + 10);
+
 /// The wait after the `n`th failure (from 0): 5 s·2ⁿ capped at 10 min, less up to a quarter
 /// for `jitter` in [0, 1], so retries from many files don't land together.
 pub(crate) fn backoff(n: u32, jitter: f64) -> Duration {
@@ -45,10 +49,64 @@ fn jitter() -> f64 {
     j
 }
 
+/// A host that answered 429. It leaves the map once it is back at its normal cap, so the map
+/// never holds more than the batch's hosts.
+struct Pace {
+    /// The last 429 that counted. A request sent before it says nothing about the time after.
+    hit: Instant,
+    /// Nothing starts on the host before this.
+    until: Instant,
+    /// The first 429 since the host last delivered something.
+    since: Instant,
+    /// 429s in a row; several answers to requests sent before the pause are one.
+    strikes: u32,
+    /// Requests at a time once the pause is over.
+    cap: usize,
+}
+
+impl Pace {
+    fn new(now: Instant) -> Self {
+        Self {
+            hit: now,
+            until: now,
+            since: now,
+            strikes: 0,
+            cap: 1,
+        }
+    }
+
+    /// A 429 to a request sent at `sent`. The first one waits what the host asked for (at
+    /// least a second, so `Retry-After: 0` is no busy loop); a host that asked for too little,
+    /// or for nothing, waits the growing backoff. Both are capped at ten minutes.
+    fn limited(&mut self, now: Instant, sent: Instant, after: Option<Duration>, jitter: f64) {
+        if self.strikes == 0 || sent > self.hit {
+            self.strikes += 1;
+            self.hit = now;
+        }
+        let own = match after {
+            Some(_) if self.strikes == 1 => Duration::from_secs(1),
+            _ => backoff(self.strikes - 1, jitter),
+        };
+        self.until = self.until.max(now + after.unwrap_or_default().max(own));
+        self.cap = 1;
+    }
+
+    /// A file the host was asked for at `sent` arrived. Only one asked for since the last 429
+    /// shows that the host lets go.
+    fn delivered(&mut self, now: Instant, sent: Instant) {
+        self.since = now;
+        if sent > self.hit {
+            self.strikes = 0;
+            self.cap += 1;
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
-    /// Waiting files per host, by plan position.
-    queues: HashMap<String, BTreeSet<usize>>,
+    /// Waiting files per host, by how often a 429 answered them and then plan position: a file
+    /// that alone gets 429s must not be the one a host is tried with every time.
+    queues: HashMap<String, BTreeSet<(u32, usize)>>,
     delayed: Vec<(Instant, usize)>,
     active: HashMap<String, usize>,
     tries: Vec<u32>,
@@ -71,13 +129,22 @@ struct State {
     served: HashMap<String, Instant>,
     /// A write failed for good: out of tries, or the disk is full.
     disk: bool,
+    /// Hosts that limit the rate.
+    pace: HashMap<String, Pace>,
+    /// When each file's last request went out, and how many 429s it got.
+    sent: Vec<Instant>,
+    refused: Vec<u32>,
+    /// A host was given up on for its 429s.
+    limited: bool,
 }
 
 impl State {
-    /// Whether a failure says more than that one file is bad: a write failed, or a file ran
-    /// out of tries on a host that delivered nothing else since that file began to fail.
+    /// Whether a failure says more than that one file is bad: a write failed, a host kept
+    /// limiting the rate, or a file ran out of tries on a host that delivered nothing else
+    /// since that file began to fail.
     fn outage(&self) -> bool {
         self.disk
+            || self.limited
             || self
                 .spent
                 .iter()
@@ -86,6 +153,37 @@ impl State {
 
     fn idle(&self) -> bool {
         self.queues.values().all(BTreeSet::is_empty) && self.delayed.is_empty()
+    }
+
+    /// Whether another request may go to host `h`.
+    fn open(&self, h: &str, now: Instant) -> bool {
+        let p = self.pace.get(h);
+        p.is_none_or(|p| p.until <= now)
+            && self.active.get(h).copied().unwrap_or(0) < p.map_or(PER_HOST, |p| p.cap)
+    }
+
+    /// The paused host that is tried next, for the job's progress.
+    fn waiting(&self, now: Instant) -> Option<String> {
+        let (h, p) = self
+            .pace
+            .iter()
+            .filter(|(h, p)| p.until > now && self.queues.get(*h).is_some_and(|q| !q.is_empty()))
+            .min_by_key(|(_, p)| p.until)?;
+        let secs = (p.until - now).as_secs() + 1;
+        let left = if secs < 100 {
+            format!("{secs} s")
+        } else {
+            format!("{} min", secs.div_ceil(60))
+        };
+        Some(format!("{h} limits the rate, next try in {left}"))
+    }
+
+    /// Drops every file still to come from host `h`; how many there were.
+    fn drop_host(&mut self, h: &str, hosts: &[String]) -> usize {
+        let queued = self.queues.remove(h).map_or(0, |q| q.len());
+        let before = self.delayed.len();
+        self.delayed.retain(|(_, i)| hosts[*i] != h);
+        queued + before - self.delayed.len()
     }
 }
 
@@ -97,6 +195,8 @@ struct Pool<'a> {
     stop: AtomicBool,
     /// `adopt_only[i]`: fetch `i` is held unless a reuse candidate proves good; why if not.
     adopt_only: Vec<Option<String>>,
+    /// `PATIENCE` outside tests.
+    patience: Duration,
 }
 
 impl<'a> Pool<'a> {
@@ -106,6 +206,8 @@ impl<'a> Pool<'a> {
         let mut st = State {
             tries: vec![0; fetches.len()],
             since: vec![None; fetches.len()],
+            sent: vec![Instant::now(); fetches.len()],
+            refused: vec![0; fetches.len()],
             ..State::default()
         };
         let mut adopt_only = vec![None; fetches.len()];
@@ -119,7 +221,7 @@ impl<'a> Pool<'a> {
                 }
                 _ => {}
             }
-            st.queues.entry(h.clone()).or_default().insert(i);
+            st.queues.entry(h.clone()).or_default().insert((0, i));
         }
         Self {
             fetches,
@@ -128,6 +230,7 @@ impl<'a> Pool<'a> {
             cv: Condvar::new(),
             stop: AtomicBool::new(false),
             adopt_only,
+            patience: PATIENCE,
         }
     }
 
@@ -143,7 +246,7 @@ impl<'a> Pool<'a> {
 
     /// The next file a free host slot can take. Plan order within a host. A file waiting on
     /// backoff or `Retry-After` is in `delayed`, not the queue, so a later file bypasses it.
-    /// Across hosts the earliest ready index wins, which is not a global FIFO. One transfer's
+    /// A host paused by a 429 starts nothing, then one file at a time (`Pace`). Across hosts the earliest ready index wins, which is not a global FIFO. One transfer's
     /// bytes stay in order; this only chooses which transfer starts.
     /// `None` once stopped, or when nothing waits and nothing runs that could come back.
     fn next(&self) -> Option<usize> {
@@ -157,20 +260,22 @@ impl<'a> Pool<'a> {
                 st.delayed.drain(..).partition(|(t, _)| *t <= now);
             st.delayed = later;
             for (_, i) in ready {
+                let key = (st.refused[i], i);
                 st.queues
                     .entry(self.hosts[i].clone())
                     .or_default()
-                    .insert(i);
+                    .insert(key);
             }
             let pick = st
                 .queues
                 .iter()
-                .filter(|(h, _)| st.active.get(*h).copied().unwrap_or(0) < PER_HOST)
+                .filter(|(h, _)| st.open(h, now))
                 .filter_map(|(_, q)| q.first().copied())
-                .min();
-            if let Some(i) = pick {
+                .min_by_key(|(_, i)| *i);
+            if let Some((n, i)) = pick {
                 let h = &self.hosts[i];
-                st.queues.entry(h.clone()).or_default().remove(&i);
+                st.queues.entry(h.clone()).or_default().remove(&(n, i));
+                st.sent[i] = now;
                 *st.active.entry(h.clone()).or_default() += 1;
                 st.running += 1;
                 st.current.insert(i);
@@ -184,6 +289,7 @@ impl<'a> Pool<'a> {
                 .delayed
                 .iter()
                 .map(|(t, _)| *t)
+                .chain(st.pace.values().map(|p| p.until).filter(|t| *t > now))
                 .min()
                 .map_or(Duration::from_secs(1), |t| t - now);
             st = self
@@ -191,6 +297,40 @@ impl<'a> Pool<'a> {
                 .wait_timeout(st, wake.min(Duration::from_secs(1)))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
+        }
+    }
+
+    /// A 429 answered file `i`: pauses its host and keeps the file, or gives up on the host.
+    fn limited(
+        &self,
+        st: &mut State,
+        i: usize,
+        msg: &str,
+        after: Option<Duration>,
+        progressed: bool,
+    ) {
+        let (h, now, sent) = (&self.hosts[i], Instant::now(), st.sent[i]);
+        let pace = st.pace.entry(h.clone()).or_insert_with(|| Pace::new(now));
+        if progressed {
+            pace.since = now;
+        }
+        pace.limited(now, sent, after, jitter());
+        let (until, barren) = (pace.until, now - pace.since);
+        // A transfer still running may yet deliver, and nothing starts until it ends.
+        let running = st.active.get(h).is_some_and(|n| *n > 0);
+        if barren >= self.patience && !running {
+            let n = 1 + st.drop_host(h, &self.hosts);
+            st.limited = true;
+            st.failed.push(format!(
+                "{h} limits the rate (HTTP 429) and delivered nothing for {} min: {n} files left \
+                 for the next run",
+                barren.as_secs() / 60
+            ));
+        } else {
+            tracing::info!("{msg}; {h} is paused for {} s", (until - now).as_secs());
+            st.refused[i] += 1;
+            let key = (st.refused[i], i);
+            st.queues.entry(h.clone()).or_default().insert(key);
         }
     }
 
@@ -203,10 +343,22 @@ impl<'a> Pool<'a> {
         st.current.remove(&i);
         match r {
             Ok(()) => {
+                let (now, sent) = (Instant::now(), st.sent[i]);
                 st.files_done += 1;
                 st.ok.push(i);
-                st.served.insert(h.clone(), Instant::now());
+                st.served.insert(h.clone(), now);
+                if let Some(pace) = st.pace.get_mut(h) {
+                    pace.delivered(now, sent);
+                    if pace.cap >= PER_HOST {
+                        st.pace.remove(h);
+                    }
+                }
             }
+            Err(Fail::Limited {
+                msg,
+                after,
+                progressed,
+            }) => self.limited(&mut st, i, &msg, after, progressed),
             Err(Fail::Stopped) => {}
             Err(_) if gone => {
                 st.drive_gone = true;
@@ -240,6 +392,9 @@ impl<'a> Pool<'a> {
                 {
                     st.tries[i] = 0;
                     st.since[i] = Some(now);
+                    if let Some(pace) = st.pace.get_mut(h) {
+                        pace.since = now;
+                    }
                 } else {
                     st.tries[i] += 1;
                 }
@@ -253,8 +408,8 @@ impl<'a> Pool<'a> {
                     }
                 } else {
                     tracing::info!("{e}; retrying");
-                    // The host asked this file to wait. Other files on the host are not held;
-                    // the per-host cap still limits how many run.
+                    // The host asked this file to wait (a 503; `Limited` is the 429). Other files
+                    // on the host are not held; the per-host cap still limits how many run.
                     let mut at = now + backoff(st.tries[i].saturating_sub(1), jitter());
                     if let Fail::Retry { after: Some(a), .. } = &e {
                         at = at.max(now + *a);
@@ -499,6 +654,8 @@ pub(crate) struct Worker<'a> {
     /// Brings the shared bandwidth bucket up to date; called before each job and every second
     /// while one runs.
     pub limit: &'a (dyn Fn() + Sync),
+    /// How long a host may answer 429 and deliver nothing: `PATIENCE` outside tests.
+    pub patience: Duration,
 }
 
 impl<'a> Worker<'a> {
@@ -818,7 +975,10 @@ impl<'a> Worker<'a> {
     ) -> (State, Option<Halt>, u64) {
         let stop = || self.should_stop(job);
         let skip = hold.map_or_else(Vec::new, |b| bad::held(b, fetches, self.dl, &stop));
-        let pool = Pool::new(fetches, &skip);
+        let pool = Pool {
+            patience: self.patience,
+            ..Pool::new(fetches, &skip)
+        };
         let done = AtomicU64::new(0);
         let drive_ok = || self.drive_ok(job);
         let mut halt = None;
@@ -836,16 +996,15 @@ impl<'a> Worker<'a> {
                     pool.halt();
                 }
                 let st = pool.lock();
-                let files = base.0 + st.files_done;
-                let current = st.current.iter().map(|i| fetches[*i].url.clone()).collect();
+                let now = Progress {
+                    files_done: base.0 + st.files_done,
+                    bytes_done: base.1 + done.load(Ordering::Relaxed),
+                    current: st.current.iter().map(|i| fetches[*i].url.clone()).collect(),
+                    waiting: st.waiting(Instant::now()),
+                    ..job.progress.clone()
+                };
                 drop(st);
-                self.progress(
-                    job,
-                    &mut last,
-                    base.1 + done.load(Ordering::Relaxed),
-                    files,
-                    current,
-                );
+                self.progress(job, &mut last, now);
             }
         });
         let st = pool.st.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -881,7 +1040,11 @@ impl<'a> Worker<'a> {
                     // Relaxed: the job only needs to see it soon.
                     stop.store(true, Ordering::Relaxed);
                 }
-                self.progress(job, &mut last, done.load(Ordering::Relaxed), 0, Vec::new());
+                let now = Progress {
+                    bytes_done: done.load(Ordering::Relaxed),
+                    ..job.progress.clone()
+                };
+                self.progress(job, &mut last, now);
             }
         });
         job.progress.bytes_done = done.load(Ordering::Relaxed);
@@ -904,14 +1067,9 @@ impl<'a> Worker<'a> {
         }
     }
 
-    fn progress(
-        &self,
-        job: &Job,
-        last: &mut (Instant, u64),
-        bytes: u64,
-        files: u64,
-        current: Vec<String>,
-    ) {
+    /// Saves `now` with the rate since `last`.
+    fn progress(&self, job: &Job, last: &mut (Instant, u64), now: Progress) {
+        let bytes = now.bytes_done;
         let secs = last.0.elapsed().as_secs_f64();
         #[expect(
             clippy::cast_possible_truncation,
@@ -922,10 +1080,10 @@ impl<'a> Worker<'a> {
         let rate = (bytes.saturating_sub(last.1) as f64 / secs) as u64;
         *last = (Instant::now(), bytes);
         let mut j = job.clone();
-        j.progress.bytes_done = bytes;
-        j.progress.rate_bps = rate;
-        j.progress.files_done = files;
-        j.progress.current = current;
+        j.progress = Progress {
+            rate_bps: rate,
+            ..now
+        };
         if let Err(e) = self.store.save(&mut j) {
             tracing::warn!("progress: {e:#}");
         }
@@ -1005,7 +1163,7 @@ mod tests {
     use super::*;
     use crate::net::client::loopback_agent;
     use crate::net::download::Expect;
-    use crate::net::testserver::{Behaviour, Server, body};
+    use crate::net::testserver::{Behaviour, Quota, Server, body};
     use crate::net::throttle::Throttle;
     use crate::queue::job::JobKind;
     use crate::testutil::TempDir;
@@ -1084,7 +1242,7 @@ mod tests {
         p.finish(
             0,
             Err(Fail::Retry {
-                msg: "429".into(),
+                msg: "HTTP 503".into(),
                 after: Some(Duration::from_secs(7)),
                 progressed: false,
             }),
@@ -1096,6 +1254,216 @@ mod tests {
             started.elapsed() < Duration::from_secs(1),
             "the next file waited on the host"
         );
+    }
+
+    fn limited(after: Option<u64>) -> Result<(), Fail> {
+        Err(Fail::Limited {
+            msg: "HTTP 429".into(),
+            after: after.map(Duration::from_secs),
+            progressed: false,
+        })
+    }
+
+    #[test]
+    fn a_429_pauses_its_host_and_no_other() {
+        let fetches: Vec<Fetch> = ["https://a.org/0", "https://a.org/1", "https://b.org/2"]
+            .into_iter()
+            .map(|url| Fetch {
+                url: url.into(),
+                dest: PathBuf::new(),
+                size: None,
+                limit: u64::MAX,
+                expect: Expect::None,
+                reuse: Vec::new(),
+            })
+            .collect();
+        let p = Pool::new(&fetches, &[]);
+        assert_eq!(p.next(), Some(0));
+        p.finish(0, limited(Some(600)), &|| true);
+        assert_eq!(p.next(), Some(2), "file 1 is on the paused host");
+        let mut st = p.lock();
+        assert_eq!((st.tries[0], st.failed.len()), (0, 0));
+        let w = st.waiting(Instant::now()).unwrap();
+        assert_eq!(w, "a.org limits the rate, next try in 10 min");
+        // The pause is over: one request at a time, first the file no 429 answered.
+        let now = Instant::now();
+        st.pace.get_mut("a.org").unwrap().until = now;
+        assert_eq!(st.waiting(now), None);
+        drop(st);
+        assert_eq!(p.next(), Some(1));
+        assert!(!p.lock().open("a.org", Instant::now()));
+        p.finish(1, Ok(()), &|| true);
+        assert_eq!(p.next(), Some(0));
+        assert!(p.lock().open("a.org", Instant::now()), "back at its cap");
+        assert!(p.lock().pace.is_empty());
+    }
+
+    #[test]
+    fn pauses_grow_and_are_bounded() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis(1);
+        // The waits in seconds after nine 429s in a row, each to a request sent once the pause
+        // before it was over.
+        let waits = |after: Option<u64>| {
+            let mut p = Pace::new(t0);
+            let mut now = t0;
+            let waits: Vec<u64> = (0..9)
+                .map(|_| {
+                    p.limited(now + ms, now, after.map(Duration::from_secs), 0.0);
+                    let w = p.until - (now + ms);
+                    now = p.until;
+                    w.as_secs()
+                })
+                .collect();
+            assert_eq!(p.since, t0);
+            waits
+        };
+        assert_eq!(waits(None), [5, 10, 20, 40, 80, 160, 320, 600, 600]);
+        assert_eq!(waits(Some(0)), [1, 10, 20, 40, 80, 160, 320, 600, 600]);
+        assert_eq!(waits(Some(60)), [60, 60, 60, 60, 80, 160, 320, 600, 600]);
+
+        // Two requests sent before the pause are one strike, and a file sent for before it
+        // shows only that the host delivered.
+        let mut p = Pace::new(t0);
+        p.limited(t0 + ms, t0, None, 0.0);
+        p.limited(t0 + 2 * ms, t0, None, 0.0);
+        assert_eq!((p.strikes, p.cap), (1, 1));
+        p.delivered(t0 + 3 * ms, t0);
+        assert_eq!((p.strikes, p.cap, p.since), (1, 1, t0 + 3 * ms));
+        p.delivered(p.until + ms, p.until);
+        assert_eq!((p.strikes, p.cap), (0, 2));
+    }
+
+    /// `n` files of the rig's body on `srv`, named after `tag`.
+    fn many(r: &Rig, srv: &Server, root: &Path, tag: &str, n: usize) -> Vec<Fetch> {
+        (0..n)
+            .map(|i| Fetch {
+                url: srv.url(&format!("{tag}{i}")),
+                dest: root.join(format!("staging/{tag}{i}")),
+                ..r.fetch(root)
+            })
+            .collect()
+    }
+
+    fn refusals(srv: &Server) -> usize {
+        srv.hits().iter().filter(|h| h.status == 429).count()
+    }
+
+    #[test]
+    fn a_host_that_limits_the_rate_delivers_every_file_in_one_run() {
+        let r = Rig::new(1000, 0);
+        let job = r.job();
+        let window = Duration::from_millis(900);
+        r.srv.set(|b| b.quota = Some(Quota::new(5, window, 1)));
+        run_plan(&r, &|_, root, _, _| {
+            Ok(many(&r, &r.srv, root, "f", 12).into())
+        });
+        let j = r.store.job(&job.id).unwrap();
+        assert_eq!(j.state, JobState::Done, "{:?}", j.error);
+        assert_eq!((j.progress.files_done, j.progress.waiting), (12, None));
+        // Two limits hit, each by at most the two requests under way.
+        let n = refusals(&r.srv);
+        assert!((2..=4).contains(&n), "{n} refusals");
+        let log = super::super::log::read(&r.store.log_dir(), &job.id).unwrap();
+        assert!(!log.contains("429"), "{log}");
+    }
+
+    #[test]
+    fn a_host_that_never_lets_go_ends_the_run() {
+        let mut r = Rig::new(1000, 0);
+        r.patience = Duration::from_millis(500);
+        let job = r.job();
+        let day = Duration::from_hours(24);
+        r.srv.set(|b| b.quota = Some(Quota::new(3, day, 0)));
+        let other = Server::start("127.0.0.2", Behaviour::new(r.data.clone()));
+        let calls = Mutex::new(0);
+        let plan = |_: &Job, root: &Path, _: &[usize], _: &Stop<'_>| {
+            *calls.lock().unwrap() += 1;
+            let mut fetches = many(&r, &r.srv, root, "a", 40);
+            fetches.extend(many(&r, &other, root, "b", 6));
+            Ok(Work::Fetch(Planned {
+                fetches,
+                more: true,
+                past_failures: true,
+                ..Planned::default()
+            }))
+        };
+        run_plan(&r, &plan);
+        let j = r.store.job(&job.id).unwrap();
+        assert_eq!((j.state, j.known_bad), (JobState::Failed, false));
+        assert_eq!(*calls.lock().unwrap(), 1, "no second batch");
+        assert_eq!(
+            j.error.as_deref(),
+            Some(
+                "127.0.0.1 limits the rate (HTTP 429) and delivered nothing for 0 min: 37 files \
+                 left for the next run"
+            )
+        );
+        let n = refusals(&r.srv);
+        assert!((2..=3).contains(&n), "{n} refusals");
+        // What arrived stays, and the other host was not held up.
+        let there = |tag: &str| {
+            std::fs::read_dir(r.mnt().join("staging"))
+                .unwrap()
+                .filter(|e| {
+                    let name = e.as_ref().unwrap().file_name().into_string().unwrap();
+                    name.starts_with(tag) && !name.contains(".part")
+                })
+                .count()
+        };
+        assert_eq!((there("a"), there("b")), (3, 6));
+    }
+
+    #[test]
+    fn pause_cancel_and_yield_end_the_wait_for_a_host() {
+        for halt in [Halt::Pause, Halt::Cancel, Halt::Yield] {
+            let r = Rig::new(1000, 0);
+            let job = r.job();
+            let day = Duration::from_hours(24);
+            r.srv.set(|b| b.quota = Some(Quota::new(1, day, 600)));
+            let plan = |j: &Job, root: &Path, _: &[usize], _: &Stop<'_>| {
+                if j.id != job.id {
+                    // The urgent job ran; let the other one finish after it.
+                    r.srv.set(|b| b.quota = None);
+                    return Ok(Vec::new().into());
+                }
+                Ok(many(&r, &r.srv, root, "f", 4).into())
+            };
+            let started = Instant::now();
+            std::thread::scope(|s| {
+                let w = s.spawn(|| run_plan(&r, &plan));
+                while r.store.job(&job.id).unwrap().progress.waiting.is_none() {
+                    assert!(!w.is_finished(), "the run ended without a wait");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                match halt {
+                    Halt::Yield => {
+                        let drive = "ABCD-0123".parse().unwrap();
+                        let kind = JobKind::Set { set: "u".into() };
+                        r.store.create(&kind, &drive, 0).unwrap();
+                    }
+                    _ => r
+                        .store
+                        .edit_control(Some(&job.id), |c| {
+                            c.pause = halt == Halt::Pause;
+                            c.cancel = halt == Halt::Cancel;
+                        })
+                        .unwrap(),
+                }
+                w.join().unwrap();
+            });
+            assert!(
+                started.elapsed() < Duration::from_secs(300),
+                "waited it out"
+            );
+            let want = match halt {
+                Halt::Pause => JobState::Paused,
+                Halt::Cancel => JobState::Canceled,
+                Halt::Yield => JobState::Done,
+            };
+            let j = r.store.job(&job.id).unwrap();
+            assert_eq!((j.state, j.error), (want, None));
+        }
     }
 
     #[test]
@@ -1165,6 +1533,7 @@ mod tests {
         store: Store,
         dl: Downloader,
         drive: Box<dyn Fn(&DriveId) -> DriveAt + Sync>,
+        patience: Duration,
     }
 
     impl Rig {
@@ -1189,6 +1558,7 @@ mod tests {
                         DriveAt::Absent
                     }
                 }),
+                patience: PATIENCE,
             }
         }
 
@@ -1258,6 +1628,7 @@ mod tests {
                 settle: &|_, _, _| {},
                 drive,
                 limit: &|| {},
+                patience: self.patience,
             }
             .run(pass)
             .unwrap();
@@ -1367,6 +1738,7 @@ mod tests {
             settle: &|_, _, _| {},
             drive: &|_| DriveAt::Mounted(mnt.clone()),
             limit: &|| {},
+            patience: PATIENCE,
         };
         let mut small = None;
         std::thread::scope(|s| {
@@ -1825,6 +2197,7 @@ mod tests {
             settle,
             drive: &*r.drive,
             limit: &|| {},
+            patience: r.patience,
         }
         .run(Pass::FRESH)
         .unwrap();
@@ -2263,6 +2636,7 @@ mod tests {
                         calls.fetch_add(1, Ordering::Relaxed);
                     }
                 },
+                patience: PATIENCE,
             }
             .run(Pass::FRESH)
             .unwrap();

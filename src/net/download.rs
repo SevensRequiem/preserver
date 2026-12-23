@@ -134,6 +134,13 @@ pub(crate) enum Fail {
         after: Option<Duration>,
         progressed: bool,
     },
+    /// HTTP 429: the host has had enough of this client, whatever file it was asked for. The
+    /// queue pauses the host, and the file keeps its tries. Fields as in `Retry`.
+    Limited {
+        msg: String,
+        after: Option<Duration>,
+        progressed: bool,
+    },
     Permanent(String),
     /// A body fetched whole did not hash to the published value: what upstream serves, so
     /// another try in the same run would only fetch it again. `seen` identifies that version.
@@ -150,9 +157,10 @@ pub(crate) enum Fail {
 impl std::fmt::Display for Fail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Retry { msg, .. } | Self::Permanent(msg) | Self::Mismatch { msg, .. } => {
-                f.write_str(msg)
-            }
+            Self::Retry { msg, .. }
+            | Self::Limited { msg, .. }
+            | Self::Permanent(msg)
+            | Self::Mismatch { msg, .. } => f.write_str(msg),
             Self::Disk(e) => write!(f, "write: {e}"),
             Self::Stopped => f.write_str("stopped"),
         }
@@ -346,6 +354,25 @@ fn retry_after(h: &HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(secs.min(600)))
 }
 
+/// What an answer that carries no body of the file means for the next try.
+fn refused(at: &str, status: u16, h: &HeaderMap) -> Fail {
+    let msg = format!("{at}: HTTP {status}");
+    let (after, progressed) = (retry_after(h), false);
+    match status {
+        429 => Fail::Limited {
+            msg,
+            after,
+            progressed,
+        },
+        408 | 500..=599 => Fail::Retry {
+            msg,
+            after,
+            progressed,
+        },
+        _ => Fail::Permanent(msg),
+    }
+}
+
 /// Whether a request for `url` goes to huggingface.co itself over https, read by the parser that
 /// ureq connects with: a hand-made split of `https://huggingface.co:x@evil.example/` sees another
 /// host than the client does. Any userinfo or other port is refused, and so is every subdomain:
@@ -487,7 +514,7 @@ impl Downloader {
         done.fetch_add(part.offset, Ordering::Relaxed);
         let start = part.saved;
         let mut r = self.transfer(f, &mut part, &side, stop, done);
-        if let Err(Fail::Retry { progressed, .. }) = &mut r {
+        if let Err(Fail::Retry { progressed, .. } | Fail::Limited { progressed, .. }) = &mut r {
             *progressed = part.saved > start;
         }
         if matches!(r, Err(Fail::Permanent(_))) {
@@ -608,14 +635,7 @@ impl Downloader {
                     part.reset(side, done)?;
                     return Err(retry(format!("{at}: range rejected, restarting")));
                 }
-                408 | 429 | 500..=599 => {
-                    return Err(Fail::Retry {
-                        msg: format!("{at}: HTTP {status}"),
-                        after: retry_after(&head),
-                        progressed: false,
-                    });
-                }
-                _ => return Err(Fail::Permanent(format!("{at}: HTTP {status}"))),
+                _ => return Err(refused(&at, status, &head)),
             }
         }
         Ok(())
@@ -1723,6 +1743,12 @@ mod tests {
             assert_eq!(
                 matches!(err, Fail::Permanent(_)),
                 permanent,
+                "{status}: {err}"
+            );
+            // Only a 429 is about the client; a 503 may concern the one file.
+            assert_eq!(
+                matches!(err, Fail::Limited { after: Some(d), .. } if d == Duration::from_secs(7)),
+                status == 429,
                 "{status}: {err}"
             );
             if status == 503 {

@@ -108,6 +108,7 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
             if matches!(job.state, JobState::Running { .. }) {
                 line.extend(rate(job.progress.rate_bps));
             }
+            line.extend(job.progress.waiting.clone());
             line.extend(job.progress.current.first().cloned());
             if !line.is_empty() {
                 ui.weak(line.join("  "));
