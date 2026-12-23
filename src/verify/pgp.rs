@@ -234,7 +234,28 @@ fn check(
             }
         }
     }
-    Err(last.unwrap_or_else(|| anyhow::anyhow!("the signing key is not in the keyring")))
+    Err(last.unwrap_or_else(|| {
+        anyhow::anyhow!(
+            "the signing key {} is not in the keyring, as a primary key or a subkey, so its \
+             primary key is unknown",
+            issuer(sig)
+        )
+    }))
+}
+
+/// Who a signature says made it, as `names` reads it. The text is the file's own claim, so it
+/// is hex digits only.
+fn issuer(sig: &Signature) -> String {
+    let hex = |f: &&pgp::types::Fingerprint| format!("{f:X}");
+    hashed_issuers(sig)
+        .first()
+        .map(hex)
+        .or_else(|| {
+            let ids = sig.issuer_key_id();
+            ids.first().map(|id| id.to_string().to_uppercase())
+        })
+        .or_else(|| sig.issuer_fingerprint().first().map(hex))
+        .unwrap_or_default()
 }
 
 /// Checks a detached signature file (binary or armored) over the bytes `open` yields. Every
@@ -289,19 +310,22 @@ pub(crate) fn clearsigned(ring: &[SignedPublicKey], doc: &[u8]) -> Result<(Signe
     ))
 }
 
-/// Whether the signature names this key: by the hashed issuer fingerprint when it has one (the
-/// unhashed area is not covered by the signature, so a fingerprint there proves nothing), by
-/// the 64-bit key id only as a fallback.
-fn names(sig: &Signature, fp: &pgp::types::Fingerprint, id: pgp::types::KeyId) -> bool {
-    let hashed: Vec<_> = sig
-        .config()
+fn hashed_issuers(sig: &Signature) -> Vec<&pgp::types::Fingerprint> {
+    sig.config()
         .into_iter()
         .flat_map(pgp::packet::SignatureConfig::hashed_subpackets)
         .filter_map(|p| match &p.data {
             pgp::packet::SubpacketData::IssuerFingerprint(f) => Some(f),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+/// Whether the signature names this key: by the hashed issuer fingerprint when it has one (the
+/// unhashed area is not covered by the signature, so a fingerprint there proves nothing), by
+/// the 64-bit key id only as a fallback.
+fn names(sig: &Signature, fp: &pgp::types::Fingerprint, id: pgp::types::KeyId) -> bool {
+    let hashed = hashed_issuers(sig);
     if hashed.is_empty() {
         sig.issuer_key_id().iter().any(|i| **i == id)
     } else {
@@ -421,6 +445,13 @@ mod tests {
         );
         let err = verify(&other.public(), &sig, DATA).unwrap_err();
         assert!(format!("{err:#}").contains("not in the keyring"), "{err:#}");
+        assert!(format!("{err:#}").contains(&key.fingerprint()), "{err:#}");
+        // Signed by a subkey: the subkey is all the signature names.
+        let key2 = TestKey::make(3600, true);
+        let err = verify(&other.public(), &key2.sign_with_subkey(DATA), DATA).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains(&key2.subkey_fingerprint()), "{err}");
+        assert!(err.contains("primary key is unknown"), "{err}");
         assert!(verify(&key.public(), b"not a signature", DATA).is_err());
         assert!(
             verify(&key.public(), b"", DATA).is_err(),
