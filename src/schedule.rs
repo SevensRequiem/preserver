@@ -203,22 +203,33 @@ pub(crate) fn due(
     }
 }
 
-/// `status/schedule.json`: per schedule, a run whose time is more than a day in the future, and
-/// when this clock first saw it. The clock was set back since that run, so its own time would
+/// `status/schedule.json`: per schedule, a run whose time is `far` in the future, and when this
+/// clock first saw it. The clock was set back since that run, so its own time would
 /// hold the schedule until the calendar catches up, a year for a year. It counts as made when it
 /// was first seen instead. That is kept beside the status files, not written over them: a
 /// machine that starts in the past and sets its clock a minute later has its real times back.
 type Ahead = BTreeMap<String, (Timestamp, Timestamp)>;
 
-/// Up to a day ahead a run keeps its time: one just after 12:30 on a clock then set to 12:29
-/// covers the 12:30 to come, and nothing runs twice.
-fn far(t: Timestamp, now: Timestamp) -> bool {
-    t.duration_since(now) > SignedDuration::from_hours(24)
+/// Up to a day ahead, a week for a weekly schedule, a run keeps its time: one just after 12:30 on
+/// a clock then set to 12:29 covers the 12:30 to come, and nothing runs twice. An interval counts
+/// from the run, so a time ahead is waited out on top of it, and a day of that is enough.
+fn far(s: &Schedule, t: Timestamp, now: Timestamp) -> bool {
+    let days = match s {
+        Schedule::Weekly(..) => 7,
+        Schedule::Daily(_) | Schedule::Every(_) => 1,
+    };
+    t.duration_since(now) > SignedDuration::from_hours(24 * days)
 }
 
 /// The time `t` counts for.
-fn seen(ahead: &mut Ahead, name: &str, t: Option<Timestamp>, now: Timestamp) -> Option<Timestamp> {
-    let Some(far) = t.filter(|t| far(*t, now)) else {
+fn seen(
+    ahead: &mut Ahead,
+    name: &str,
+    s: &Schedule,
+    t: Option<Timestamp>,
+    now: Timestamp,
+) -> Option<Timestamp> {
+    let Some(far) = t.filter(|t| far(s, *t, now)) else {
         ahead.remove(name);
         return t;
     };
@@ -300,7 +311,7 @@ fn queue_due(
         };
         let pending = jobs.iter().filter(unfinished).find(same);
         let since = pending.map_or_else(|| last(name), |j| Some(j.updated));
-        let since = seen(ahead, name, since, now.timestamp());
+        let since = seen(ahead, name, &s, since, now.timestamp());
         let dated = pending.map(|j| Job {
             updated: since.unwrap_or(j.updated),
             ..j.clone()
@@ -320,9 +331,9 @@ fn queue_due(
     let Some(s) = cfg.schedule.public else {
         return Ok(());
     };
-    let ran = seen(ahead, "public", last("public"), now.timestamp());
+    let ran = seen(ahead, "public", &s, last("public"), now.timestamp());
     // Held in memory only, so what a clock set back left in it goes at once.
-    if public_queued.is_some_and(|t| far(t, now.timestamp())) {
+    if public_queued.is_some_and(|t| far(&s, t, now.timestamp())) {
         *public_queued = Some(now.timestamp());
     }
     if due(&s, None, ran.max(*public_queued), now) != Some(Act::Create) {
@@ -909,6 +920,25 @@ mod tests {
         ] {
             tick(now);
             assert_eq!(retries(), want, "{now}");
+        }
+    }
+
+    /// The clock was some days fast on what it took for a Sunday: the run covers the real one.
+    #[test]
+    fn a_clock_set_back_by_days_does_not_double_a_week() {
+        let s: Schedule = "sun 12:30".parse().unwrap();
+        let ran: Timestamp = "2026-11-15T12:30:05Z".parse().unwrap();
+        for back in ["2026-11-13T12:31:00", "2026-11-08T12:31:00"] {
+            let mut ahead = Ahead::new();
+            let mut asked = |now: &str| {
+                let now = at(now);
+                let last = seen(&mut ahead, "github", &s, Some(ran), now.timestamp());
+                due(&s, None, last, &now)
+            };
+            assert_eq!(asked(back), None, "{back}");
+            assert_eq!(asked("2026-11-15T12:30:00"), None, "{back}: that Sunday");
+            assert_eq!(asked("2026-11-22T12:29:59"), None, "{back}");
+            assert_eq!(asked("2026-11-22T12:30:00"), Some(Act::Create), "{back}");
         }
     }
 
