@@ -167,7 +167,8 @@ impl Store {
     /// the caller holds the lane lock, so finished jobs of that kind can go. A verify, repair or
     /// mirror job is reused only for its own drive: what it does says nothing about another one,
     /// so a former primary's job must not answer for the new primary. A mirror job mends the
-    /// damaged files of its tree, and those are of one drive.
+    /// damaged files of its tree, and those are of one drive. A rule's copy job takes the rule as
+    /// it is when it starts, so one already running does not answer for an edit made since.
     pub(crate) fn enqueue(
         &self,
         kind: &JobKind,
@@ -180,7 +181,13 @@ impl Store {
             kind,
             JobKind::Verify { .. } | JobKind::Repair | JobKind::Mirror { .. }
         );
-        let same = |j: &Job| j.kind.same(kind) && (!of_drive || j.drive.matches(drive.as_str()));
+        let stale = |j: &Job| {
+            let copy = matches!(kind, JobKind::Copy { .. });
+            copy && matches!(j.state, JobState::Running { .. }) && j.kind != *kind
+        };
+        let same = |j: &Job| {
+            j.kind.same(kind) && !stale(j) && (!of_drive || j.drive.matches(drive.as_str()))
+        };
         for j in self.jobs()?.into_iter().filter(same) {
             if !matches!(j.state, JobState::Done | JobState::Canceled) {
                 waiting.get_or_insert(j);

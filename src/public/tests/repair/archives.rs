@@ -86,6 +86,7 @@ impl Arch {
             kit_lock: &self.paths().lock_file("kit"),
             gate: &crate::gate::Gate::new(self.paths()),
             book: &|_, _| self.book(),
+            rule: &|id| copy::rule_kind(self.paths(), id),
         };
         copy::work(store, &env, Pass::FRESH).unwrap();
         store.job(&id).unwrap()

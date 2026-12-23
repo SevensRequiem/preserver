@@ -18,7 +18,8 @@ pub(crate) enum JobKind {
     /// `preserver copy`: the archive from the primary (`Job::drive`) to `target`.
     Copy {
         target: Target,
-        /// Resolved: catalog sets, `personal`, `kit`.
+        /// Resolved: catalog sets, `personal` or parts of it, `kit`.
+        #[serde(with = "copy_sets")]
         sets: Vec<String>,
         /// The most the copy may take on the target, in bytes.
         #[serde(default)]
@@ -46,6 +47,37 @@ pub(crate) enum JobKind {
     /// `preserver verify --repair`: puts good files in the place of the damaged ones verify
     /// found in the public sets, the kit and the personal archives.
     Repair,
+}
+
+/// A copy job's sets. A binary from before the parts of the personal backups takes a name it does
+/// not know for nothing: it would copy no personal archive and call the job done. So a list with
+/// a part has a shape that binary cannot read, and it leaves the job alone, as it does its rule.
+mod copy_sets {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum Sets {
+        Plain(Vec<String>),
+        Parts { parts: Vec<String> },
+    }
+
+    pub(super) fn serialize<S: Serializer>(sets: &[String], s: S) -> Result<S::Ok, S::Error> {
+        if sets.iter().any(|t| t.contains('/')) {
+            Sets::Parts {
+                parts: sets.to_vec(),
+            }
+            .serialize(s)
+        } else {
+            sets.serialize(s)
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+        Sets::deserialize(d).map(|s| match s {
+            Sets::Plain(sets) | Sets::Parts { parts: sets } => sets,
+        })
+    }
 }
 
 /// Where a copy goes: a drive (by filesystem id, wherever it is mounted) or a plain directory.
@@ -142,10 +174,12 @@ impl JobKind {
         }
     }
 
-    /// One unfinished job per kind: a GitHub job is the same whatever its transport.
+    /// One unfinished job per kind: a GitHub job is the same whatever its transport, and a
+    /// rule's copy whatever the rule said when it was queued.
     pub(crate) fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Github { .. }, Self::Github { .. }) => true,
+            (Self::Copy { rule: Some(a), .. }, Self::Copy { rule: Some(b), .. }) => a == b,
             _ => self == other,
         }
     }

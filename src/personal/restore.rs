@@ -117,14 +117,24 @@ fn identity_file(paths: &Paths, file: &Path) -> PathBuf {
 }
 
 pub(crate) fn run(paths: &Paths, file: &Path, dir: &Path) -> Result<()> {
+    run_with(paths, file, dir, |id_file| {
+        rpassword::prompt_password(format!("Restore password for {}: ", id_file.display()))
+            .map(SecretString::from)
+            .context("read the password")
+    })
+}
+
+/// `run` with the password for the locked key it found from `ask`.
+pub(crate) fn run_with(
+    paths: &Paths,
+    file: &Path,
+    dir: &Path,
+    ask: impl FnOnce(&Path) -> Result<SecretString>,
+) -> Result<()> {
     check_target(dir)?;
     let id_file = identity_file(paths, file);
     let locked = std::fs::read(&id_file).with_context(|| id_file.display().to_string())?;
-    let passphrase = SecretString::from(
-        rpassword::prompt_password(format!("Restore password for {}: ", id_file.display()))
-            .context("read the password")?,
-    );
-    let identities = crypt::unlock(&locked, passphrase)?;
+    let identities = crypt::unlock(&locked, ask(&id_file)?)?;
     let mut skipped = 0;
     if file.to_string_lossy().ends_with(".tar.zst.age") {
         let list = local::restore(&identities, file, dir)

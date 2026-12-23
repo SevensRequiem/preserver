@@ -165,13 +165,15 @@ fn add_form(app: &mut App, ui: &mut egui::Ui) {
     } else if add {
         app.spawn(move |paths| {
             Done::Said(text(request(&paths, &target, &sets, &size).and_then(
-                |(_, t, _, size)| {
+                |(cfg, t, _, size)| {
                     let every = if every.trim().is_empty() {
                         "24:00:00"
                     } else {
                         every.trim()
                     };
-                    copy::save_rule(&paths, &t, every, &tokens(&sets), size).map(|(_, msg)| msg)
+                    let (primary, sets) = (&cfg.primary_uuid, tokens(&sets));
+                    copy::save_rule(&paths, primary, &t, every, &sets, size, &copy::Was::New)
+                        .map(|(_, msg)| msg)
                 },
             )))
         });

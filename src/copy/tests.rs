@@ -153,6 +153,7 @@ impl Fake {
                 assert!(id.matches(PRIMARY) && mnt == self.primary());
                 self.book()
             },
+            rule: &|id| rule_kind(&crate::testutil::paths(self.tmp.path()), id),
         })
     }
 
@@ -288,6 +289,276 @@ fn copies_everything_and_a_rerun_writes_nothing() {
         ino(&d.join("github-repos-personal/o/r.bundle.age")),
         personal
     );
+}
+
+impl Fake {
+    /// The files of the personal trees on the target.
+    fn stored(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for tree in ["github-repos-personal", "local-personal"] {
+            walk(&self.dst().join(tree), tree, false, &mut out).unwrap();
+        }
+        let mut out: Vec<String> = out.into_iter().map(|(rel, ..)| rel).collect();
+        out.sort();
+        out
+    }
+}
+
+const KEY: &str = "github-repos-personal/identity.age";
+const BUNDLE: &str = "github-repos-personal/o/r.bundle.age";
+const DOCS: &str = "local-personal/docs/2026-11/L0.tar.zst.age";
+const DOCS_DIFF: &str = "local-personal/docs/2026-11/D05.tar.zst.age";
+const MUSIC: &str = "local-personal/music/2026-11/L0.tar.zst.age";
+
+/// A primary with a key, two folders and a differential.
+fn parts_fake() -> Fake {
+    let f = Fake::new();
+    for rel in [KEY, DOCS_DIFF, MUSIC] {
+        write(&f.primary().join("preserver").join(rel), rel.as_bytes());
+    }
+    f
+}
+
+#[test]
+fn a_named_part_comes_alone_with_the_key() {
+    for (sets, want) in [
+        (vec!["keys"], vec![KEY, BUNDLE, DOCS_DIFF, DOCS, MUSIC]),
+        (
+            vec!["personal/local/docs", "keys"],
+            vec![KEY, DOCS_DIFF, DOCS],
+        ),
+        (vec!["personal/github"], vec![KEY, BUNDLE]),
+        (
+            vec!["keys", "-personal/local/docs"],
+            vec![KEY, BUNDLE, MUSIC],
+        ),
+        (vec!["keys", "-personal"], vec![]),
+    ] {
+        let f = parts_fake();
+        let job = f.copy(&sets);
+        assert_eq!(job.state, JobState::Done, "{sets:?}: {:?}", job.error);
+        assert_eq!(f.stored(), want, "{sets:?}");
+        assert_eq!(
+            f.dst().join("public/keys").is_dir(),
+            sets[0] != "personal/github"
+        );
+        // The files, the kit left out: what the progress counts is what was copied.
+        let public = if sets.contains(&"keys") { 2 } else { 0 };
+        assert_eq!(job.progress.files_total, want.len() as u64 + public);
+        assert_eq!(job.progress.files_done, job.progress.files_total);
+        assert!(!f.said.lock().unwrap().contains("left out"), "{sets:?}");
+    }
+}
+
+/// A part no longer wanted stays on the target and takes its room; the rest goes on.
+#[test]
+fn leaving_a_part_out_later_deletes_nothing() {
+    let f = parts_fake();
+    f.copy(&["personal"]);
+    let all = f.stored();
+    let new = "local-personal/docs/2026-12/L0.tar.zst.age";
+    for rel in [new, "local-personal/music/2026-12/L0.tar.zst.age"] {
+        write(&f.primary().join("preserver").join(rel), b"december");
+    }
+    let job = f.copy(&["personal/local/docs"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    let mut want = all;
+    want.push(new.to_string());
+    want.sort();
+    assert_eq!(f.stored(), want);
+
+    // Its size counts against a limit even so.
+    let (kept, limit) = (du(&f.dst()), 4096);
+    write(&f.dst().join(MUSIC), &vec![0; 64 << 10]);
+    let scanned = |sets: &[&str]| {
+        let sets: Vec<String> = sets.iter().map(ToString::to_string).collect();
+        scan(
+            &Catalog::embedded().unwrap(),
+            &f.primary().join("preserver"),
+            Some(&f.dst()),
+            &sets,
+            1 << 30,
+            Some(limit),
+            Limits::of("ext4", 1),
+            &f.kit_lock(),
+            true,
+        )
+        .unwrap()
+        .0
+    };
+    assert!(kept < 64 << 10);
+    for sets in [&["personal/local/docs"][..], &["keys"]] {
+        let i = scanned(sets);
+        assert!(i.personal_kept + i.other_kept >= 64 << 10, "{sets:?}");
+    }
+}
+
+/// A folder added to config.toml and ticked before its first backup.
+#[test]
+fn a_part_the_primary_has_nothing_of_is_said_and_the_rest_is_copied() {
+    let f = parts_fake();
+    let job = f.copy(&["personal/local/new", "personal/github"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert_eq!(f.stored(), [KEY, BUNDLE]);
+    let said = f.said.lock().unwrap();
+    assert!(
+        said.contains("personal/local/new: no backups of it on the primary yet"),
+        "{said}"
+    );
+}
+
+/// What a part is for: with nothing but the copy, its archives restore.
+#[test]
+fn an_archive_restores_from_a_copy_of_its_part_alone() {
+    use crate::personal::{Hooks, local, restore};
+    use age::secrecy::SecretString;
+    let pw = || SecretString::from("pw".to_string());
+    let f = Fake::new();
+    let src = f.primary().join("preserver");
+    let mut paths = crate::testutil::paths(f.tmp.path());
+    paths.mnt = f.primary();
+    let (locked, public) = crate::crypt::generate(pw()).unwrap();
+    write(&src.join(KEY), &locked);
+    let recipient = paths.personal.join("recipient.txt");
+    write(&recipient, format!("{public}\n").as_bytes());
+
+    let mine = f.tmp.path().join("mine");
+    write(&mine.join("a.txt"), b"one");
+    let cfg = Config::parse(&format!(
+        "owners = []\nprimary_uuid = \"{PRIMARY}\"\n[[local]]\nname = \"letters\"\npath = {mine:?}\n"
+    ))
+    .unwrap();
+    let drive = PRIMARY.parse().unwrap();
+    local::run(&paths, &drive, &cfg, &Hooks::NONE).unwrap();
+    write(&mine.join("b.txt"), b"two");
+    local::run(&paths, &drive, &cfg, &Hooks::NONE).unwrap();
+
+    let work = f.tmp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let git = |args: &[&str]| crate::testutil::git(&work, args);
+    git(&["init", "-q", "-b", "main"]);
+    write(&work.join("f.txt"), b"content");
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "one"]);
+    git(&["bundle", "create", "-q", "plain.bundle", "--all"]);
+    let to = crate::crypt::read_recipients(&recipient).unwrap();
+    let mut w = crate::crypt::encrypt(&to, Vec::new()).unwrap();
+    io::Write::write_all(&mut w, &std::fs::read(work.join("plain.bundle")).unwrap()).unwrap();
+    write(&src.join(BUNDLE), &w.finish().unwrap());
+
+    // Another machine: no key at home, no primary.
+    let mut other = crate::testutil::paths(&f.tmp.path().join("other"));
+    other.mnt = PathBuf::new();
+    for (part, file, content) in [
+        ("personal/local/letters", "a.txt", "one"),
+        ("personal/github", "f.txt", "content"),
+    ] {
+        std::fs::remove_dir_all(f.target()).unwrap();
+        std::fs::create_dir(f.target()).unwrap();
+        let job = f.copy(&[part]);
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+        let archives: Vec<String> = f.stored().into_iter().filter(|r| r != KEY).collect();
+        assert!(!archives.is_empty(), "{part}");
+        for (n, rel) in archives.iter().enumerate() {
+            let out = f.tmp.path().join(format!("out-{file}-{n}"));
+            restore::run_with(&other, &f.dst().join(rel), &out, |id| {
+                assert_eq!(id, f.dst().join(KEY));
+                Ok(pw())
+            })
+            .unwrap();
+            assert_eq!(read(&out.join(file)), content, "{rel}");
+        }
+    }
+}
+
+/// The rule was edited while its job waited for the drive.
+#[test]
+fn a_waiting_rule_job_copies_what_the_rule_says_now() {
+    let f = parts_fake();
+    let mut paths = crate::testutil::paths(f.tmp.path());
+    paths.queue = f.tmp.path().join("queue");
+    let primary: DriveId = PRIMARY.parse().unwrap();
+    let target = Target::Drive {
+        id: OTHER.parse().unwrap(),
+        subdir: String::new(),
+        label: "stick".into(),
+    };
+    let save = |sets: &[&str], was: &Was| {
+        let sets: Vec<String> = sets.iter().map(ToString::to_string).collect();
+        save_rule(&paths, &primary, &target, "24:00:00", &sets, None, was)
+    };
+    let (rule, _) = save(&["personal", "keys"], &Was::New).unwrap();
+    f.plugged.store(false, Ordering::Relaxed);
+    let kind = rule_kind(&paths, &rule.id).unwrap();
+    let id = f
+        .store
+        .enqueue(&kind, &primary, RULE_PRIORITY, false)
+        .unwrap();
+    let pass = Pass {
+        retry_failed: false,
+        retry_blocked: true,
+    };
+    f.with_env(|e| work(&f.store, e, pass)).unwrap();
+    let blocked = JobState::Blocked(BlockReason::DriveAbsent);
+    assert_eq!(f.store.job(&id).unwrap().state, blocked);
+
+    let (edited, _) = save(&["personal/local/docs", "specs"], &Was::Rule(&rule)).unwrap();
+    assert_eq!(edited.id, rule.id, "and with it the last run");
+    let kind = rule_kind(&paths, &rule.id).unwrap();
+    let again = f
+        .store
+        .enqueue(&kind, &primary, RULE_PRIORITY, false)
+        .unwrap();
+    assert_eq!(again, id, "no second job for one rule");
+
+    f.plugged.store(true, Ordering::Relaxed);
+    f.with_env(|e| work(&f.store, e, pass)).unwrap();
+    let job = f.store.job(&id).unwrap();
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert_eq!(f.stored(), [KEY, DOCS_DIFF, DOCS]);
+    assert!(f.dst().join("public/specs").is_dir());
+    assert!(!f.dst().join("public/keys").exists());
+
+    // What was seen is not what is there any more, and a rule is not added over another.
+    assert!(save(&["keys"], &Was::Rule(&rule)).is_err());
+    assert!(save(&["keys"], &Was::New).is_err());
+    assert_eq!(rules::load(&paths.copy_rules).unwrap(), [edited]);
+    // The drive became the primary since.
+    let primary = OTHER.parse().unwrap();
+    let saved = save_rule(&paths, &primary, &target, "1:00:00", &[], None, &Was::Any);
+    let e = saved.unwrap_err().to_string();
+    assert!(e.contains("is the primary drive"), "{e}");
+}
+
+/// Job files as the version before the parts wrote them, and what it reads of ours.
+#[test]
+fn queued_jobs_of_the_version_before_the_parts() {
+    let old = r#"{"copy":{"target":{"dir":{"path":"/media/stick"}},"sets":["personal","keys"]}}"#;
+    let kind: JobKind = serde_json::from_str(old).unwrap();
+    let JobKind::Copy { target, sets, .. } = &kind else {
+        panic!("{kind:?}");
+    };
+    assert_eq!(sets, &["personal", "keys"]);
+    assert!(parts::takes(sets, DOCS) && parts::takes(sets, BUNDLE));
+    let written = |sets: &[&str]| {
+        let kind = JobKind::Copy {
+            target: target.clone(),
+            sets: sets.iter().map(ToString::to_string).collect(),
+            size: None,
+            rule: None,
+        };
+        let v = serde_json::to_value(&kind).unwrap();
+        assert_eq!(serde_json::from_value::<JobKind>(v.clone()).unwrap(), kind);
+        v["copy"]["sets"].clone()
+    };
+    assert_eq!(
+        written(&["personal", "keys"]),
+        serde_json::json!(["personal", "keys"])
+    );
+    // It would copy no personal archive and call the job done.
+    for sets in [&["personal/github"][..], &["personal", "!personal/github"]] {
+        assert!(!written(sets).is_array(), "{sets:?}");
+    }
 }
 
 /// Gives the file these bytes and its old mtime moved by `secs`.
@@ -1289,6 +1560,18 @@ fn record_writes_status_and_forgets_finished_jobs() {
     f.copy(&["specs"]);
     record(&f.store, &file, start).unwrap();
     assert_eq!(Status::read(&file).sets.len(), 1, "one entry per target");
+
+    // Runs that found no drive do not hide the one that did, and are none to the scheduler.
+    let ran = last_results(&file)[&key].clone();
+    assert_eq!(ran.state, "ok");
+    let mut j = f.job(f.dir_target(), &["specs"]);
+    j.state = JobState::Blocked(BlockReason::DriveAbsent);
+    for _ in 0..2 {
+        f.store.save(&mut j).unwrap();
+        record(&f.store, &file, start).unwrap();
+        assert_eq!(last_results(&file)[&key], ran);
+        assert!(!last_runs(&file).contains_key(&key));
+    }
 }
 
 fn fs(id: &str, label: &str, mount: Option<&Path>, removable: bool) -> FsInfo {
@@ -1638,6 +1921,103 @@ fn a_repair_finds_the_copies_of_rules_and_one_off_runs() {
         [usb.join("sub/preserver"), dir.join("preserver")]
     );
     assert_eq!(found.away, ["gone"]);
+}
+
+/// `copy --edit`: what is not given stays, and `copy --list` says what is stored in the same names.
+#[test]
+fn an_edit_keeps_the_settings_it_does_not_name() {
+    let tmp = TempDir::new();
+    let paths = crate::testutil::paths(tmp.path());
+    let cfg = Config::parse(&format!(
+        "owners = []\nprimary_uuid = \"{PRIMARY}\"\n[[local]]\nname = \"letters\"\npath = \"//nas/x\"\n"
+    ))
+    .unwrap();
+    let target = Target::Dir {
+        path: tmp.path().into(),
+    };
+    let sets = ["keys".to_string()];
+    let primary = &cfg.primary_uuid;
+    let size = Some(32_000_000_000);
+    let (rule, _) = save_rule(&paths, primary, &target, "1:00:00", &sets, size, &Was::Any).unwrap();
+    let edit = |every: Option<&str>, sets: &[&str], size: Option<&str>| {
+        let a = Args {
+            target: None,
+            every: every.map(str::to_string),
+            sets: sets.iter().map(ToString::to_string).collect(),
+            size: size.map(str::to_string),
+            dry_run: false,
+            list: false,
+            remove: None,
+            rule: None,
+            edit: Some(rule.id.clone()),
+            foreground: false,
+        };
+        super::edit(&paths, &cfg, &rule.id, &a)?;
+        let r = rules::load(&paths.copy_rules)?.remove(0);
+        let text = list_text(std::slice::from_ref(&r), &[], &HashMap::new());
+        let stores = text.lines().find_map(|l| l.trim().strip_prefix("stores  "));
+        anyhow::Ok((
+            r.id == rule.id,
+            r.interval,
+            r.size,
+            stores.unwrap().to_string(),
+        ))
+    };
+    for (every, sets, size, want) in [
+        (
+            None,
+            &["personal/local/letters", "kit"][..],
+            None,
+            (3600, Some(32_000_000_000), "personal/local/letters, kit"),
+        ),
+        (
+            Some("2:00:00"),
+            &[],
+            None,
+            (7200, Some(32_000_000_000), "personal/local/letters, kit"),
+        ),
+        (
+            None,
+            &[],
+            Some("off"),
+            (7200, None, "personal/local/letters, kit"),
+        ),
+        (
+            None,
+            &[""],
+            None,
+            (7200, None, "everything, also what is added later"),
+        ),
+        (
+            None,
+            &["-personal/github"],
+            Some("1T"),
+            (
+                7200,
+                Some(1_000_000_000_000),
+                "everything, also what is added later, but not personal/github",
+            ),
+        ),
+    ] {
+        let (same, interval, size, stores) = edit(every, sets, size).unwrap();
+        assert!(same);
+        assert_eq!((interval, size, stores.as_str()), want);
+    }
+    assert!(edit(None, &[], None).is_err());
+    assert!(edit(None, &["nope"], None).is_err());
+
+    // A folder's name is checked against config.toml and, for one no longer there, the drive.
+    let token = |f: &str| vec![parts::local(f)];
+    let check = |f: &str, kept: &[String], at: DriveAt| {
+        check_folders(&cfg, &token(f), kept, &|_| at.clone())
+    };
+    std::fs::create_dir_all(tmp.path().join("preserver/local-personal/former")).unwrap();
+    let here = || DriveAt::Mounted(tmp.path().into());
+    assert!(check("letters", &[], DriveAt::Absent).is_ok());
+    assert!(check("former", &[], here()).is_ok());
+    assert!(check("former", &[], DriveAt::Unmounted).is_err());
+    assert!(check("former", &token("former"), DriveAt::Unmounted).is_ok());
+    assert!(check("leters", &[], here()).is_err());
 }
 
 #[test]

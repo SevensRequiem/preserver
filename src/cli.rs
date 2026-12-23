@@ -113,21 +113,26 @@ pub enum Command {
     /// Copy the archive to another drive or a directory, fitted to its free space
     Copy {
         /// A directory, a filesystem id, or a filesystem label
-        #[arg(required_unless_present_any = ["list", "remove", "rule"])]
+        #[arg(required_unless_present_any = ["list", "remove", "rule", "edit"])]
         target: Option<String>,
         /// Keep copying every hh:mm:ss (a rule in copy.toml)
         #[arg(short = 't', value_name = "HH:MM:SS")]
         every: Option<String>,
-        /// Catalog sets, user-models (added in Settings), personal and kit; -name leaves one out (personal is in unless -personal)
+        /// What to store: catalog sets, user-models (added in Settings), kit and personal; -name leaves one out
+        ///
+        /// Nothing named, or --sets '', is everything, also what is added later. The personal
+        /// backups come along unless -personal is given or parts of them are named:
+        /// personal/github, and personal/local/FOLDER for each local folder. The key a restore
+        /// needs goes with any part. Nothing is deleted from a target for being left out.
         #[arg(long, value_delimiter = ',', allow_hyphen_values = true)]
         sets: Vec<String>,
-        /// Use at most this much of the target, e.g. 32G
+        /// Use at most this much of the target, e.g. 32G (with --edit, 'off' for all of it)
         #[arg(long)]
         size: Option<String>,
         /// Print the plan and write nothing
         #[arg(long)]
         dry_run: bool,
-        /// List copy rules and copy jobs
+        /// List what each drive with a rule stores, its last and next run, and the copy jobs
         #[arg(long, conflicts_with_all = ["target", "remove"])]
         list: bool,
         /// Remove a copy rule (by id) or cancel a copy job
@@ -136,6 +141,9 @@ pub enum Command {
         /// Run a saved rule now, ahead of its schedule
         #[arg(long, value_name = "ID", conflicts_with_all = ["target", "every", "sets", "size", "dry_run", "list", "remove"])]
         rule: Option<String>,
+        /// Change the --sets, -t or --size of a saved rule and keep the rest; it runs when it is next due
+        #[arg(long, value_name = "ID", conflicts_with_all = ["target", "dry_run", "list", "remove", "rule", "foreground"])]
+        edit: Option<String>,
         /// Run here even when the daemon runs, instead of queueing for it
         #[arg(long, conflicts_with_all = ["list", "remove"])]
         foreground: bool,
@@ -350,6 +358,7 @@ pub fn run(cli: Cli) -> Result<()> {
             list,
             remove,
             rule,
+            edit,
             foreground,
         } => {
             let (mut paths, cfg) = load()?;
@@ -365,6 +374,7 @@ pub fn run(cli: Cli) -> Result<()> {
                     list,
                     remove,
                     rule,
+                    edit,
                     foreground,
                 },
             )

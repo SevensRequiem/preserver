@@ -1,6 +1,7 @@
 //! `copy.toml`: the copies that repeat. One rule per target, keyed by its place, so running
 //! `preserver copy -t` again for the same target replaces the rule instead of adding one.
 
+use super::parts;
 use crate::catalog::{Catalog, RESERVED};
 use crate::config::USER_MODELS;
 use crate::platform;
@@ -9,15 +10,14 @@ use crate::resolve::hex;
 use crate::schedule::{self, Schedule};
 pub(crate) use crate::schedule::{parse_interval, show_interval};
 use anyhow::{Context, Result, bail};
-use jiff::Timestamp;
 use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 
-const HEADER: &str =
-    "# Managed by 'preserver copy'. Change rules with 'preserver copy -t' and 'copy --remove'.\n";
+const HEADER: &str = "# Managed by 'preserver copy'. Change rules with 'preserver copy -t', 'copy --edit' and 'copy --remove'.\n";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,8 +25,8 @@ pub(crate) struct Rule {
     pub id: String,
     /// Seconds between runs.
     pub interval: u64,
-    /// The `--sets` tokens as given, resolved per job, so a set added to the catalog later
-    /// comes along.
+    /// The `--sets` tokens as given (`parts::stored`), resolved per job, so a set added to the
+    /// catalog later comes along.
     #[serde(default)]
     pub sets: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -139,24 +139,43 @@ fn set_names(cat: &Catalog) -> impl Iterator<Item = &str> {
         .chain([USER_MODELS])
 }
 
+fn known(cat: &Catalog, name: &str) -> bool {
+    RESERVED.contains(&name) || parts::is_part(name) || set_names(cat).any(|n| n == name)
+}
+
 fn check_sets(cat: &Catalog, sets: &[String]) -> Result<()> {
-    if let Some(s) = sets
-        .iter()
-        .find(|s| !RESERVED.contains(&s.as_str()) && !set_names(cat).any(|n| n == **s))
-    {
-        bail!("no set {s:?}; 'preserver public --list' shows them, besides personal and kit");
+    if let Some(s) = sets.iter().find(|s| !known(cat, s)) {
+        bail!(
+            "no set {s:?}; 'preserver public --list' shows them, besides personal (or its parts personal/github and personal/local/<folder>) and kit"
+        );
     }
     Ok(())
 }
 
-/// `--sets`: catalog sets, `user-models`, `personal` and `kit`; `-name` leaves one out. Without a positive
-/// name every set is wanted; `personal` comes along unless `-personal` says otherwise.
+/// What tokens name and what they leave out.
+fn split(tokens: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut out = (Vec::new(), Vec::new());
+    for t in tokens.iter().filter(|t| !t.is_empty()) {
+        match parts::left_out(t) {
+            Some(n) => out.1.push(n.to_string()),
+            None => out.0.push(t.clone()),
+        }
+    }
+    out
+}
+
+/// Whether tokens that name `plus` mean all of the personal backups, unless `-personal` says
+/// otherwise: `personal` comes along unasked, but not beside a part of it.
+fn all_personal(plus: &[String]) -> bool {
+    plus.iter().any(|t| t == parts::ALL) || !plus.iter().any(|t| parts::is_part(t))
+}
+
+/// `--sets`: catalog sets, `user-models`, `personal` or parts of it, and `kit`; `-name` leaves one
+/// out. Without a positive name everything is wanted. What comes out names each set, and
+/// `personal` with a `!part` for each part left out, so that a part added later comes along.
 pub(crate) fn resolve_sets(cat: &Catalog, tokens: &[String]) -> Result<Vec<String>> {
-    let (minus, plus): (Vec<&String>, Vec<&String>) = tokens
-        .iter()
-        .filter(|t| !t.is_empty())
-        .partition(|t| t.starts_with('-'));
-    let minus: Vec<String> = minus.iter().map(|t| t[1..].to_string()).collect();
+    let (plus, minus) = split(tokens);
+    let named = plus.iter().any(|t| parts::is_part(t));
     let mut out: Vec<String> = if plus.is_empty() {
         RESERVED
             .into_iter()
@@ -164,13 +183,22 @@ pub(crate) fn resolve_sets(cat: &Catalog, tokens: &[String]) -> Result<Vec<Strin
             .map(str::to_string)
             .collect()
     } else {
-        let mut v = vec!["personal".to_string()];
-        v.extend(plus.into_iter().cloned());
-        v
+        let all = all_personal(&plus).then(|| parts::ALL.to_string());
+        all.into_iter().chain(plus).collect()
     };
     check_sets(cat, &out)?;
     check_sets(cat, &minus)?;
+    if named && minus.iter().any(|t| t == parts::ALL) {
+        bail!(
+            "-personal leaves out every personal backup, also the one --sets names; a named one comes alone without it"
+        );
+    }
     out.retain(|s| !minus.contains(s));
+    if out.iter().any(|t| t == parts::ALL) {
+        out.retain(|t| !parts::is_part(t));
+        let not = minus.iter().filter(|t| parts::is_part(t));
+        out.extend(not.map(|t| format!("!{t}")));
+    }
     let mut seen = std::collections::HashSet::new();
     out.retain(|s| seen.insert(s.clone()));
     if out.is_empty() {
@@ -182,14 +210,84 @@ pub(crate) fn resolve_sets(cat: &Catalog, tokens: &[String]) -> Result<Vec<Strin
 /// The sets of a saved rule. A `-name` the catalog no longer has is ignored, a wanted one
 /// that is gone fails the rule.
 pub(crate) fn rule_sets(cat: &Catalog, r: &Rule) -> Result<Vec<String>> {
-    let known = |n: &str| RESERVED.contains(&n) || set_names(cat).any(|c| c == n);
     let tokens: Vec<String> = r
         .sets
         .iter()
-        .filter(|t| t.strip_prefix('-').is_none_or(known))
+        .filter(|t| parts::left_out(t).is_none_or(|n| known(cat, n)))
         .cloned()
         .collect();
     resolve_sets(cat, &tokens)
+}
+
+/// What a rule's tokens store, in the names `--sets` takes.
+pub(crate) fn describe(tokens: &[String]) -> String {
+    let (plus, minus) = split(tokens);
+    let names = |v: &[String]| v.join(", ");
+    if plus.is_empty() {
+        let all = "everything, also what is added later";
+        return if minus.is_empty() {
+            all.to_string()
+        } else {
+            format!("{all}, but not {}", names(&minus))
+        };
+    }
+    let mut out: Vec<String> = Vec::new();
+    let all = all_personal(&plus) && !minus.iter().any(|t| t == parts::ALL);
+    if all {
+        let not: Vec<String> = minus
+            .iter()
+            .filter(|t| parts::is_part(t))
+            .cloned()
+            .collect();
+        out.push(if not.is_empty() {
+            parts::ALL.to_string()
+        } else {
+            format!("{} (but not {})", parts::ALL, names(&not))
+        });
+    }
+    for t in plus {
+        let covered = t == parts::ALL || (all && parts::is_part(&t));
+        if !covered && !minus.contains(&t) && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    names(&out)
+}
+
+/// The unfinished job of a rule.
+fn pending<'a>(jobs: &'a [Job], id: &str) -> Option<&'a Job> {
+    jobs.iter().find(|j| {
+        matches!(&j.kind, JobKind::Copy { rule: Some(r), .. } if r == id)
+            && !matches!(j.state, JobState::Done | JobState::Canceled)
+    })
+}
+
+/// When a rule runs next, for people: `last` is its last run as `due` counts it.
+pub(crate) fn next_text(r: &Rule, jobs: &[Job], last: Option<Timestamp>, now: &Zoned) -> String {
+    let job = pending(jobs, &r.id);
+    let since = match job.map(|j| (&j.state, j.updated)) {
+        Some((JobState::Queued, _)) => return "queued".into(),
+        Some((JobState::Running { .. }, _)) => return "running now".into(),
+        Some((JobState::Blocked(_), _)) => return "once the drive is there".into(),
+        Some((JobState::Paused, _)) => return "paused; Run now goes on with it".into(),
+        Some((JobState::Failed, at)) => Some(at),
+        Some((JobState::Done | JobState::Canceled, _)) | None => last,
+    };
+    let at = since.and_then(|t| {
+        let every = i64::try_from(r.interval).ok()?;
+        t.checked_add(SignedDuration::from_secs(every)).ok()
+    });
+    match at.filter(|t| *t > now.timestamp()) {
+        Some(t) => local_time(t, now),
+        None => "now due".into(),
+    }
+}
+
+/// A time as the person's clock shows it.
+pub(crate) fn local_time(t: Timestamp, now: &Zoned) -> String {
+    t.to_zoned(now.time_zone().clone())
+        .strftime("%F %H:%M")
+        .to_string()
 }
 
 pub(crate) enum Act {
@@ -210,12 +308,9 @@ pub(crate) fn due(
     rules
         .iter()
         .filter_map(|r| {
-            let pending = jobs.iter().find(|j| {
-                matches!(&j.kind, JobKind::Copy { rule: Some(id), .. } if *id == r.id)
-                    && !matches!(j.state, JobState::Done | JobState::Canceled)
-            });
             let every = Schedule::Every(r.interval);
-            match schedule::due(&every, pending, last.get(&r.id).copied(), &now)? {
+            let last = last.get(&r.id).copied();
+            match schedule::due(&every, pending(jobs, &r.id), last, &now)? {
                 schedule::Act::Create => Some(Act::Create(r.clone())),
                 schedule::Act::Retry(id) => Some(Act::Retry(id)),
             }
@@ -365,6 +460,135 @@ mod tests {
         assert!(t(&["nope"]).is_err());
         assert!(t(&["-nope"]).is_err());
         assert!(t(&["personal", "-personal"]).is_err());
+    }
+
+    fn tokens(v: &[&str]) -> Vec<String> {
+        v.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn parts_of_personal() {
+        let cat = Catalog::embedded().unwrap();
+        let t = |v: &[&str]| resolve_sets(&cat, &tokens(v));
+        for (given, want, said) in [
+            (
+                &["personal/github", "keys"][..],
+                &["personal/github", "keys"][..],
+                "personal/github, keys",
+            ),
+            (
+                &["keys", "-personal/local/docs"],
+                &["personal", "keys", "!personal/local/docs"],
+                "personal (but not personal/local/docs), keys",
+            ),
+            (
+                &["personal/local/docs", "personal"],
+                &["personal"],
+                "personal",
+            ),
+            (&["kit", "-personal"], &["kit"], "kit"),
+            (
+                &["personal/github", "kit", "-personal/github"],
+                &["kit"],
+                "kit",
+            ),
+            (
+                &["keys", "kit", "-kit"],
+                &["personal", "keys"],
+                "personal, keys",
+            ),
+        ] {
+            let got = t(given).unwrap();
+            assert_eq!(got, want, "{given:?}");
+            assert_eq!(describe(&tokens(given)), said);
+            // As copy.toml keeps them.
+            let kept = parts::stored(&tokens(given));
+            assert_eq!(resolve_sets(&cat, &kept).unwrap(), got);
+            assert_eq!(describe(&kept), said);
+        }
+        let all = t(&["-personal/github", "-keys"]).unwrap();
+        assert_eq!(all[..2], ["personal", "kit"]);
+        assert_eq!(all.last().unwrap(), "!personal/github");
+        assert_eq!(all.len(), cat.sets.len() + 3);
+        assert_eq!(
+            describe(&tokens(&["-personal/github", "-keys"])),
+            "everything, also what is added later, but not personal/github, keys"
+        );
+        assert_eq!(
+            describe(&tokens(&[""])),
+            "everything, also what is added later"
+        );
+
+        for bad in [
+            &["personal/local"][..],
+            &["personal/local/../x"],
+            &["personal/x"],
+            &["-personal/x"],
+            &["personal/github", "-personal"],
+            &["personal/github", "-personal/github"],
+        ] {
+            assert!(t(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// `resolve_sets` and `rule_sets` of the version before the parts, by what they did with a
+    /// token: an unknown `-name` was dropped, any other unknown one failed the rule.
+    #[test]
+    fn a_binary_from_before_the_parts_skips_only_their_rule() {
+        let cat = Catalog::embedded().unwrap();
+        let old_runs = |r: &Rule| {
+            let known = |n: &str| RESERVED.contains(&n) || set_names(&cat).any(|c| c == n);
+            r.sets.iter().all(|t| t.starts_with('-') || known(t))
+        };
+        let tmp = TempDir::new();
+        let file = tmp.path().join("copy.toml");
+        let with = |sets: &[&str], subdir: &str| Rule {
+            sets: parts::stored(&tokens(sets)),
+            ..drive_rule("0123-ABCD", subdir)
+        };
+        let rules = vec![
+            with(&["personal", "keys", "-specs"], ""),
+            with(&["personal/github"], "a"),
+            with(&["-personal/local/docs"], "b"),
+        ];
+        save(&file, rules.clone()).unwrap();
+        // The file itself has no new field, so it still loads there.
+        let back = load(&file).unwrap();
+        assert_eq!(back, rules);
+        let runs: Vec<bool> = back.iter().map(old_runs).collect();
+        assert_eq!(runs, [true, false, false]);
+        assert!(back.iter().all(|r| rule_sets(&cat, r).is_ok()));
+    }
+
+    #[test]
+    fn next_runs_in_words() {
+        let r = drive_rule("0123-ABCD", "");
+        let now: Zoned = "2026-11-14T12:00:00[UTC]".parse().unwrap();
+        let t = |s: &str| Some(s.parse().unwrap());
+        assert_eq!(next_text(&r, &[], None, &now), "now due");
+        assert_eq!(
+            next_text(&r, &[], t("2026-11-13T12:00:01Z"), &now),
+            "2026-11-14 12:00"
+        );
+        assert_eq!(
+            next_text(&r, &[], t("2026-11-13T12:00:00Z"), &now),
+            "now due"
+        );
+        for (state, want) in [
+            (JobState::Queued, "queued"),
+            (JobState::Running { pid: 1 }, "running now"),
+            (
+                JobState::Blocked(crate::queue::BlockReason::DriveAbsent),
+                "once the drive is there",
+            ),
+            (JobState::Paused, "paused; Run now goes on with it"),
+            (JobState::Failed, "2026-11-15 11:00"),
+            (JobState::Canceled, "2026-11-15 10:00"),
+        ] {
+            let jobs = [job(&r.id, state, "2026-11-14T11:00:00Z")];
+            let got = next_text(&r, &jobs, t("2026-11-14T10:00:00Z"), &now);
+            assert_eq!(got, want);
+        }
     }
 
     #[test]

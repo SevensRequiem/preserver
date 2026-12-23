@@ -1,0 +1,186 @@
+//! The personal backups by part, as `--sets`, copy.toml, a copy job and the Drives page name
+//! them: `personal/github` and `personal/local/<folder>`. `personal` alone is all of them, those
+//! added later too. No set can have such a name (`catalog::valid_name` has no slash), nor can a
+//! flag, and everything before the slash was reserved already.
+
+use crate::config::valid_folder_name;
+use std::path::Path;
+
+pub(crate) const ALL: &str = "personal";
+pub(crate) const GITHUB: &str = "personal/github";
+const LOCAL: &str = "personal/local/";
+
+const GITHUB_TREE: &str = "github-repos-personal";
+pub(crate) const LOCAL_TREE: &str = "local-personal";
+
+pub(crate) fn local(folder: &str) -> String {
+    format!("{LOCAL}{folder}")
+}
+
+/// The folder a `personal/local/<folder>` names.
+pub(crate) fn folder(token: &str) -> Option<&str> {
+    token.strip_prefix(LOCAL).filter(|f| valid_folder_name(f))
+}
+
+pub(crate) fn is_part(token: &str) -> bool {
+    token == GITHUB || folder(token).is_some()
+}
+
+/// The name a token leaves out: `-name`, or `!name` as `stored` writes it.
+pub(crate) fn left_out(token: &str) -> Option<&str> {
+    token.strip_prefix(['-', '!'])
+}
+
+/// The tokens as copy.toml keeps them. A binary from before the parts ignores a `-name` it does
+/// not know and would copy the part after all; `!name` it takes for a set there is none of, so it
+/// skips that rule and runs the others.
+pub(crate) fn stored(tokens: &[String]) -> Vec<String> {
+    tokens
+        .iter()
+        .filter(|t| !t.is_empty())
+        .map(|t| match left_out(t).filter(|n| is_part(n)) {
+            Some(n) => format!("!{n}"),
+            None => t.clone(),
+        })
+        .collect()
+}
+
+/// Whether resolved `sets` take `rel`, a file or directory in one of the two personal trees.
+/// The locked key and its recipient sit beside the bundles, and `restore` looks for the key there
+/// for a local archive too, so they come along with any part.
+pub(crate) fn takes(sets: &[String], rel: &str) -> bool {
+    let has = |t: &str| sets.iter().any(|s| s == t);
+    let mut names = rel.split('/');
+    let (tree, name, more) = (names.next(), names.next(), names.next());
+    let part = match (tree, name, more) {
+        (Some(GITHUB_TREE), Some("identity.age" | "recipient.txt"), None) => {
+            return has(ALL) || sets.iter().any(|s| is_part(s));
+        }
+        (Some(GITHUB_TREE), ..) => GITHUB.to_string(),
+        (Some(LOCAL_TREE), Some(f), _) => local(f),
+        _ => return false,
+    };
+    !has(&format!("!{part}")) && (has(ALL) || has(&part))
+}
+
+/// `folder` as the archive on the primary spells it, `None` without one. A filesystem that
+/// ignores case opens the archives of `Docs` for a folder now called `docs`, and so must a copy.
+pub(crate) fn spelling(archive: &Path, folder: &str) -> Option<String> {
+    let tree = archive.join(LOCAL_TREE);
+    if !std::fs::symlink_metadata(tree.join(folder)).is_ok_and(|m| m.is_dir()) {
+        return None;
+    }
+    let names: Vec<String> = std::fs::read_dir(tree)
+        .ok()?
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names
+        .iter()
+        .find(|n| *n == folder)
+        .or_else(|| names.iter().find(|n| n.eq_ignore_ascii_case(folder)))
+        .cloned()
+}
+
+/// `sets` with each folder spelled as on the primary, and the parts named there is nothing of.
+pub(crate) fn on_primary(archive: &Path, sets: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut missing = Vec::new();
+    let sets =
+        sets.iter()
+            .map(|t| {
+                let (not, name) = match left_out(t) {
+                    Some(n) => ("!", n),
+                    None => ("", t.as_str()),
+                };
+                let there = match folder(name) {
+                    Some(f) => spelling(archive, f).map(|f| local(&f)),
+                    None => (name != GITHUB || archive.join(GITHUB_TREE).is_dir())
+                        .then(|| name.to_string()),
+                };
+                if there.is_none() && not.is_empty() {
+                    missing.push(t.clone());
+                }
+                there.map_or_else(|| t.clone(), |n| format!("{not}{n}"))
+            })
+            .collect();
+    (sets, missing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_part_takes_its_tree_and_the_key() {
+        const KEY: &str = "github-repos-personal/identity.age";
+        const BUNDLE: &str = "github-repos-personal/o/r/2026-11-01.bundle.age";
+        const DOCS: &str = "local-personal/docs/2026-11/L0.tar.zst.age";
+        const MUSIC: &str = "local-personal/music/2026-11/D05.tar.zst.age";
+        for (sets, want) in [
+            (vec!["personal"], vec![KEY, BUNDLE, DOCS, MUSIC]),
+            (vec!["personal/github"], vec![KEY, BUNDLE]),
+            (vec!["personal/local/docs", "keys"], vec![KEY, DOCS]),
+            (
+                vec!["personal", "!personal/local/docs"],
+                vec![KEY, BUNDLE, MUSIC],
+            ),
+            (vec!["personal", "!personal/github"], vec![KEY, DOCS, MUSIC]),
+            (vec!["keys", "kit"], vec![]),
+        ] {
+            let tokens: Vec<String> = sets.iter().map(ToString::to_string).collect();
+            let got: Vec<&str> = [KEY, BUNDLE, DOCS, MUSIC]
+                .into_iter()
+                .filter(|r| takes(&tokens, r))
+                .collect();
+            assert_eq!(got, want, "{sets:?}");
+        }
+        // A folder may be called anything `[[local]]` allows, and one name does not take another.
+        let sets = [local("github"), local("identity.age")];
+        assert!(takes(&sets, "local-personal/github/2026-11/L0.tar.zst.age"));
+        assert!(!takes(&sets, BUNDLE));
+        assert!(!takes(&sets, "local-personal/github2"));
+        // An owner's directory may have the key's name.
+        assert!(!takes(&sets, "github-repos-personal/identity.age/r"));
+    }
+
+    #[test]
+    fn no_set_name_or_flag_is_a_part() {
+        for t in [GITHUB, &local("docs")] {
+            assert!(is_part(t));
+            assert!(!crate::catalog::valid_name(t), "{t}");
+            assert!(!t.starts_with(['-', '!']));
+        }
+        for t in [
+            "personal",
+            "personal/",
+            "personal/local",
+            "personal/local/",
+            "personal/local/..",
+            "personal/local/a/b",
+            "personal/local/a b",
+            "personal/x",
+        ] {
+            assert!(!is_part(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn a_missing_part_is_named() {
+        let tmp = crate::testutil::TempDir::new();
+        std::fs::create_dir_all(tmp.path().join("local-personal/Docs")).unwrap();
+        let sets = [
+            local("Docs"),
+            local("gone"),
+            GITHUB.to_string(),
+            "keys".to_string(),
+            "!personal/local/gone".to_string(),
+        ];
+        let (same, missing) = on_primary(tmp.path(), &sets);
+        assert_eq!(same, sets);
+        assert_eq!(missing, [local("gone"), GITHUB.to_string()]);
+        // On a filesystem that ignores case the archive's own spelling counts.
+        let blind = tmp.path().join("local-personal/docs").is_dir();
+        let want = blind.then(|| "Docs".to_string());
+        assert_eq!(spelling(tmp.path(), "docs"), want);
+    }
+}

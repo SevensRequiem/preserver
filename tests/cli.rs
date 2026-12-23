@@ -172,6 +172,14 @@ fn copy_rules_are_checked_before_any_drive_is_touched() {
     assert!(!out.status.success());
     assert!(stderr(&out).contains("no rule"), "{}", stderr(&out));
 
+    let out = run(&["--edit", "000000000000", "--sets", "personal/github"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("no rule"), "{}", stderr(&out));
+
+    let out = run(&["--edit", "000000000000"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("what to change"), "{}", stderr(&out));
+
     let out = run(&[]);
     assert!(!out.status.success());
 }

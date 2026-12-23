@@ -340,7 +340,7 @@ fn valid_model_repo(s: &str) -> bool {
     s.len() <= 200 && valid_repo(s)
 }
 
-fn valid_folder_name(s: &str) -> bool {
+pub(crate) fn valid_folder_name(s: &str) -> bool {
     !s.is_empty()
         && s != "."
         && s != ".."

@@ -68,6 +68,7 @@ path = "/home/you/Documents"
 # every = "168:00:00"
 
 # Copies to other drives are not configured here. 'preserver copy TARGET -t 24:00:00' keeps a
-# rule in copy.toml next to this file, which the daemon runs; 'copy --list' and 'copy --remove'
-# manage the rules. That file is written by preserver: edit it only through those commands.
+# rule in copy.toml next to this file, which the daemon runs; 'copy --list', 'copy --edit' and
+# 'copy --remove' manage the rules, and so does the Drives page of preserver-gui. '--sets
+# personal/local/NAME' stores one [[local]] folder from above, by its name. That file is written by preserver: edit it only through those commands.
 # Copy rules are for other drives only; the primary's own jobs are timed by [schedule] above.

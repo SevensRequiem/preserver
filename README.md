@@ -32,6 +32,9 @@ preserver public --list             # catalog sets, sizes, what the drive holds
 preserver public kernel specs       # mirror some sets (no args: every set)
 preserver copy /mnt/usb --size 32G  # copy what fits onto another drive
 preserver copy usb-label -t 24:00:00  # keep doing it daily whenever it's plugged in
+preserver copy usb-label -t 24:00:00 --sets personal/github,kit,keys  # store only these there
+preserver copy --list               # what each drive stores, its last and next run
+preserver copy --edit ID --sets personal,kit  # change that, keep the rest of the rule
 preserver queue list                # jobs and their progress
 preserver queue retry ID
 preserver restore FILE.bundle.age DIR
@@ -49,6 +52,8 @@ personal = "sun 12:30"  # weekly, on a day at a local time
 local = "01:30"         # daily at a local time
 public = "24:00:00"     # interval since the last run
 ```
+
+What a drive stores is a list of names: public sets, `kit`, `user-models` (the models added in Settings) and `personal`, or parts of it: `personal/github` and `personal/local/FOLDER` for each local folder. `-name` leaves one out, and no list means everything, also what is added later. The locked key goes with any part, so each copy restores by itself. Leaving something out later deletes nothing from the drive. Git mirrors and package repo trees stay on the primary only.
 
 The daemon also reads a quarter of the archive back each week and notifies you of damage. To change that, add `[verify]` with `every = "24:00:00"` or `every = "off"`.
 

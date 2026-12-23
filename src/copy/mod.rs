@@ -4,6 +4,7 @@
 //! a long copy never holds up downloads.
 
 pub(crate) mod exec;
+pub(crate) mod parts;
 pub(crate) mod plan;
 pub(crate) mod rules;
 
@@ -23,7 +24,7 @@ use crate::scrub::personal::Book;
 use crate::status::{self, Status};
 use anyhow::{Context, Result, anyhow, bail};
 use exec::{Ctx, Halted, KitKind, Prog, Vanished};
-use jiff::Timestamp;
+use jiff::{Timestamp, Zoned};
 use plan::{FileEnt, Have, Inputs, KitIn, Limits, Plan, SetIn};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,15 +36,13 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, UNIX_EPOCH};
 
 const STATE: &str = ".state/copy.json";
-/// Trees that are only added to and replaced on the target, never deleted from it, each with
-/// the set that selects it: the personal backups, and `kit-extra/`, a person's own files beside
-/// the generated kit and what assembly kept of old kits for them. A target's `kit/` is
-/// replaced or deleted only once what was kept of it is there too (`kept_on_target`).
-const PERSONAL: [(&str, &str); 3] = [
-    ("github-repos-personal", "personal"),
-    ("local-personal", "personal"),
-    ("kit-extra", "kit"),
-];
+/// Trees that are only added to and replaced on the target, never deleted from it: the personal
+/// backups, which `parts::takes` selects from, and `kit-extra/`, a person's own files beside
+/// the generated kit and what assembly kept of old kits for them, which goes with `kit`. A
+/// target's `kit/` is replaced or deleted only once what was kept of it is there too
+/// (`kept_on_target`).
+const PERSONAL: [&str; 3] = ["github-repos-personal", parts::LOCAL_TREE, KIT_EXTRA];
+const KIT_EXTRA: &str = "kit-extra";
 /// One-off copies go before the ones a rule makes.
 const ONE_OFF_PRIORITY: u32 = 10;
 pub(crate) const RULE_PRIORITY: u32 = 20;
@@ -80,6 +79,8 @@ pub(crate) struct Env<'a> {
     pub gate: &'a Gate,
     /// The records of the personal archives on a drive, mounted at the path.
     pub book: &'a (dyn Fn(&DriveId, &Path) -> Book + Sync),
+    /// The job a rule makes as it is now.
+    pub rule: &'a (dyn Fn(&str) -> Result<JobKind> + Sync),
 }
 
 fn real_fstype(target: &Target, root: &Path) -> String {
@@ -110,6 +111,7 @@ fn with_real_env<T>(paths: &Paths, say: &(dyn Fn(&str) + Sync), f: impl FnOnce(&
             paths.mnt = mnt.to_path_buf();
             Book::new(&paths, id)
         },
+        rule: &|id| rule_kind(paths, id),
     })
 }
 
@@ -167,6 +169,17 @@ fn mtime_ns(m: &std::fs::Metadata) -> u64 {
 /// of ours stages a file in `kit-extra/` (the copy stages in `exec::PERSONAL_TMP`), so there
 /// such a name is a person's file like any other.
 fn walk(dir: &Path, rel: &str, busy: bool, out: &mut Vec<(String, u64, u64)>) -> Result<()> {
+    walk_taken(dir, rel, busy, &|_| true, out)
+}
+
+/// `walk`, but nothing `take` refuses is looked at.
+fn walk_taken(
+    dir: &Path,
+    rel: &str,
+    busy: bool,
+    take: &dyn Fn(&str) -> bool,
+    out: &mut Vec<(String, u64, u64)>,
+) -> Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         r => r.with_context(|| dir.display().to_string())?,
@@ -182,9 +195,12 @@ fn walk(dir: &Path, rel: &str, busy: bool, out: &mut Vec<(String, u64, u64)>) ->
         } else {
             format!("{rel}/{name}")
         };
+        if !take(&rel) {
+            continue;
+        }
         let t = e.file_type()?;
         if t.is_dir() {
-            walk(&e.path(), &rel, busy, out)?;
+            walk_taken(&e.path(), &rel, busy, take, out)?;
         } else if t.is_file()
             && !(busy
                 && Path::new(&name)
@@ -269,6 +285,8 @@ struct Scan {
     haves: HashMap<String, Have>,
     /// Personal files the target cannot hold, with the reason.
     skipped: Vec<(String, String)>,
+    /// Named parts of the personal backups the primary has nothing of, with the reason.
+    missing: Vec<(String, String)>,
 }
 
 /// Reads the primary and the target (`None`: an empty, absent target) into planner inputs.
@@ -309,13 +327,27 @@ fn scan(
     let mut personal = Vec::new();
     let mut personal_kept = 0;
     let mut personal_meta = HashMap::new();
-    for (tree, set) in PERSONAL {
-        let want = sets.iter().any(|s| s == set);
-        let busy = tree != "kit-extra";
+    let some_personal = sets.iter().any(|s| s == parts::ALL || parts::is_part(s));
+    if some_personal {
+        plain_dirs(&[&src.join(parts::LOCAL_TREE)])?;
+    }
+    let (spelled, missing) = parts::on_primary(src, sets);
+    let missing = missing
+        .into_iter()
+        .map(|t| (t, "no backups of it on the primary yet".to_string()))
+        .collect();
+    for tree in PERSONAL {
+        let busy = tree != KIT_EXTRA;
+        let want = if busy {
+            some_personal
+        } else {
+            sets.iter().any(|s| s == "kit")
+        };
         let mut files = Vec::new();
         if want {
             plain_dirs(&[&src.join(tree)])?;
-            walk(&src.join(tree), tree, busy, &mut files)?;
+            let take = |rel: &str| !busy || parts::takes(&spelled, rel);
+            walk_taken(&src.join(tree), tree, busy, &take, &mut files)?;
         }
         let mut on_target = HashMap::new();
         if let Some(d) = dst {
@@ -531,7 +563,7 @@ fn scan(
                 other_kept += tree_bytes(&e.path(), &limits)?;
             }
         }
-        if !sets.iter().any(|s| s == "personal") {
+        if !some_personal {
             other_kept += personal_kept;
             personal_kept = 0;
         }
@@ -552,6 +584,7 @@ fn scan(
             personal_meta,
             haves,
             skipped,
+            missing,
         },
     ))
 }
@@ -615,6 +648,7 @@ fn execute(
     )?;
     let mut plan: Plan = plan::plan(&inputs)?;
     plan.skipped.splice(0..0, scanned.skipped.iter().cloned());
+    plan.dropped.splice(0..0, scanned.missing.iter().cloned());
     let mut skipped = scanned.skipped.clone();
     (env.say)(&plan::render(&plan, &target.name(), &limits));
     prog.bytes_total.store(plan.write, Ordering::Relaxed);
@@ -916,7 +950,8 @@ fn clean_up(env: &Env, job: &Job) {
         return;
     };
     let dst = root.join("preserver");
-    for s in sets {
+    // A part of the personal backups is no directory in public/.
+    for s in sets.iter().filter(|s| !s.contains('/')) {
         let stage = dst.join("public").join(s).join(".staging");
         if plain_dirs(&[&dst.join("public").join(s), &stage]).is_ok() && stage.exists() {
             let _ = std::fs::remove_dir_all(&stage);
@@ -933,8 +968,15 @@ fn clean_up(env: &Env, job: &Job) {
 
 /// Runs one job on a thread while this one applies pause and cancel within a second and saves
 /// progress. A missing drive blocks the job without counting an attempt; a run that found the
-/// primary pruned under it re-plans once.
+/// primary pruned under it re-plans once. A rule's job takes the rule as it is now: it may have
+/// waited for its drive since before the rule was edited.
 fn run_job(store: &Store, env: &Env, mut job: Job) -> Result<()> {
+    if let JobKind::Copy { rule: Some(id), .. } = &job.kind {
+        match (env.rule)(id) {
+            Ok(kind) => job.kind = kind,
+            Err(e) => tracing::info!("copy: job {} runs as it was queued: {e:#}", job.id),
+        }
+    }
     job.state = JobState::Running {
         pid: std::process::id(),
     };
@@ -1074,20 +1116,34 @@ fn record(store: &Store, file: &Path, start: Timestamp) -> Result<Vec<String>> {
         let name = rule
             .clone()
             .unwrap_or_else(|| format!("once-{}", rules::rule_id(target)));
+        // A run that waits for its drive did nothing: the one before it stays known.
+        let old = st.sets.iter().find(|v| v["name"] == name.as_str());
+        let ran = old.filter(|_| state == "blocked").and_then(|v| {
+            if v["state"] == "blocked" {
+                return v.get("ran").cloned();
+            }
+            Some(serde_json::json!({
+                "state": v["state"], "time": v["time"], "error": v["error"],
+            }))
+        });
         st.sets.retain(|v| v["name"] != name.as_str());
         // write-iso refuses a drive a copy wrote (`write_iso::Guard`); `target` may be a label.
         let drive = match target {
             Target::Drive { id, .. } => id.to_string(),
             Target::Dir { .. } => String::new(),
         };
-        st.sets.push(serde_json::json!({
+        let mut line = serde_json::json!({
             "name": name,
             "target": target.name(),
             "drive": drive,
             "state": state,
             "time": Timestamp::now().to_string(),
             "error": j.error.clone().unwrap_or_default(),
-        }));
+        });
+        if let Some(ran) = ran {
+            line["ran"] = ran;
+        }
+        st.sets.push(line);
         if j.state == JobState::Failed {
             errs.push(format!(
                 "copy to {}: {}",
@@ -1179,6 +1235,44 @@ pub(crate) fn last_runs(file: &Path) -> HashMap<String, Timestamp> {
             ))
         })
         .collect()
+}
+
+/// How a rule's last run ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Last {
+    pub time: Timestamp,
+    pub state: String,
+    pub error: String,
+}
+
+impl Last {
+    pub(crate) fn text(last: Option<&Self>, now: &Zoned) -> String {
+        let Some(l) = last else {
+            return "never".into();
+        };
+        let why = if l.error.is_empty() { "" } else { ": " };
+        let at = rules::local_time(l.time, now);
+        format!("{at}, {}{why}{}", l.state, l.error)
+    }
+}
+
+/// The last run of each rule that got to its drive, from `status/copy.json`.
+pub(crate) fn last_results(file: &Path) -> HashMap<String, Last> {
+    let lines = Status::read(file).sets;
+    let of = |v: &serde_json::Value| {
+        let ran = if v["state"] == "blocked" {
+            &v["ran"]
+        } else {
+            v
+        };
+        let last = Last {
+            time: ran["time"].as_str()?.parse().ok()?,
+            state: ran["state"].as_str()?.to_string(),
+            error: ran["error"].as_str().unwrap_or_default().to_string(),
+        };
+        Some((v["name"].as_str()?.to_string(), last))
+    };
+    lines.iter().filter_map(of).collect()
 }
 
 /// One pass of the daemon's copy lane; like the download lane it skips without a word when
@@ -1354,7 +1448,7 @@ fn dry_run(
     };
     let src = pm.join("preserver");
     let cat = Catalog::embedded()?;
-    let (inputs, skipped, limits, note) = match target_root(env, target, false)? {
+    let (inputs, skipped, missing, limits, note) = match target_root(env, target, false)? {
         Ok(root) if root.exists() => {
             let dst = root.join("preserver");
             check_owned(&dst)?;
@@ -1372,7 +1466,7 @@ fn dry_run(
                 env.kit_lock,
                 false,
             )?;
-            (i, s.skipped, limits, String::new())
+            (i, s.skipped, s.missing, limits, String::new())
         }
         _ => {
             let Some(size) = size else {
@@ -1398,40 +1492,40 @@ fn dry_run(
                 target.name(),
                 crate::public::gb(size)
             );
-            (i, s.skipped, limits, note)
+            (i, s.skipped, s.missing, limits, note)
         }
     };
     let mut p = plan::plan(&inputs)?;
     p.skipped.splice(0..0, skipped);
+    p.dropped.splice(0..0, missing);
     Ok(format!(
         "{note}{}",
         plan::render(&p, &target.name(), &limits)
     ))
 }
 
-fn list_text(rules: &[rules::Rule], jobs: &[Job], last: &HashMap<String, Timestamp>) -> String {
+/// `copy --list`: per drive what it stores, in the names `--sets` takes.
+fn list_text(rules: &[rules::Rule], jobs: &[Job], last: &HashMap<String, Last>) -> String {
     use std::fmt::Write as _;
+    let now = Zoned::now();
     let mut o = String::new();
     if rules.is_empty() {
         o.push_str("no copy rules; 'preserver copy TARGET -t 24:00:00' adds one\n");
     }
     for r in rules {
-        let sets = if r.sets.is_empty() {
-            "all".to_string()
-        } else {
-            r.sets.join(",")
-        };
+        let last = last.get(&r.id);
         let _ = writeln!(
             o,
-            "{}  every {:<10} to {}  sets {sets}{}  last {}",
+            "{}  {}  every {}{}\n    stores  {}\n    last    {}\n    next    {}",
             r.id,
-            rules::show_interval(r.interval),
             r.target.name(),
+            rules::show_interval(r.interval),
             r.size
-                .map(|s| format!("  size {}", crate::public::gb(s)))
+                .map(|s| format!(", at most {}", gb(s)))
                 .unwrap_or_default(),
-            last.get(&r.id)
-                .map_or_else(|| "never".to_string(), ToString::to_string)
+            rules::describe(&r.sets),
+            Last::text(last, &now),
+            rules::next_text(r, jobs, last.map(|l| l.time), &now)
         );
     }
     for j in jobs {
@@ -1451,12 +1545,14 @@ pub(crate) struct Args {
     pub list: bool,
     pub remove: Option<String>,
     pub rule: Option<String>,
+    pub edit: Option<String>,
     pub foreground: bool,
 }
 
 /// `copy --remove`: a rule id removes the rule and cancels its jobs; a job id cancels the job.
 pub(crate) fn remove(paths: &Paths, store: &Store, id: &str) -> Result<String> {
     if rules::is_rule_id(id) {
+        let _rules = rules_lock(paths)?;
         if !rules::remove(&paths.copy_rules, id)? {
             bail!("no rule {id}; 'preserver copy --list' shows them");
         }
@@ -1503,25 +1599,66 @@ pub(crate) fn plan_text(
     })
 }
 
-/// Adds a rule every `every` (`H:MM:SS`) to `target`, or replaces the one for that target.
-/// `sets` are the tokens as given (resolved again at each run). Returns the rule and a line
-/// saying what changed.
+/// Held while copy.toml is read, changed and written, so the window and a command line do not
+/// undo each other's rules.
+fn rules_lock(paths: &Paths) -> Result<std::fs::File> {
+    status::lock(&paths.lock_file("copy-rules"))
+}
+
+/// The rule a person saw when they asked for the change.
+pub(crate) enum Was<'a> {
+    /// Whatever there is, as `copy TARGET -t` replaces it.
+    Any,
+    /// None for this target.
+    #[cfg_attr(
+        not(any(feature = "gui", test)),
+        expect(dead_code, reason = "only the window adds without replacing")
+    )]
+    New,
+    Rule(&'a rules::Rule),
+}
+
+/// Adds a rule every `every` (`H:MM:SS`) to `target`, or replaces the one for that target, if
+/// that still is what `was` says. `sets` are the tokens as given (resolved again at each run).
+/// The rule keeps its id, and so its last run. Returns the rule and a line saying what changed.
 pub(crate) fn save_rule(
     paths: &Paths,
+    primary: &DriveId,
     target: &Target,
     every: &str,
     sets: &[String],
     size: Option<u64>,
+    was: &Was,
 ) -> Result<(rules::Rule, String)> {
     rules::resolve_sets(&Catalog::embedded()?, sets)?;
     let interval = rules::parse_interval(every)?;
+    // The primary may have changed since a rule was made.
+    if let Target::Drive { id, .. } = target
+        && platform::id_matches(primary, id.as_str())
+    {
+        bail!(
+            "{} is the primary drive; copy to another one",
+            target.name()
+        );
+    }
     let rule = rules::Rule {
         id: rules::rule_id(target),
         interval,
-        sets: sets.to_vec(),
+        sets: parts::stored(sets),
         size,
         target: target.clone(),
     };
+    let _rules = rules_lock(paths)?;
+    let now = rules::load(&paths.copy_rules)?
+        .into_iter()
+        .find(|r| r.id == rule.id);
+    match (was, &now) {
+        (Was::New, Some(_)) => bail!("{} already has a rule; edit that one", target.name()),
+        (Was::Rule(w), now) if now.as_ref() != Some(*w) => {
+            bail!("the rule changed meanwhile; look at it again")
+        }
+        _ => {}
+    }
     let replaced = rules::upsert(&paths.copy_rules, rule.clone())?;
     let msg = format!(
         "{} rule {}: every {} to {}",
@@ -1547,6 +1684,67 @@ pub(crate) fn rule_kind(paths: &Paths, id: &str) -> Result<JobKind> {
     })
 }
 
+/// Refuses a folder nobody has heard of: a misspelled one would only be missing from every copy.
+/// `kept` are the tokens the rule has already.
+fn check_folders(
+    cfg: &Config,
+    sets: &[String],
+    kept: &[String],
+    locate: &dyn Fn(&DriveId) -> DriveAt,
+) -> Result<()> {
+    let name = |t: &String| parts::left_out(t).unwrap_or(t).to_string();
+    for t in sets.iter().map(name) {
+        let Some(f) = parts::folder(&t) else { continue };
+        if cfg.local.iter().any(|l| l.name == f) || kept.iter().any(|k| name(k) == t) {
+            continue;
+        }
+        let DriveAt::Mounted(mnt) = locate(&cfg.primary_uuid) else {
+            bail!(
+                "no local folder {f:?} in config.toml, and the primary, which may still hold archives of it, is not mounted"
+            );
+        };
+        if parts::spelling(&mnt.join("preserver"), f).is_none() {
+            bail!("no local folder {f:?} in config.toml or on the primary");
+        }
+    }
+    Ok(())
+}
+
+/// `copy --edit`: changes what is given and keeps the rest.
+fn edit(paths: &Paths, cfg: &Config, id: &str, a: &Args) -> Result<String> {
+    if a.every.is_none() && a.sets.is_empty() && a.size.is_none() {
+        bail!("--edit needs what to change: --sets, -t or --size");
+    }
+    let rule = rules::load(&paths.copy_rules)?
+        .into_iter()
+        .find(|r| r.id == id)
+        .with_context(|| format!("no rule {id}; 'preserver copy --list' shows them"))?;
+    let every = a.every.clone();
+    let every = every.unwrap_or_else(|| rules::show_interval(rule.interval));
+    let sets = if a.sets.is_empty() {
+        &rule.sets
+    } else {
+        check_folders(cfg, &a.sets, &rule.sets, &platform::locate)?;
+        &a.sets
+    };
+    let size = match a.size.as_deref() {
+        None => rule.size,
+        Some("off") => None,
+        Some(s) => Some(rules::parse_size(s)?),
+    };
+    let was = Was::Rule(&rule);
+    let (rule, msg) = save_rule(
+        paths,
+        &cfg.primary_uuid,
+        &rule.target,
+        &every,
+        sets,
+        size,
+        &was,
+    )?;
+    Ok(format!("{msg}\nstores {}", rules::describe(&rule.sets)))
+}
+
 /// `preserver copy`.
 pub(crate) fn cli(paths: &mut Paths, cfg: &Config, a: Args) -> Result<()> {
     let store = Store::new(paths.queue.clone());
@@ -1557,9 +1755,13 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, a: Args) -> Result<()> {
             list_text(
                 &rules,
                 &store.jobs()?,
-                &last_runs(&paths.status_file("copy"))
+                &last_results(&paths.status_file("copy"))
             )
         );
+        return Ok(());
+    }
+    if let Some(id) = &a.edit {
+        println!("{}", edit(paths, cfg, id, &a)?);
         return Ok(());
     }
     if let Some(id) = a.remove {
@@ -1580,6 +1782,7 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, a: Args) -> Result<()> {
     };
     let sets = rules::resolve_sets(&Catalog::embedded()?, &a.sets)?;
     let size = a.size.as_deref().map(rules::parse_size).transpose()?;
+    check_folders(cfg, &a.sets, &[], &platform::locate)?;
     let target = resolve(paths, cfg, &arg)?;
     if a.dry_run {
         print!("{}", plan_text(cfg, &target, &sets, size)?);
@@ -1587,7 +1790,8 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, a: Args) -> Result<()> {
     }
     let rule = match &a.every {
         Some(every) => {
-            let (r, msg) = save_rule(paths, &target, every, &a.sets, size)?;
+            let primary = &cfg.primary_uuid;
+            let (r, msg) = save_rule(paths, primary, &target, every, &a.sets, size, &Was::Any)?;
             println!("{msg}");
             Some(r.id)
         }
