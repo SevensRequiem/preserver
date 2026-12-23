@@ -3,7 +3,8 @@
 //!
 //! File order is not a single FIFO. Each host's queue is plan order, a file waiting on backoff
 //! or a 503's `Retry-After` is not in that queue, and the earliest ready file across hosts
-//! starts next. A 429 is about this client, not the file: it pauses the whole host (`Pace`). One transfer's bytes stay in order. A batch whose failures are about single files does not
+//! starts next. A 429 is about this client, not the file: it pauses the whole host (`Pace`).
+//! One transfer's bytes stay in order. A batch whose failures are about single files does not
 //! cancel the next batch of files that have not already failed in this run; a dead host, a
 //! dropped link or a full disk ends the run.
 
