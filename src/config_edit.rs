@@ -435,6 +435,11 @@ path = \"//nas/u/code\"
         )
         .unwrap();
         assert_eq!(got, text.replace("24:00:00", "12:00:00"));
+        let weekly = Edit::Set(Place::Schedule("personal"), s("sun 12:30"));
+        let sundays = apply(&got, &weekly).unwrap();
+        assert_eq!(sundays, text.replace("24:00:00", "sun 12:30"));
+        let nonsense = Edit::Set(Place::Schedule("personal"), s("someday 12:30"));
+        assert!(apply(&got, &nonsense).is_err());
         let got = apply(&got, &Edit::Set(Place::Schedule("public"), s("03:00"))).unwrap();
         assert!(got.ends_with("# daily-ish\npublic = \"03:00\"\n"), "{got}");
         let got = apply(&got, &Edit::Unset(Place::Schedule("personal"))).unwrap();
@@ -468,6 +473,8 @@ path = \"//nas/u/code\"
             "{SAMPLE}\n[verify] # reads it back\n# weekly\nevery = \"168:00:00\" # slow drive\n\n[schedule]\nlocal = \"01:30\"\n"
         );
         assert_eq!(set(&text, "03:00"), text.replace("168:00:00", "03:00"));
+        let sat = set(&text, "sat 03:00");
+        assert_eq!(sat, text.replace("168:00:00", "sat 03:00"));
         let off = set(&text, "off");
         assert_eq!(off, text.replace("168:00:00", "off"));
         assert!(Config::parse(&off).unwrap().verify.every.is_none());

@@ -53,6 +53,9 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
     let m = &snap.model;
     ui.heading(&m.tooltip);
     ui.label(&m.last_label);
+    if let Some(s) = &m.schedule_label {
+        ui.label(s);
+    }
     if let Some(p) = &m.public_label {
         ui.label(p);
     }

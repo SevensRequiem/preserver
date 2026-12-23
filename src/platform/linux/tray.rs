@@ -129,6 +129,7 @@ impl ksni::Tray for Tray {
         }
         items.push(MenuItem::Separator);
         items.push(info(&m.last_label));
+        items.extend(m.schedule_label.as_deref().map(info));
         items.extend(m.public_label.as_deref().map(info));
         items.extend(m.check_label.as_deref().map(info));
         items.push(info(&m.daemon_label));

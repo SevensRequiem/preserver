@@ -5,8 +5,9 @@
 use super::{App, Done};
 use crate::config::{self, Config, Days, Transport};
 use crate::config_edit::{self, Edit, Place};
-use crate::schedule::{Schedule, parse_clock, show_interval};
+use crate::schedule::{Schedule, day_name, day_plural, parse_clock, show_interval};
 use eframe::egui;
+use jiff::civil::Weekday;
 use toml::{Table, Value};
 
 const SCHEDULES: [(&str, &str); 3] = [
@@ -21,6 +22,8 @@ pub(super) enum When {
     Off,
     Every,
     Daily,
+    /// `text` is the time alone.
+    Weekly(Weekday),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +45,10 @@ impl Sched {
             },
             Some(Schedule::Daily(t)) => Self {
                 when: When::Daily,
+                text: t.strftime("%H:%M").to_string(),
+            },
+            Some(Schedule::Weekly(day, t)) => Self {
+                when: When::Weekly(*day),
                 text: t.strftime("%H:%M").to_string(),
             },
         }
@@ -148,7 +155,7 @@ fn s(v: &str) -> Value {
 
 /// The edits that turn `old` into `new`. Removed folders go first, last index first, so the
 /// indices of the remaining ones are known; then changed fields; then added folders. A schedule
-/// whose text is not of the kind its radio button says is refused: config.toml tells the two
+/// whose text is not of the kind its radio button says is refused: config.toml tells the kinds
 /// apart by the text alone, so "every 6:00" would save as daily at 06:00.
 pub(super) fn edits(old: &Draft, new: &Draft) -> Result<Vec<Edit>, String> {
     let mut out = Vec::new();
@@ -244,10 +251,14 @@ pub(super) fn edits(old: &Draft, new: &Draft) -> Result<Vec<Edit>, String> {
 
 /// The value of a schedule that is on, if its text is of its radio button's kind.
 fn when(name: &str, n: &Sched) -> Result<Value, String> {
-    match (n.when, n.text.trim().parse::<Schedule>()) {
-        (When::Every, Ok(Schedule::Every(_))) | (When::Daily, Ok(Schedule::Daily(_))) => {
-            Ok(s(&n.text))
-        }
+    let text = match n.when {
+        When::Weekly(day) => format!("{} {}", day_name(day), n.text.trim()),
+        When::Off | When::Every | When::Daily => n.text.trim().to_string(),
+    };
+    match (n.when, text.parse::<Schedule>()) {
+        (When::Every, Ok(Schedule::Every(_)))
+        | (When::Daily, Ok(Schedule::Daily(_)))
+        | (When::Weekly(_), Ok(Schedule::Weekly(..))) => Ok(Value::String(text)),
         (When::Every, _) => Err(format!(
             "{name}: give the interval as H:MM:SS, like 24:00:00"
         )),
@@ -656,29 +667,43 @@ fn fields(
 
         for (i, (_, name)) in SCHEDULES.iter().enumerate() {
             ui.label(format!("Schedule: {name}"));
-            sched_row(ui, &mut d.schedule[i], "24:00:00");
+            sched_row(ui, name, &mut d.schedule[i], "24:00:00");
             ui.end_row();
         }
         ui.label(format!("Schedule: {VERIFY}"));
-        sched_row(ui, &mut d.verify, "168:00:00");
+        sched_row(ui, VERIFY, &mut d.verify, "168:00:00");
         ui.end_row();
     });
 
     find
 }
 
-fn sched_row(ui: &mut egui::Ui, sc: &mut Sched, every: &str) {
+fn sched_row(ui: &mut egui::Ui, name: &str, sc: &mut Sched, every: &str) {
     ui.horizontal(|ui| {
         let before = sc.when;
         ui.radio_value(&mut sc.when, When::Off, "off");
         ui.radio_value(&mut sc.when, When::Every, "every H:MM:SS");
         ui.radio_value(&mut sc.when, When::Daily, "daily HH:MM");
+        let weekly = matches!(sc.when, When::Weekly(_));
+        if ui.radio(weekly, "weekly, day and HH:MM").clicked() && !weekly {
+            sc.when = When::Weekly(Weekday::Sunday);
+        }
         if sc.when != before {
             sc.text = match sc.when {
                 When::Off => String::new(),
                 When::Every => every.into(),
                 When::Daily => "01:30".into(),
+                When::Weekly(_) => "12:30".into(),
             };
+        }
+        if let When::Weekly(day) = &mut sc.when {
+            egui::ComboBox::from_id_salt(name)
+                .selected_text(day_plural(*day))
+                .show_ui(ui, |ui| {
+                    for d in Weekday::Monday.cycle_forward().take(7) {
+                        ui.selectable_value(day, d, day_plural(d));
+                    }
+                });
         }
         if sc.when != When::Off {
             ui.add(egui::TextEdit::singleline(&mut sc.text).desired_width(80.0));
@@ -890,6 +915,10 @@ personal = \"24:00:00\"
             (When::Every, "6:00"),
             (When::Daily, "1:00:00"),
             (When::Daily, "x"),
+            (When::Daily, "sun 12:30"),
+            (When::Weekly(Weekday::Sunday), "1:00:00"),
+            (When::Weekly(Weekday::Sunday), "sun 12:30"),
+            (When::Weekly(Weekday::Sunday), ""),
         ] {
             let mut new = old.clone();
             new.schedule[1] = Sched {
@@ -898,6 +927,26 @@ personal = \"24:00:00\"
             };
             assert!(edits(&old, &new).is_err(), "{when:?} {text}");
         }
+    }
+
+    #[test]
+    fn a_day_and_a_time_replace_only_their_own_line() {
+        let old = Draft::of(&Config::parse(TEXT).unwrap());
+        let mut new = old.clone();
+        new.schedule[0] = Sched {
+            when: When::Weekly(Weekday::Sunday),
+            text: " 12:30 ".into(),
+        };
+        let text = apply_all(TEXT, &edits(&old, &new).unwrap());
+        assert_eq!(text, TEXT.replace("24:00:00", "sun 12:30"));
+        // Another day alone is a change too; what the file says in capitals is not.
+        let by_hand = text.replace("sun", "Sun");
+        let old = Draft::of(&Config::parse(&by_hand).unwrap());
+        assert_eq!(edits(&old, &old.clone()), Ok(Vec::new()));
+        let mut new = old.clone();
+        new.schedule[0].when = When::Weekly(Weekday::Wednesday);
+        let got = apply_all(&by_hand, &edits(&old, &new).unwrap());
+        assert_eq!(got, TEXT.replace("24:00:00", "wed 12:30"));
     }
 
     #[test]
@@ -912,6 +961,7 @@ personal = \"24:00:00\"
             sched(When::Off, ""),
             sched(When::Every, "24:00:00"),
             sched(When::Daily, "03:00"),
+            sched(When::Weekly(Weekday::Saturday), "03:00"),
         ] {
             let mut new = old.clone();
             new.verify = want.clone();

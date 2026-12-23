@@ -45,9 +45,9 @@ preserver-gui                       # settings, progress, the same actions as th
 
 ```toml
 [schedule]
-personal = "24:00:00"   # interval since the last run
+personal = "sun 12:30"  # weekly, on a day at a local time
 local = "01:30"         # daily at a local time
-public = "03:00"
+public = "24:00:00"     # interval since the last run
 ```
 
 The daemon also reads a quarter of the archive back each week and notifies you of damage. To change that, add `[verify]` with `every = "24:00:00"` or `every = "off"`.

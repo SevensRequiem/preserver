@@ -4,15 +4,16 @@
 //! `Persistent=true`, from the `last_run` the status files already keep.
 
 use crate::catalog::Catalog;
-use crate::config::Config;
+use crate::config::{Config, DAYS};
 use crate::paths::Paths;
-use crate::public;
 use crate::queue::{BlockReason, Job, JobKind, JobState, Lane, Store};
 use crate::status::Status;
+use crate::{platform, public};
 use anyhow::{Context, Result, bail};
-use jiff::civil::Time;
-use jiff::{Timestamp, Zoned};
+use jiff::civil::{Date, Time, Weekday};
+use jiff::{SignedDuration, Span, Timestamp, Zoned};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "String")]
@@ -21,6 +22,19 @@ pub(crate) enum Schedule {
     Every(u64),
     /// Daily at this local time.
     Daily(Time),
+    /// Once a week, on this day at this local time.
+    Weekly(Weekday, Time),
+}
+
+impl Schedule {
+    /// The time between two runs in whole days, rounded down.
+    pub(crate) fn period_days(self) -> i32 {
+        match self {
+            Self::Every(secs) => i32::try_from(secs / 86_400).unwrap_or(i32::MAX),
+            Self::Daily(_) => 1,
+            Self::Weekly(..) => 7,
+        }
+    }
 }
 
 /// `H:MM:SS`, at least one second; hours are unbounded.
@@ -66,14 +80,53 @@ impl std::str::FromStr for Schedule {
         if s.matches(':').count() == 2 {
             return parse_interval(s).map(Self::Every);
         }
-        let daily = parse_clock(s);
-        daily.map(Self::Daily).with_context(|| {
+        let parsed = match s.split_once(' ') {
+            Some((day, at)) => parse_day(day)
+                .zip(parse_clock(at.trim_start()))
+                .map(|(day, at)| Self::Weekly(day, at)),
+            None => parse_clock(s).map(Self::Daily),
+        };
+        parsed.with_context(|| {
             format!(
-                "bad schedule {s:?}: give H:MM:SS for an interval since the last run (24:00:00) \
-                 or HH:MM for a time of day (01:30)"
+                "bad schedule {s:?}: give H:MM:SS for an interval since the last run (24:00:00), \
+                 HH:MM for a time of day (01:30) or a day and HH:MM for once a week (sun 12:30; \
+                 mon tue wed thu fri sat sun)"
             )
         })
     }
+}
+
+/// `mon` to `sun`, in any case.
+fn parse_day(s: &str) -> Option<Weekday> {
+    let i = DAYS.iter().position(|d| d.eq_ignore_ascii_case(s))?;
+    Weekday::from_monday_zero_offset(i8::try_from(i).ok()?).ok()
+}
+
+/// 0 for Monday to 6 for Sunday, as `DAYS` is ordered.
+fn day_index(d: Weekday) -> usize {
+    usize::from(d.to_monday_zero_offset().unsigned_abs())
+}
+
+/// The day as config.toml spells it.
+#[cfg_attr(
+    not(feature = "gui"),
+    expect(dead_code, reason = "only the Settings page writes a day")
+)]
+pub(crate) fn day_name(d: Weekday) -> &'static str {
+    DAYS[day_index(d)]
+}
+
+/// The day as a person reads it: `Sundays`.
+pub(crate) fn day_plural(d: Weekday) -> &'static str {
+    [
+        "Mondays",
+        "Tuesdays",
+        "Wednesdays",
+        "Thursdays",
+        "Fridays",
+        "Saturdays",
+        "Sundays",
+    ][day_index(d)]
 }
 
 impl TryFrom<String> for Schedule {
@@ -89,6 +142,7 @@ impl std::fmt::Display for Schedule {
         match self {
             Self::Every(secs) => write!(f, "every {}", show_interval(*secs)),
             Self::Daily(t) => write!(f, "daily at {}", t.strftime("%H:%M")),
+            Self::Weekly(d, t) => write!(f, "{} at {}", day_plural(*d), t.strftime("%H:%M")),
         }
     }
 }
@@ -97,6 +151,19 @@ impl std::fmt::Display for Schedule {
 pub(crate) enum Act {
     Create,
     Retry(String),
+}
+
+/// The latest time `at` came round on `first` or `step` days before it. `first` may still be to
+/// come: later today, or on a date the zone skipped, which resolves to the day after.
+fn latest(now: &Zoned, at: Time, first: Option<Date>, step: i64) -> Timestamp {
+    let earlier = first.and_then(|d| d.checked_sub(Span::new().days(step)).ok());
+    [first, earlier]
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d.to_datetime(at).to_zoned(now.time_zone().clone()).ok())
+        .map(|z| z.timestamp())
+        .find(|t| *t <= now.timestamp())
+        .unwrap_or(Timestamp::MIN)
 }
 
 /// What a schedule owes at `now`. `pending` is the kind's unfinished job, `last_run` when a
@@ -110,27 +177,20 @@ pub(crate) fn due(
     now: &Zoned,
 ) -> Option<Act> {
     // True when `t` is before the latest occurrence.
-    let before: Box<dyn Fn(Timestamp) -> bool> = match *s {
-        Schedule::Every(interval) => Box::new(move |t: Timestamp| {
-            // A `t` in the future (the clock went back) has not elapsed.
+    let before = |t: Timestamp| match *s {
+        // A `t` in the future (the clock went back) has not elapsed.
+        Schedule::Every(interval) => {
             u64::try_from(now.timestamp().as_second() - t.as_second()).is_ok_and(|d| d >= interval)
-        }),
-        Schedule::Daily(at) => {
-            let today = now.date().to_datetime(at).to_zoned(now.time_zone().clone());
-            let occ = match today {
-                Ok(z) if z.timestamp() <= now.timestamp() => Some(z),
-                _ => now
-                    .date()
-                    .yesterday()
-                    .ok()
-                    .and_then(|d| d.to_datetime(at).to_zoned(now.time_zone().clone()).ok()),
-            }
-            .map_or(Timestamp::MIN, |z| z.timestamp());
-            Box::new(move |t: Timestamp| t < occ)
+        }
+        Schedule::Daily(at) => t < latest(now, at, Some(now.date()), 1),
+        Schedule::Weekly(day, at) => {
+            // `nth_weekday(-1)` leaves the date itself out, so today counts from tomorrow.
+            let first = now.date().tomorrow().and_then(|d| d.nth_weekday(-1, day));
+            t < latest(now, at, first.ok(), 7)
         }
     };
     match pending {
-        None => last_run.is_none_or(&before).then_some(Act::Create),
+        None => last_run.is_none_or(before).then_some(Act::Create),
         Some(j)
             if matches!(
                 j.state,
@@ -140,6 +200,34 @@ pub(crate) fn due(
             Some(Act::Retry(j.id.clone()))
         }
         Some(_) => None,
+    }
+}
+
+/// `status/schedule.json`: per schedule, a run whose time is more than a day in the future, and
+/// when this clock first saw it. The clock was set back since that run, so its own time would
+/// hold the schedule until the calendar catches up, a year for a year. It counts as made when it
+/// was first seen instead. That is kept beside the status files, not written over them: a
+/// machine that starts in the past and sets its clock a minute later has its real times back.
+type Ahead = BTreeMap<String, (Timestamp, Timestamp)>;
+
+/// Up to a day ahead a run keeps its time: one just after 12:30 on a clock then set to 12:29
+/// covers the 12:30 to come, and nothing runs twice.
+fn far(t: Timestamp, now: Timestamp) -> bool {
+    t.duration_since(now) > SignedDuration::from_hours(24)
+}
+
+/// The time `t` counts for.
+fn seen(ahead: &mut Ahead, name: &str, t: Option<Timestamp>, now: Timestamp) -> Option<Timestamp> {
+    let Some(far) = t.filter(|t| far(*t, now)) else {
+        ahead.remove(name);
+        return t;
+    };
+    match ahead.get(name) {
+        Some(&(run, first)) if run == far && first <= now => Some(first),
+        _ => {
+            ahead.insert(name.to_string(), (far, now));
+            Some(now)
+        }
     }
 }
 
@@ -153,6 +241,26 @@ pub(crate) fn tick(paths: &Paths, now: &Zoned, public_queued: &mut Option<Timest
 }
 
 fn try_tick(paths: &Paths, now: &Zoned, public_queued: &mut Option<Timestamp>) -> Result<()> {
+    let file = paths.status_file("schedule");
+    let known: Ahead = std::fs::read(&file)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut ahead = known.clone();
+    let queued = queue_due(paths, now, public_queued, &mut ahead);
+    if ahead != known {
+        platform::write_private(&file, &serde_json::to_vec(&ahead)?)
+            .with_context(|| file.display().to_string())?;
+    }
+    queued
+}
+
+fn queue_due(
+    paths: &Paths,
+    now: &Zoned,
+    public_queued: &mut Option<Timestamp>,
+    ahead: &mut Ahead,
+) -> Result<()> {
     let cfg = Config::load(&paths.cfg)?;
     let store = Store::new(paths.queue.clone());
     let jobs = store.jobs()?;
@@ -191,7 +299,13 @@ fn try_tick(paths: &Paths, now: &Zoned, public_queued: &mut Option<Timestamp>) -
             _ => j.kind.same(&kind),
         };
         let pending = jobs.iter().filter(unfinished).find(same);
-        match (due(&s, pending, last(name), now), pending) {
+        let since = pending.map_or_else(|| last(name), |j| Some(j.updated));
+        let since = seen(ahead, name, since, now.timestamp());
+        let dated = pending.map(|j| Job {
+            updated: since.unwrap_or(j.updated),
+            ..j.clone()
+        });
+        match (due(&s, dated.as_ref(), since, now), pending) {
             (Some(Act::Create), _) => {
                 let id = store.create(&kind, &cfg.primary_uuid, priority)?.id;
                 tracing::info!("schedule: queued {name} as {id}");
@@ -206,7 +320,12 @@ fn try_tick(paths: &Paths, now: &Zoned, public_queued: &mut Option<Timestamp>) -
     let Some(s) = cfg.schedule.public else {
         return Ok(());
     };
-    if due(&s, None, last("public").max(*public_queued), now) != Some(Act::Create) {
+    let ran = seen(ahead, "public", last("public"), now.timestamp());
+    // Held in memory only, so what a clock set back left in it goes at once.
+    if public_queued.is_some_and(|t| far(t, now.timestamp())) {
+        *public_queued = Some(now.timestamp());
+    }
+    if due(&s, None, ran.max(*public_queued), now) != Some(Act::Create) {
         return Ok(());
     }
     // Every set, also when some have not finished: `enqueue` reuses a set's waiting job and
@@ -571,6 +690,226 @@ mod tests {
             (&jobs[0].kind, jobs[0].state),
             (&JobKind::Kit, JobState::Queued)
         );
+    }
+
+    #[test]
+    fn parse_the_weekday_form() {
+        let t = |d, h, m| Some(Schedule::Weekly(d, Time::new(h, m, 0, 0).unwrap()));
+        for (s, want) in [
+            ("sun 12:30", t(Weekday::Sunday, 12, 30)),
+            ("Mon 9:05", t(Weekday::Monday, 9, 5)),
+            ("SAT  00:00", t(Weekday::Saturday, 0, 0)),
+            ("sunday 12:30", None),
+            ("so 12:30", None),
+            ("sun", None),
+            ("sun ", None),
+            ("sun 24:00", None),
+            ("sun 12:30:00", None),
+            ("sun 12:30 x", None),
+            ("sun12:30", None),
+            ("12:30 sun", None),
+            (" 12:30", None),
+            ("sun mon 12:30", None),
+        ] {
+            assert_eq!(s.parse::<Schedule>().ok(), want, "{s:?}");
+        }
+        for (i, name) in DAYS.iter().enumerate() {
+            let Ok(Schedule::Weekly(d, _)) = format!("{name} 12:30").parse() else {
+                panic!("{name}");
+            };
+            assert_eq!(day_index(d), i);
+            assert!(day_plural(d).to_lowercase().starts_with(name));
+        }
+        let s = t(Weekday::Sunday, 12, 30).unwrap();
+        assert_eq!(s.to_string(), "Sundays at 12:30");
+    }
+
+    /// 2026-11-15 is a Sunday.
+    #[test]
+    fn a_weekly_schedule_keeps_the_daily_rules() {
+        let s: Schedule = "sun 12:30".parse().unwrap();
+        let ran = |last: &str, now: &str| {
+            due(&s, None, Some(last.parse().unwrap()), &at(now)) == Some(Act::Create)
+        };
+        assert_eq!(
+            due(&s, None, None, &at("2026-11-18T12:00:00")),
+            Some(Act::Create),
+            "never ran"
+        );
+        for (last, now, want, why) in [
+            (
+                "2026-11-08T12:30:05Z",
+                "2026-11-15T12:29:59",
+                false,
+                "not yet",
+            ),
+            ("2026-11-08T12:30:05Z", "2026-11-15T12:30:00", true, "due"),
+            (
+                "2026-11-15T12:30:00Z",
+                "2026-11-15T12:30:01",
+                false,
+                "just ran",
+            ),
+            (
+                "2026-11-15T12:30:00Z",
+                "2026-11-21T23:59:59",
+                false,
+                "all week",
+            ),
+            (
+                "2026-11-08T12:30:05Z",
+                "2026-11-18T09:00:00",
+                true,
+                "missed, caught up on Wednesday",
+            ),
+            (
+                "2026-10-01T00:00:00Z",
+                "2026-11-18T09:00:00",
+                true,
+                "missed for weeks",
+            ),
+            (
+                "2026-11-18T09:00:05Z",
+                "2026-11-22T12:29:00",
+                false,
+                "once for those weeks",
+            ),
+            (
+                "2026-11-18T09:00:05Z",
+                "2026-11-22T12:30:00",
+                true,
+                "and Sunday as ever",
+            ),
+            (
+                "2026-11-15T12:00:00Z",
+                "2026-11-15T12:30:00",
+                true,
+                "by hand, before the time",
+            ),
+            (
+                "2026-11-15T12:30:05Z",
+                "2026-11-15T12:29:55",
+                false,
+                "the clock went back a little",
+            ),
+        ] {
+            assert_eq!(ran(last, now), want, "{why}");
+        }
+        for state in [JobState::Failed, JobState::Blocked(BlockReason::NeedsTouch)] {
+            let j = job(state, "2026-11-15T12:32:00Z");
+            for now in ["2026-11-15T12:33:00", "2026-11-22T12:29:59"] {
+                assert_eq!(due(&s, Some(&j), None, &at(now)), None, "{state} {now}");
+            }
+            assert_eq!(
+                due(&s, Some(&j), None, &at("2026-11-22T12:30:00")),
+                Some(Act::Retry("1-2-3".into()))
+            );
+        }
+    }
+
+    /// Every ten minutes over both changes of the clock: one run per week, on the day.
+    #[test]
+    fn clock_changes_neither_skip_nor_double_a_week() {
+        let civil = |s: &str, tz: &TimeZone| {
+            let t: jiff::civil::DateTime = s.parse().unwrap();
+            t.to_zoned(tz.clone()).unwrap()
+        };
+        for zone in [
+            "EST5EDT,M3.2.0,M11.1.0",
+            // The clock goes back over midnight, into the day before.
+            "EST5EDT,M3.2.0/0,M11.1.0/0:01",
+        ] {
+            let tz = TimeZone::posix(zone).unwrap();
+            for text in [
+                "sun 00:00",
+                "sun 01:30",
+                "sun 02:30",
+                "sun 12:30",
+                "sat 23:30",
+            ] {
+                let s: Schedule = text.parse().unwrap();
+                for start in ["2026-02-18T12:00", "2026-10-14T12:00"] {
+                    let mut now = civil(start, &tz);
+                    let mut last = Some(now.timestamp());
+                    let mut fired = Vec::new();
+                    for _ in 0..(6 * 24 * 7 * 5) {
+                        now = now.checked_add(SignedDuration::from_mins(10)).unwrap();
+                        if due(&s, None, last, &now) == Some(Act::Create) {
+                            fired.push(now.date());
+                            last = Some(now.timestamp());
+                        }
+                    }
+                    let Schedule::Weekly(day, _) = s else {
+                        panic!("{text}");
+                    };
+                    assert_eq!(fired.len(), 5, "{zone} {text}: {fired:?}");
+                    assert!(fired.iter().all(|d| d.weekday() == day), "{fired:?}");
+                    let weeks = fired.windows(2).all(|w| (w[1] - w[0]).get_days() == 7);
+                    assert!(weeks, "{zone} {text}: {fired:?}");
+                }
+            }
+        }
+    }
+
+    /// A run made on a clock that was then set back by months neither holds the schedule until
+    /// the calendar catches up nor is made again at once.
+    #[test]
+    fn a_clock_set_back_does_not_hold_a_weekly_schedule() {
+        let tmp = crate::testutil::TempDir::new();
+        let paths = crate::testutil::paths(tmp.path());
+        std::fs::create_dir_all(&paths.cfg).unwrap();
+        std::fs::write(
+            paths.cfg.join("config.toml"),
+            "owners = [\"a\"]\nprimary_uuid = \"0123-ABCD\"\n[schedule]\npersonal = \"sun 12:30\"\n[verify]\nevery = \"off\"\n",
+        )
+        .unwrap();
+        let store = Store::new(paths.queue.clone());
+        let ran = |t: &str| {
+            Status {
+                last_run: Some(t.parse().unwrap()),
+                ..Status::default()
+            }
+            .write(&paths.status_file("github"))
+            .unwrap();
+        };
+        let tick = |now: &str| {
+            try_tick(&paths, &at(now), &mut None).unwrap();
+            store.jobs().unwrap()
+        };
+        let noted = || std::fs::read_to_string(paths.status_file("schedule")).unwrap();
+
+        ran("2027-06-06T12:30:05Z");
+        for now in [
+            "2026-11-12T09:00:00",
+            "2026-11-12T09:00:30",
+            "2026-11-15T12:29:59",
+        ] {
+            assert_eq!(tick(now).len(), 0, "{now}: that run still counts");
+        }
+        // Started in the past, before the clock was set: nothing is due, and nothing after.
+        assert_eq!(tick("2000-01-01T00:00:00").len(), 0);
+        assert_eq!(tick("2027-06-07T00:00:00").len(), 0, "its own time again");
+        assert_eq!(noted(), "{}");
+
+        tick("2026-11-12T09:00:00");
+        let mut j = tick("2026-11-15T12:30:00").remove(0);
+        assert_eq!(j.kind, JobKind::Github { transport: None });
+
+        // The same for a stopped job, whose time comes from the clock as well.
+        j.state = JobState::Blocked(BlockReason::NeedsTouch);
+        j.updated = "2027-06-06T12:32:00Z".parse().unwrap();
+        let file = paths.queue.join(format!("{}.json", j.id));
+        std::fs::write(file, serde_json::to_vec(&j).unwrap()).unwrap();
+        let retries = || store.control(Some(&j.id)).retry;
+        for (now, want) in [
+            ("2026-11-15T12:33:00", 0),
+            ("2026-11-22T12:29:59", 0),
+            ("2026-11-22T12:30:00", 1),
+            ("2026-11-22T12:30:30", 1),
+        ] {
+            tick(now);
+            assert_eq!(retries(), want, "{now}");
+        }
     }
 
     #[test]

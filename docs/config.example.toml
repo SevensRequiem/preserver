@@ -52,15 +52,17 @@ path = "/home/you/Documents"
 
 # When the daemon queues each job by itself. Leave a key out (or the whole table) and that job
 # only runs when you ask: the tray, or 'preserver personal' / 'public'. "H:MM:SS" is an interval
-# since the last run, "HH:MM" a daily local time. A time missed while the machine was off runs
-# once when the daemon starts. "personal" is the GitHub backup; "local" the folders above.
+# since the last run, "HH:MM" a daily local time, "sun 12:30" once a week on that day (mon tue
+# wed thu fri sat sun) at that local time. A time missed while the machine was off runs once when
+# the daemon starts. "personal" is the GitHub backup; "local" the folders above. Versions of
+# preserver from before the weekday form refuse a file that uses it.
 # [schedule]
-# personal = "24:00:00"
+# personal = "sun 12:30"
 # local = "01:30"
 # public = "03:00"
 
 # The daemon also reads a quarter of the archive back each week and compares it with its
-# checksums, without being asked. "every" takes the same two forms as above, or "off". This
+# checksums, without being asked. "every" takes the same forms as above, or "off". This
 # table stands by itself: older versions of preserver refuse a key they do not know in [schedule].
 # [verify]
 # every = "168:00:00"

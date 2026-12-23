@@ -300,6 +300,7 @@ pub(crate) fn snapshot(
         today: now.date(),
         tz: now.time_zone().clone(),
         transport: cfg.as_ref().map(|c| c.transport),
+        github_schedule: cfg.as_ref().and_then(|c| c.schedule.personal),
         has_local: cfg.as_ref().is_some_and(|c| !c.local.is_empty()),
         rules: rules::load(&paths.copy_rules)
             .unwrap_or_default()

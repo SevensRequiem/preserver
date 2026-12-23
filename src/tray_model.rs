@@ -2,13 +2,21 @@
 
 use crate::config::Transport;
 use crate::queue::{self, BlockReason, JobKind, JobState, Lane};
+use crate::schedule::Schedule;
 use crate::scrub::{Covered, Overview};
 use crate::status::Status;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use std::time::Duration;
 
-const REMIND_DAYS: i32 = 4;
+/// After how many days without a good GitHub backup the tray reminds. On a schedule that is
+/// slower than daily, only once two turns in a row brought none: a missed touch is asked for
+/// again at the next one, and until then a reminder every day would be asking early.
+fn remind_days(s: Option<Schedule>) -> i32 {
+    s.map_or(4, |s| {
+        s.period_days().saturating_mul(2).saturating_add(1).max(4)
+    })
+}
 
 /// One job's status file, and whether its lock is held right now.
 #[derive(Debug, Default)]
@@ -46,6 +54,8 @@ pub(crate) struct Inputs {
     pub tz: TimeZone,
     /// `None` when config.toml does not load: the tray still shows the status.
     pub transport: Option<Transport>,
+    /// `[schedule] personal`, when the daemon backs up GitHub by itself.
+    pub github_schedule: Option<Schedule>,
     /// Saved copy rules as (id, target name).
     pub rules: Vec<(String, String)>,
     /// config.toml lists `[[local]]` folders.
@@ -119,11 +129,13 @@ pub(crate) struct Model {
     pub state: State,
     pub tooltip: String,
     pub last_label: String,
+    /// When the GitHub backup runs by itself; absent when it does not.
+    pub schedule_label: Option<String>,
     /// Absent until the public sync has run once.
     pub public_label: Option<String>,
     /// Absent while config.toml does not load.
     pub check_label: Option<String>,
-    /// The last good GitHub backup is 4 or more days old, or there is none.
+    /// The last good GitHub backup is `remind_days` or more days old, or there is none.
     pub overdue: bool,
     pub transport: Option<Transport>,
     pub daemon_label: String,
@@ -576,7 +588,7 @@ pub(crate) fn model(i: &Inputs) -> Model {
         }
         _ => "Last backup: never".to_string(),
     };
-    let overdue = days.is_none_or(|d| d >= REMIND_DAYS);
+    let overdue = days.is_none_or(|d| d >= remind_days(i.github_schedule));
 
     let (github, local) = (&i.github.status.error, &i.local.status.error);
     let failure = if !github.is_empty() {
@@ -617,6 +629,7 @@ pub(crate) fn model(i: &Inputs) -> Model {
         state,
         tooltip,
         last_label,
+        schedule_label: i.github_schedule.map(|s| format!("GitHub backup: {s}")),
         public_label: public_label(&i.public, &i.tz),
         check_label: check_label(i),
         overdue,
@@ -674,9 +687,29 @@ mod tests {
             today: date(2026, 11, 13),
             tz: TimeZone::UTC,
             transport: Some(Transport::Ssh),
+            github_schedule: None,
             rules: Vec::new(),
             has_local: false,
         }
+    }
+
+    #[test]
+    fn a_weekly_backup_is_named_and_not_overdue_after_one_missed_turn() {
+        for (schedule, label, last, overdue) in [
+            ("sun 12:30", "Sundays at 12:30", "2026-10-30", false),
+            ("sun 12:30", "Sundays at 12:30", "2026-10-29", true),
+            ("168:00:00", "every 168:00:00", "2026-10-30", false),
+            ("12:30", "daily at 12:30", "2026-11-10", false),
+            ("12:30", "daily at 12:30", "2026-11-09", true),
+            ("1:00:00", "every 1:00:00", "2026-11-09", true),
+        ] {
+            let mut i = inputs(ok_at(&format!("{last}T12:31:00Z")));
+            i.github_schedule = Some(schedule.parse().unwrap());
+            let m = model(&i);
+            assert_eq!(m.schedule_label, Some(format!("GitHub backup: {label}")));
+            assert_eq!(m.reminder_due(), overdue, "{schedule} {last}");
+        }
+        assert_eq!(model(&inputs(Job::default())).schedule_label, None);
     }
 
     #[test]
