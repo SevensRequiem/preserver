@@ -4,9 +4,13 @@
 //!
 //! The seed can never be read back from GitHub, so files beside the backup say how far it got:
 //! - `release-key.pending.pub`: the public key of the seed in `release-key.age`, written before
-//!   that seed is sent. It is sent only while the environment holds no secret, so a secret found
-//!   there beside this file is that seed, and none found means it went nowhere and may be dropped.
+//!   that seed is sent. It is sent only while the environment holds no secret, so none found means
+//!   it went nowhere and may be dropped.
 //! - `release-key.pub`: GitHub confirmed the secret. From here the seed is never replaced.
+//!
+//! A secret found beside either may still be another machine's, set since. So the SHA-256 of the
+//! public key goes into a variable of the environment before its seed is sent, and only a secret
+//! whose variable names the key here is taken for it.
 //!
 //! Only after that rename does the public key go into `keys/release/`.
 
@@ -28,6 +32,8 @@ use zeroize::Zeroizing;
 
 /// The GitHub Actions secret release.yml signs with.
 const SECRET: &str = "PRESERVER_RELEASE_KEY";
+/// The variable beside it that says which key it is: the SHA-256 of the public key, in hex.
+const PUB_SUM: &str = "PRESERVER_RELEASE_KEY_PUB_SHA256";
 const ENVIRONMENT: &str = "release";
 /// The tags release.yml runs on, as a deployment policy.
 const TAGS: &str = "v*";
@@ -55,6 +61,7 @@ pub fn setup_release_key(keys_dir: &Path, seed: &[u8; 32]) -> Result<String> {
     let gh = Gh {
         exe: Path::new("gh"),
         repo: &repo,
+        say: &|text| println!("{text}"),
     };
     setup(keys_dir, &paths.cfg, &gh, seed, &mut ask)?;
     Ok(repo)
@@ -117,9 +124,10 @@ fn setup(
         let env = gh.environment()?;
         let policies = gh.policies(env.as_ref())?;
         let held = env.is_some() && gh.has_secret()?;
-        Ok((me, env, policies, held))
+        let sum = if held { gh.public_sum()? } else { None };
+        Ok((me, env, policies, held, sum))
     };
-    let ((me, private), env, policies, held) = look().context("nothing was changed")?;
+    let ((me, private), env, policies, held, sum) = look().context("nothing was changed")?;
     let others = open_to(&policies);
     if !others.is_empty() {
         bail!(
@@ -129,22 +137,34 @@ fn setup(
             gh.repo
         );
     }
-    let step = next(&local, held, gh.repo).context("nothing was changed")?;
-    let missing = unprotected(env.as_ref(), &policies, &me);
+    let step = next(&local, held, sum.as_deref(), gh.repo).context("nothing was changed")?;
+    let mut missing = unprotected(env.as_ref(), &policies, &me);
+    if env.as_ref().and_then(|e| e.can_admins_bypass) == Some(true) {
+        missing.push("administrators can bypass the approval".into());
+    }
     let plan = plan(gh, &me, private, env.as_ref(), &missing, &step, &local);
     let plan = format!("{plan}\n- write {} and its .sha256", pub_file.display());
     if !ask(&plan)? {
         bail!("not confirmed: nothing was changed");
     }
 
-    protect(gh, &me, env.as_ref(), &policies).with_context(|| {
+    let bypass = protect(gh, &me, env.as_ref(), &policies).with_context(|| {
         format!(
             "the environment {ENVIRONMENT:?} of {} may be half set up; no key was made or sent in this run. Run it again",
             gh.repo
         )
     })?;
+    heed_bypass(gh, bypass, &step, ask)?;
     let public = match step {
-        Step::Finish(public) => public,
+        Step::Finish(public) => {
+            if gh.public_sum()?.as_deref() != Some(&*sum_of(&public)) {
+                bail!(
+                    "{PUB_SUM} in {} changed meanwhile: no public key was written. Run this again",
+                    gh.repo
+                );
+            }
+            public
+        }
         Step::New { drop } => {
             // The answer may have taken a while.
             let held = gh.has_secret();
@@ -166,7 +186,7 @@ fn setup(
             platform::sync_dir(cfg)?;
         }
         // The pin first: a public key in place means both are.
-        let pin = format!("{}\n", hex(&Sha256::digest(&public)));
+        let pin = format!("{}\n", sum_of(&public));
         replace(&keys_dir.join(format!("{PUB_FILE}.sha256")), pin.as_bytes())?;
         replace(&pub_file, &public)
     };
@@ -177,6 +197,42 @@ fn setup(
             pub_file.display()
         )
     })
+}
+
+/// Tells the person when GitHub does not say that administrators cannot bypass the approval, and
+/// asks before a key goes there although they can.
+fn heed_bypass(
+    gh: &Gh,
+    bypass: Option<bool>,
+    step: &Step,
+    ask: &mut dyn FnMut(&str) -> Result<bool>,
+) -> Result<()> {
+    let what = match bypass {
+        Some(false) => return Ok(()),
+        Some(true) => format!(
+            "GitHub says administrators can still bypass the approval of the environment {ENVIRONMENT:?}, though it was told no: an administrator's token could run a job there, and read the release key, without asking you."
+        ),
+        None => format!(
+            "GitHub did not report whether administrators can bypass the approval of the environment {ENVIRONMENT:?}."
+        ),
+    };
+    let note = format!(
+        "{what} The switch is \"Allow administrators to bypass configured protection rules\", at https://github.com/{}/settings/environments, under {ENVIRONMENT:?}: it must be off.",
+        gh.repo
+    );
+    // Finishing sends nothing.
+    if bypass.is_none() || matches!(step, Step::Finish(_)) {
+        (gh.say)(&note);
+        return Ok(());
+    }
+    if !ask(&format!(
+        "{note}\nThe release key was not made yet. Send it there even so?"
+    ))? {
+        bail!(
+            "not confirmed: no key was made or sent. The environment is set up but for that switch: turn it off and run this again"
+        );
+    }
+    Ok(())
 }
 
 fn exists(file: &Path) -> bool {
@@ -194,8 +250,13 @@ fn replace(file: &Path, data: &[u8]) -> Result<()> {
     std::fs::rename(&tmp, file).with_context(|| file.display().to_string())
 }
 
-/// What there is to do, given whether the environment holds the secret.
-fn next(local: &Local, held: bool, repo: &str) -> Result<Step> {
+fn sum_of(public: &[u8]) -> String {
+    hex(&Sha256::digest(public))
+}
+
+/// What there is to do, given whether the environment holds the secret and what the variable
+/// beside it says.
+fn next(local: &Local, held: bool, sum: Option<&str>, repo: &str) -> Result<Step> {
     let (sent, pending) = (exists(&local.sent), exists(&local.pending));
     if !held {
         if sent {
@@ -209,7 +270,7 @@ fn next(local: &Local, held: bool, repo: &str) -> Result<Step> {
     }
     if !sent && !pending {
         bail!(
-            "the environment {ENVIRONMENT:?} of {repo} already holds {SECRET}, but there is no public key for it here, in {} or {}. It was not touched: another machine or checkout may have its public key. If that key is lost and nothing was released with it, delete it ('gh secret delete {SECRET} --env {ENVIRONMENT} --repo {repo}') and run this again",
+            "the environment {ENVIRONMENT:?} of {repo} already holds {SECRET}, but there is no public key for it here, in {} or {}. It was not touched: another machine or checkout may have its public key. If that key is lost and nothing was released with it, delete it ('gh secret delete {SECRET} --env {ENVIRONMENT} --repo github.com/{repo}') and run this again",
             PUB_FILE,
             local.sent.display()
         );
@@ -225,7 +286,20 @@ fn next(local: &Local, held: bool, repo: &str) -> Result<Step> {
     if public.len() != PUB_LEN {
         bail!("{} is not an ML-DSA-65 public key", file.display());
     }
-    Ok(Step::Finish(public))
+    let ours = sum_of(&public);
+    match sum {
+        Some(s) if s == ours => Ok(Step::Finish(public)),
+        Some(s) => bail!(
+            "the environment {ENVIRONMENT:?} of {repo} holds {SECRET}, and its variable {PUB_SUM} says it is the key whose public key has the SHA-256 {s}. The key here, {}, has {ours}: another machine or checkout set the one in use since. Finish the setup there. Once that public key is committed, {} and {} are of no use",
+            file.display(),
+            file.display(),
+            local.backup.display()
+        ),
+        None => bail!(
+            "the environment {ENVIRONMENT:?} of {repo} holds {SECRET}, but not the variable {PUB_SUM}, which is set before the key is sent: nothing says the secret is the key here, {} (SHA-256 {ours}), and not one another machine set. If you know it is, run 'gh variable set {PUB_SUM} --env {ENVIRONMENT} --repo github.com/{repo} --body {ours}' and then this again. If no release was signed with the secret, deleting it ('gh secret delete {SECRET} --env {ENVIRONMENT} --repo github.com/{repo}') starts over",
+            file.display()
+        ),
+    }
 }
 
 fn plan(
@@ -247,13 +321,13 @@ fn plan(
     }
     out.push(match env {
         None => format!(
-            "- create the environment {ENVIRONMENT:?}: only tags matching {TAGS} can use it, and {me} must approve each use"
+            "- create the environment {ENVIRONMENT:?}: only tags matching {TAGS} can use it, {me} must approve each use, and administrators cannot bypass that"
         ),
         Some(_) if missing.is_empty() => {
             format!("- leave the environment {ENVIRONMENT:?} as it is: it is protected as it must be")
         }
         Some(_) => format!(
-            "- change the environment {ENVIRONMENT:?} so that only tags matching {TAGS} can use it and {me}, nobody else, must approve each use. Now {}",
+            "- change the environment {ENVIRONMENT:?} so that only tags matching {TAGS} can use it, {me}, nobody else, must approve each use, and administrators cannot bypass that. Now {}",
             missing.join("; ")
         ),
     });
@@ -270,21 +344,24 @@ fn plan(
                 local.backup.display()
             ));
             out.push(format!(
-                "- store it as the secret {SECRET} in that environment"
+                "- store its public key's SHA-256 as the variable {PUB_SUM} in that environment, then the key as the secret {SECRET}"
             ));
         }
         Step::Finish(_) => out.push(format!(
-            "- finish an earlier run: its key is in that environment already and backed up in {}, so no new one is made",
+            "- finish an earlier run: its key is in that environment already, as the variable {PUB_SUM} there says, and backed up in {}, so no new one is made",
             local.backup.display()
         )),
     }
     out.join("\n")
 }
 
-/// Makes the environment what `unprotected` asks for, and proves it by reading it back.
-fn protect(gh: &Gh, me: &User, env: Option<&Env>, policies: &[Policy]) -> Result<()> {
-    if unprotected(env, policies, me).is_empty() {
-        return Ok(());
+/// Makes the environment what `unprotected` asks for, and proves it by reading it back. Returns
+/// whether administrators can bypass it, as GitHub says in the end: not every answer has that, and
+/// a plan or policy may not allow turning it off.
+fn protect(gh: &Gh, me: &User, env: Option<&Env>, policies: &[Policy]) -> Result<Option<bool>> {
+    let bypass = env.and_then(|e| e.can_admins_bypass);
+    if unprotected(env, policies, me).is_empty() && bypass != Some(true) {
+        return Ok(bypass);
     }
     // PUT replaces the settings as a whole, so a wait someone set goes along.
     let wait = env
@@ -298,6 +375,7 @@ fn protect(gh: &Gh, me: &User, env: Option<&Env>, policies: &[Policy]) -> Result
         Some(&serde_json::json!({
             "wait_timer": wait,
             "prevent_self_review": false,
+            "can_admins_bypass": false,
             "reviewers": [{ "type": "User", "id": me.id }],
             "deployment_branch_policy": {
                 "protected_branches": false,
@@ -322,7 +400,7 @@ fn protect(gh: &Gh, me: &User, env: Option<&Env>, policies: &[Policy]) -> Result
             missing.join("; ")
         );
     }
-    Ok(())
+    Ok(now.and_then(|e| e.can_admins_bypass))
 }
 
 /// The policies that let in anything but the release tags.
@@ -404,18 +482,48 @@ fn hand_over(
         });
     }
 
+    // The variable first: a secret whose variable names another key, or none, is nobody's to
+    // finish, and a variable without a secret says nothing.
+    let sum = sum_of(&public);
+    let name = || -> Result<()> {
+        gh_variable_set(gh.exe, gh.repo, &sum)?;
+        // Right before the key goes: another machine may be at the same setup.
+        if gh.has_secret()? {
+            bail!("someone set {SECRET} meanwhile: it was not touched");
+        }
+        if gh.public_sum()?.as_ref() != Some(&sum) {
+            bail!("{PUB_SUM} does not read back as set");
+        }
+        Ok(())
+    };
+    if let Err(e) = name() {
+        local.discard()?;
+        return Err(e.context("the key was not sent and was thrown away: run this again"));
+    }
+
     let sent = gh_secret_set(gh.exe, gh.repo, secret.as_bytes());
-    match (sent, gh.has_secret()) {
-        (Ok(()), Ok(true)) => Ok(public),
-        (Err(e), Ok(true)) => {
-            println!("{e:#}, but GitHub has the secret, so this goes on");
+    let found = gh.has_secret().and_then(|held| {
+        let ours = !held || gh.public_sum()?.as_ref() == Some(&sum);
+        Ok((held, ours))
+    });
+    match (sent, found) {
+        (_, Ok((true, false))) => bail!(
+            "another machine set {PUB_SUM} in {} while this ran, so whose key the secret {SECRET} is now is not known. Nothing was written to keys/release. Delete the secret ('gh secret delete {SECRET} --env {ENVIRONMENT} --repo github.com/{}') and run this again, on one machine",
+            gh.repo,
+            gh.repo
+        ),
+        (Ok(()), Ok((true, true))) => Ok(public),
+        (Err(e), Ok((true, true))) => {
+            (gh.say)(&format!(
+                "{e:#}, but GitHub has the secret, so this goes on"
+            ));
             Ok(public)
         }
-        (Err(e), Ok(false)) => {
+        (Err(e), Ok((false, _))) => {
             local.discard()?;
             bail!("{e:#}. The key did not reach GitHub and was thrown away: run this again")
         }
-        (Ok(()), Ok(false)) => bail!(
+        (Ok(()), Ok((false, _))) => bail!(
             "gh stored {SECRET}, but GitHub does not list it. {} keeps the key: run this again in a few minutes, it finds out whether the key arrived",
             local.backup.display()
         ),
@@ -501,6 +609,7 @@ struct Env {
     #[serde(default)]
     protection_rules: Vec<Rule>,
     deployment_branch_policy: Option<BranchPolicy>,
+    can_admins_bypass: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -559,6 +668,18 @@ struct Secret {
     name: String,
 }
 
+#[derive(Deserialize)]
+struct Variables {
+    total_count: usize,
+    variables: Vec<Variable>,
+}
+
+#[derive(Deserialize)]
+struct Variable {
+    name: String,
+    value: String,
+}
+
 impl Env {
     fn custom_policies(&self) -> bool {
         self.deployment_branch_policy
@@ -571,6 +692,8 @@ impl Env {
 struct Gh<'a> {
     exe: &'a Path,
     repo: &'a str,
+    /// Tells the person something that asks for no answer.
+    say: &'a dyn Fn(&str),
 }
 
 impl Gh<'_> {
@@ -631,6 +754,18 @@ impl Gh<'_> {
         Ok(held)
     }
 
+    /// What the variable says of the key in the secret. GitHub lists at most 30 a page.
+    fn public_sum(&self) -> Result<Option<String>> {
+        let all: Variables =
+            self.get(&format!("environments/{ENVIRONMENT}/variables?per_page=30"))?;
+        let n = all.variables.len();
+        let found = all.variables.into_iter().find(|v| v.name == PUB_SUM);
+        if found.is_none() && all.total_count > n {
+            bail!("the environment {ENVIRONMENT:?} has more variables than GitHub listed");
+        }
+        Ok(found.map(|v| v.value))
+    }
+
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
         self.get_at(&format!("repos/{}/{path}", self.repo))
     }
@@ -678,9 +813,31 @@ fn gh_secret_set(gh: &Path, repo: &str, secret: &[u8]) -> Result<()> {
             "--env",
             ENVIRONMENT,
             "--repo",
-            repo,
+            // With the host, or gh may take its default one.
+            &format!("github.com/{repo}"),
         ],
         Some(secret),
+    )
+    .map(|_| ())
+}
+
+/// `sum` is no secret. gh creates the variable or gives it a new value.
+fn gh_variable_set(gh: &Path, repo: &str, sum: &str) -> Result<()> {
+    run(
+        gh,
+        &format!("gh variable set {PUB_SUM}"),
+        &[
+            "variable",
+            "set",
+            PUB_SUM,
+            "--env",
+            ENVIRONMENT,
+            "--repo",
+            &format!("github.com/{repo}"),
+            "--body",
+            sum,
+        ],
+        None,
     )
     .map(|_| ())
 }
@@ -732,6 +889,7 @@ mod tests {
         let gh = Gh {
             exe: Path::new("/nonexistent/gh"),
             repo: "o/r",
+            say: &|_| {},
         };
         let e = setup(tmp.path(), tmp.path(), &gh, &[7; 32], &mut |_| Ok(true));
         assert!(format!("{:#}", e.unwrap_err()).contains("preserver init"));
@@ -767,8 +925,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         /// Plays GitHub's side of one repository, `o/r`, from files next to it: `env` is the
-        /// environment, `made` what a PUT makes of it, `policies`, and `secret`. `calls` lists
-        /// what it was asked. It fails at call number `fail`, or with `late` after doing it.
+        /// environment, `made` what a PUT makes of it, `policies`, `variable`, and `secret`. `calls`
+        /// lists what it was asked. It fails at call number `fail`, or with `late` after doing it.
+        /// Another machine sets the variable to `rival` right after `rival-at`.
         const GH: &str = r#"#!/bin/sh
 d=${0%/*}
 for last; do :; done
@@ -797,9 +956,13 @@ case $call in
 	echo '{"total_count":1,"branch_policies":[{"id":1,"name":"v*","type":"tag"}]}' >"$d/policies" ;;
 "GET $e/release/secrets?per_page=100")
 	if [ -f "$d/secret" ]; then echo '{"total_count":1,"secrets":[{"name":"PRESERVER_RELEASE_KEY"}]}'; else none secrets; fi ;;
+"GET $e/release/variables?per_page=30")
+	if [ -f "$d/variable" ]; then printf '{"total_count":1,"variables":[{"name":"PRESERVER_RELEASE_KEY_PUB_SHA256","value":"%s"}]}' "$(cat "$d/variable")"; else none variables; fi ;;
+"variable set") printf %s "$last" >"$d/variable" ;;
 "secret set") cat >"$d/secret" ;;
 *) echo "fake gh: $call" >&2; exit 2 ;;
 esac
+[ "$call" != "$(cat "$d/rival-at" 2>/dev/null)" ] || cp "$d/rival" "$d/variable"
 exit $fail
 "#;
 
@@ -808,7 +971,7 @@ exit $fail
 
         fn env_json(reviewers: &str, wait: u64, policy: &str) -> String {
             format!(
-                r#"{{"id":1,"name":"release","protection_rules":[
+                r#"{{"id":1,"name":"release","can_admins_bypass":false,"protection_rules":[
                 {{"id":2,"type":"wait_timer","wait_timer":{wait}}},
                 {{"id":3,"type":"required_reviewers","prevent_self_review":false,"reviewers":[{reviewers}]}},
                 {{"id":4,"type":"branch_policy"}}],"deployment_branch_policy":{policy}}}"#
@@ -818,22 +981,24 @@ exit $fail
         struct World {
             tmp: TempDir,
             id: age::x25519::Identity,
+            said: std::cell::RefCell<String>,
         }
 
         impl World {
             fn new() -> Self {
                 let tmp = TempDir::new();
                 let id = age::x25519::Identity::generate();
-                let w = Self { tmp, id };
-                for d in ["gh", "cfg/personal", "keys"] {
-                    std::fs::create_dir_all(w.at(d)).unwrap();
+                let said = std::cell::RefCell::default();
+                let w = Self { tmp, id, said };
+                std::fs::create_dir(w.at("gh")).unwrap();
+                // Two machines of one person.
+                for m in ["", "b/"] {
+                    std::fs::create_dir_all(w.at(m).join("cfg/personal")).unwrap();
+                    std::fs::create_dir_all(w.at(m).join("keys")).unwrap();
+                    let recipient = w.at(m).join("cfg/personal/recipient.txt");
+                    std::fs::write(recipient, w.id.to_public().to_string()).unwrap();
+                    std::fs::write(w.at(m).join("keys").join(PUB_FILE), b"").unwrap();
                 }
-                std::fs::write(
-                    w.at("cfg/personal/recipient.txt"),
-                    w.id.to_public().to_string(),
-                )
-                .unwrap();
-                std::fs::write(w.at("keys").join(PUB_FILE), b"").unwrap();
                 w.put("user", r#"{"login":"me","id":42}"#);
                 let repo = r#"{"full_name":"O/r","private":false,"permissions":{"admin":true}}"#;
                 w.put("repo", repo);
@@ -861,12 +1026,25 @@ exit $fail
             }
 
             fn run_asked(&self, seed: u8, ask: &mut dyn FnMut(&str) -> Result<bool>) -> Result<()> {
+                self.run_on("", seed, ask)
+            }
+
+            /// On the machine whose files are under `m`.
+            fn run_on(
+                &self,
+                m: &str,
+                seed: u8,
+                ask: &mut dyn FnMut(&str) -> Result<bool>,
+            ) -> Result<()> {
                 let _ = std::fs::remove_file(self.at("gh/calls"));
+                self.said.borrow_mut().clear();
                 let gh = Gh {
                     exe: &self.at("gh/gh"),
                     repo: "o/r",
+                    say: &|text| self.said.borrow_mut().push_str(text),
                 };
-                setup(&self.at("keys"), &self.at("cfg"), &gh, &[seed; 32], ask)
+                let (keys, cfg) = (self.at(m).join("keys"), self.at(m).join("cfg"));
+                setup(&keys, &cfg, &gh, &[seed; 32], ask)
             }
 
             fn run(&self, seed: u8) -> Result<()> {
@@ -895,6 +1073,7 @@ exit $fail
                     std::fs::read_to_string(self.at("keys").join(format!("{PUB_FILE}.sha256")));
                 let sum = hex(&Sha256::digest(public.as_slice()));
                 assert_eq!(pin.unwrap(), format!("{sum}\n"), "{ctx}");
+                assert_eq!(self.got("variable"), sum, "{ctx}");
                 let sealed = std::fs::read(self.at("cfg/release-key.age")).unwrap();
                 let ids: crypt::Identities = vec![Box::new(self.id.clone())];
                 let mut text = String::new();
@@ -918,7 +1097,7 @@ exit $fail
             assert_eq!(w.got("secret"), s);
             assert_eq!(
                 w.got("args"),
-                "secret\nset\nPRESERVER_RELEASE_KEY\n--env\nrelease\n--repo\no/r\n"
+                "secret\nset\nPRESERVER_RELEASE_KEY\n--env\nrelease\n--repo\ngithub.com/o/r\n"
             );
             assert!(!w.got("environ").contains(&s));
         }
@@ -939,11 +1118,15 @@ exit $fail
                 plan.contains("create the environment \"release\""),
                 "{plan}"
             );
+            assert!(plan.contains("administrators cannot bypass"), "{plan}");
+            assert!(plan.contains(PUB_SUM), "{plan}");
+            assert_eq!(*w.said.borrow(), "");
 
             let put: serde_json::Value = serde_json::from_str(&w.got("put")).unwrap();
             let want = serde_json::json!({
                 "wait_timer": 0,
                 "prevent_self_review": false,
+                "can_admins_bypass": false,
                 "reviewers": [{ "type": "User", "id": 42 }],
                 "deployment_branch_policy": {
                     "protected_branches": false,
@@ -1033,6 +1216,177 @@ exit $fail
                     }
                     w.assert_done(&ctx);
                 }
+            }
+        }
+
+        /// Whichever call fails on one machine, the setup is run on another next and then again on
+        /// the first: only the machine whose seed is on GitHub ever has a public key.
+        #[test]
+        fn a_failed_run_and_another_machine_never_mix_their_keys() {
+            let w = World::new();
+            w.run(1).unwrap();
+            let calls = w.got("calls").lines().count();
+            let mut refused = 0;
+            for late in [false, true] {
+                for i in 1..=calls {
+                    let ctx = format!("call {i}, late {late}");
+                    let w = World::new();
+                    w.put("fail", &i.to_string());
+                    if late {
+                        w.put("late", "");
+                    }
+                    let first = w.run(1);
+                    w.put("fail", "0");
+                    let second = w.run_on("b/", 2, &mut |_| Ok(true));
+                    assert!(!(first.is_ok() && second.is_ok()), "{ctx}: two keys");
+                    let third = w.run(3);
+                    let public = mldsa::signing_key(&w.got("secret"))
+                        .unwrap()
+                        .verifying_key()
+                        .encode();
+                    let there = std::fs::read(w.at("b/keys").join(PUB_FILE)).unwrap();
+                    assert_eq!(second.is_ok(), there == public.as_slice(), "{ctx}");
+                    assert!(second.is_ok() || there.is_empty(), "{ctx}");
+                    if second.is_ok() {
+                        let e = format!("{:#}", third.unwrap_err());
+                        assert!(e.contains("nothing was changed"), "{ctx}: {e}");
+                        assert!(w.key().is_empty() && w.only_read(), "{ctx}");
+                        refused += 1;
+                    } else {
+                        w.assert_done(&ctx);
+                    }
+                }
+            }
+            assert!(refused > calls, "{refused}");
+        }
+
+        /// The leftover of a run whose seed never arrived is no proof of a secret set since.
+        #[test]
+        fn only_a_secret_whose_variable_names_the_key_here_is_finished() {
+            let w = World::new();
+            w.run(1).unwrap();
+            let (key, sum) = (w.key(), w.got("variable"));
+            let back_to_pending = || {
+                std::fs::write(w.at("keys").join(PUB_FILE), b"").unwrap();
+                let _ = std::fs::remove_file(w.at("cfg/release-key.pub"));
+                std::fs::write(w.at("cfg/release-key.pending.pub"), &key).unwrap();
+            };
+            let other = "ab".repeat(32);
+            for (variable, says) in [(Some(&other), &*other), (None, "but not the variable")] {
+                back_to_pending();
+                match variable {
+                    Some(v) => w.put("variable", v),
+                    None => std::fs::remove_file(w.at("gh/variable")).unwrap(),
+                }
+                let e = format!("{:#}", w.run(2).unwrap_err());
+                assert!(e.contains("nothing was changed") && e.contains(says), "{e}");
+                assert!(e.contains(&sum), "{e}");
+                assert!(w.only_read() && w.key().is_empty());
+                assert!(w.at("cfg/release-key.pending.pub").exists());
+                assert!(w.at("cfg/release-key.age").exists());
+            }
+            w.put("variable", &sum);
+            w.run(2).unwrap();
+            w.assert_done("the variable names it");
+
+            // It changes while the question stands.
+            back_to_pending();
+            let e = w.run_asked(2, &mut |_| {
+                w.put("variable", &other);
+                Ok(true)
+            });
+            assert!(e.unwrap_err().to_string().contains("changed meanwhile"));
+            assert_eq!(w.key(), b"");
+        }
+
+        #[test]
+        fn another_machine_at_the_same_time_stops_it() {
+            let other = "ab".repeat(32);
+            // Before the key is sent.
+            let w = World::new();
+            w.put("rival", &other);
+            w.put("rival-at", "variable set");
+            let e = format!("{:#}", w.run(1).unwrap_err());
+            assert!(e.contains("does not read back as set"), "{e}");
+            assert!(w.got("secret").is_empty() && w.key().is_empty());
+            assert!(!w.at("cfg/release-key.age").exists());
+            // After: whose secret it is now, nobody can say.
+            let w = World::new();
+            w.put("rival", &other);
+            w.put("rival-at", "secret set");
+            let e = format!("{:#}", w.run(1).unwrap_err());
+            assert!(e.contains("another machine set"), "{e}");
+            assert!(w.key().is_empty() && w.at("cfg/release-key.age").exists());
+            assert!(w.run(2).is_err() && w.key().is_empty());
+        }
+
+        #[test]
+        fn administrators_who_can_bypass_the_approval() {
+            let with = |v: &str| {
+                let env = env_json(ME, 0, CUSTOM);
+                let field = r#""can_admins_bypass":false,"#;
+                assert!(env.contains(field));
+                env.replace(field, v)
+            };
+            let open = with(r#""can_admins_bypass":true,"#);
+            let one = r#"{"total_count":1,"branch_policies":[{"name":"v*","type":"tag"}]}"#;
+
+            // Protected but for that: it is tightened.
+            let w = World::new();
+            w.put("env", &open);
+            w.put("policies", one);
+            let mut plan = String::new();
+            w.run_asked(1, &mut |p| {
+                plan = p.to_string();
+                Ok(true)
+            })
+            .unwrap();
+            assert!(plan.contains("administrators can bypass"), "{plan}");
+            assert!(w.got("put").contains(r#""can_admins_bypass":false"#));
+            assert_eq!(*w.said.borrow(), "");
+            w.assert_done("tightened");
+
+            // GitHub keeps it on: the key goes only after a second yes.
+            for yes in [false, true] {
+                let w = World::new();
+                w.put("made", &open);
+                let mut asked = Vec::new();
+                let r = w.run_asked(1, &mut |p| {
+                    assert!(w.got("secret").is_empty() && w.got("variable").is_empty());
+                    assert!(!w.at("cfg/release-key.age").exists());
+                    asked.push(p.to_string());
+                    Ok(asked.len() == 1 || yes)
+                });
+                assert_eq!(asked.len(), 2);
+                assert!(asked[1].contains("can still bypass"), "{}", asked[1]);
+                assert!(asked[1].contains("o/r/settings/environments"));
+                if yes {
+                    r.unwrap();
+                    w.assert_done("bypass accepted");
+                    // Nothing is sent when a run is only finished, so it is told, not asked.
+                    std::fs::write(w.at("keys").join(PUB_FILE), b"").unwrap();
+                    w.run(2).unwrap();
+                    assert!(w.said.borrow().contains("can still bypass"));
+                } else {
+                    let e = r.unwrap_err().to_string();
+                    assert!(e.contains("no key was made or sent"), "{e}");
+                    assert!(w.got("secret").is_empty() && w.key().is_empty());
+                }
+            }
+
+            // GitHub does not say: neither a failure nor passed over.
+            for there in [false, true] {
+                let w = World::new();
+                w.put("made", &with(""));
+                if there {
+                    w.put("env", &with(""));
+                    w.put("policies", one);
+                }
+                w.run(1).unwrap();
+                w.assert_done("not reported");
+                let said = w.said.borrow();
+                assert!(said.contains("did not report"), "{said}");
+                assert!(said.contains("o/r/settings/environments"), "{said}");
             }
         }
 
