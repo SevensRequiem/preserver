@@ -689,7 +689,14 @@ fn gh_secret_set(gh: &Path, repo: &str, secret: &[u8]) -> Result<()> {
 fn run(gh: &Path, what: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut cmd = Command::new(gh);
     // GH_HOST and GH_REPO would point it elsewhere, the others change or log its output.
-    for v in ["GH_HOST", "GH_REPO", "GH_DEBUG", "GH_FORCE_TTY", "DEBUG"] {
+    for v in [
+        "GH_HOST",
+        "GH_REPO",
+        "GH_DEBUG",
+        "GH_FORCE_TTY",
+        "DEBUG",
+        "CLICOLOR_FORCE",
+    ] {
         cmd.env_remove(v);
     }
     let mut child = cmd
