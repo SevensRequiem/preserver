@@ -124,9 +124,9 @@ enum Want {
     /// An Alpine package: the `Q1` its index gave, and its length.
     Apk([u8; 20], u64),
     /// Its own checksum, and an index made for it.
-    Pack,
+    Pack(gix::hash::Kind),
     /// Its own checksum.
-    Index,
+    Index(gix::hash::Kind),
     /// Every branch and tag is in the index of a listed pack.
     Tips(Rc<Published>),
     /// What the host recorded when it was written.
@@ -839,7 +839,12 @@ impl<'a> Run<'a> {
                 let mut entries: Vec<Entry> = p
                     .packs
                     .iter()
-                    .flat_map(|n| [(n, "idx", Want::Index), (n, "pack", Want::Pack)])
+                    .flat_map(|n| {
+                        [
+                            (n, "idx", Want::Index(p.hash)),
+                            (n, "pack", Want::Pack(p.hash)),
+                        ]
+                    })
                     .map(|(n, ext, want)| Entry {
                         at: at(unit, "", &pack_rel(n, ext)),
                         want,
@@ -1158,7 +1163,9 @@ impl<'a> Run<'a> {
             rel: pack.rel.replace(".pack", ".idx"),
             ..pack.clone()
         };
-        let read = self.read(&idx, |r, len| check_index(r, len, &BTreeMap::new()))?;
+        let read = self.read(&idx, |r, len| {
+            check_index(r, len, sum.kind(), &BTreeMap::new())
+        })?;
         Ok(read.is_ok_and(|i| i.pack != sum))
     }
 
@@ -1171,7 +1178,7 @@ impl<'a> Run<'a> {
                 rel: pack_rel(name, "idx"),
                 ..at.clone()
             };
-            let Ok(index) = self.read(&idx, |r, len| check_index(r, len, &p.tips))? else {
+            let Ok(index) = self.read(&idx, |r, len| check_index(r, len, p.hash, &p.tips))? else {
                 return Ok(None);
             };
             for id in index.held {
@@ -1294,10 +1301,10 @@ impl<'a> Run<'a> {
                 Ok((!apk_holds(r, q1)?)
                     .then(|| "does not match the checksum its index gave".into()))
             })?,
-            Want::Index => self.read(&e.at, |r, len| {
-                check_index(r, len, &BTreeMap::new()).map(|_| None)
+            Want::Index(kind) => self.read(&e.at, |r, len| {
+                check_index(r, len, *kind, &BTreeMap::new()).map(|_| None)
             })?,
-            Want::Pack => match self.read(&e.at, |r, len| check_pack(r, len))? {
+            Want::Pack(kind) => match self.read(&e.at, |r, len| check_pack(r, len, *kind))? {
                 Ok(sum) => Ok(self
                     .other_index(&e.at, sum)?
                     .then(|| "its index is for another pack".into())),

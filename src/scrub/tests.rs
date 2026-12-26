@@ -1393,8 +1393,13 @@ impl Fx {
 
     /// A mirror of one commit, and the path of its pack.
     fn git_mirror(&self) -> String {
+        self.git_mirror_of("sha1")
+    }
+
+    fn git_mirror_of(&self, format: &str) -> String {
         std::fs::create_dir(self.src()).unwrap();
-        git(&self.src(), &["init", "-q", "-b", "main"]);
+        let format = format!("--object-format={format}");
+        git(&self.src(), &["init", "-q", "-b", "main", &format]);
         self.commit("a", b"one");
         git(&self.src(), &["tag", "v1"]);
         self.mirror();
@@ -1410,8 +1415,17 @@ impl Fx {
 
 #[test]
 fn damage_in_a_git_mirror_is_found() {
+    damage_is_found_in("sha1");
+}
+
+#[test]
+fn damage_in_a_sha256_git_mirror_is_found() {
+    damage_is_found_in("sha256");
+}
+
+fn damage_is_found_in(format: &str) {
     let fx = Fx::new();
-    let pack = fx.git_mirror();
+    let pack = fx.git_mirror_of(format);
     let idx = pack.replace(".pack", ".idx");
     let sum = fx.run();
     assert_eq!((kinds(&sum.bad), sum.files), (vec![], 3));
@@ -1442,12 +1456,13 @@ fn damage_in_a_git_mirror_is_found() {
     let refs = format!("{GIT}/packed-refs");
     let text = std::fs::read_to_string(fx.path(&refs)).unwrap();
     let tip = git(&fx.src(), &["rev-parse", "main"]);
-    std::fs::write(fx.path(&refs), text.replace(&tip, &"5".repeat(40))).unwrap();
+    let other = "5".repeat(tip.len());
+    std::fs::write(fx.path(&refs), text.replace(&tip, &other)).unwrap();
     assert_eq!(fx.found(), one(&refs, Kind::Mismatch));
     std::fs::write(fx.path(&refs), &text).unwrap();
     assert_eq!(fx.found(), []);
     let loose = format!("{GIT}/refs/heads/x/y");
-    fx.put(&loose, format!("{}\n", "5".repeat(40)).as_bytes());
+    fx.put(&loose, format!("{other}\n").as_bytes());
     assert_eq!(fx.found(), one(&refs, Kind::Mismatch));
     std::fs::remove_file(fx.path(&loose)).unwrap();
     assert_eq!(fx.found(), []);

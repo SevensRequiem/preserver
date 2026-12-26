@@ -283,6 +283,18 @@ pub(crate) struct Remote {
 }
 
 impl Remote {
+    /// A second one on the same agent, bucket, counter and flag: gix's HTTP transport reads
+    /// only one handshake.
+    pub(crate) fn again(&self) -> Self {
+        Self::new(
+            self.agent.clone(),
+            self.throttle.clone(),
+            self.got.clone(),
+            self.limit,
+            self.stop.clone(),
+        )
+    }
+
     pub(crate) fn new(
         agent: Agent,
         throttle: Arc<Throttle>,

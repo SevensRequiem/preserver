@@ -572,6 +572,15 @@ mod tests {
 
     #[test]
     fn backs_up_only_changed_repos() {
+        backs_up_and_restores("sha1");
+    }
+
+    #[test]
+    fn backs_up_and_restores_a_sha256_repo() {
+        backs_up_and_restores("sha256");
+    }
+
+    fn backs_up_and_restores(format: &str) {
         let tmp = TempDir::new();
         let p = paths(tmp.path());
         let id = x25519::Identity::generate();
@@ -581,7 +590,8 @@ mod tests {
         let work = tmp.path().join("work");
         let remote = tmp.path().join("remote.git");
         std::fs::create_dir(&work).unwrap();
-        tgit(&work, &["init", "-q", "-b", "main"]);
+        let object_format = format!("--object-format={format}");
+        tgit(&work, &["init", "-q", "-b", "main", &object_format]);
         std::fs::write(work.join("f.txt"), "one").unwrap();
         tgit(&work, &["add", "."]);
         tgit(&work, &["commit", "-q", "-m", "one"]);
@@ -655,6 +665,10 @@ mod tests {
         );
         tgit(&restored, &["fsck", "--strict"]);
         assert_eq!(tgit(&restored, &["tag", "--list"]), "v1");
+        assert_eq!(
+            tgit(&restored, &["rev-parse", "--show-object-format"]),
+            format
+        );
     }
 
     #[test]
@@ -819,28 +833,38 @@ mod tests {
         let p = paths(tmp.path());
         let recipients = [x25519::Identity::generate().to_public()];
         let link = Link::File;
-        let empty = tmp.path().join("empty.git");
-        tgit(
-            tmp.path(),
-            &["init", "-q", "--bare", empty.to_str().unwrap()],
-        );
-        let repos = [Repo {
-            name: "o/empty".into(),
-            url: format!("file://{}", empty.display()),
-        }];
-        assert_eq!(
-            backup_all(
-                &p,
-                &drive(),
-                &link,
-                &recipients,
-                &repos,
-                date(2026, 11, 13),
-                &Hooks::NONE
-            )
-            .unwrap(),
-            0
-        );
-        assert!(!p.gh_dest().join("o/empty").exists());
+        for format in ["sha1", "sha256"] {
+            let empty = tmp.path().join(format!("{format}.git"));
+            let object_format = format!("--object-format={format}");
+            tgit(
+                tmp.path(),
+                &[
+                    "init",
+                    "-q",
+                    "--bare",
+                    &object_format,
+                    empty.to_str().unwrap(),
+                ],
+            );
+            let name = format!("o/{format}");
+            let repos = [Repo {
+                url: format!("file://{}", empty.display()),
+                name: name.clone(),
+            }];
+            // Twice: the second run meets the mirror the first one made.
+            for _ in 0..2 {
+                let wrote = backup_all(
+                    &p,
+                    &drive(),
+                    &link,
+                    &recipients,
+                    &repos,
+                    date(2026, 11, 13),
+                    &Hooks::NONE,
+                );
+                assert_eq!(wrote.unwrap(), 0, "{format}");
+            }
+            assert!(!p.gh_dest().join(&name).exists());
+        }
     }
 }

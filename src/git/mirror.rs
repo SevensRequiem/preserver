@@ -49,9 +49,11 @@ pub(crate) enum Trust {
     Host,
 }
 
-/// The whole config of every mirror: nothing a planted or phase-1 config said survives a run.
+/// The whole config of every mirror, one text per object format: nothing a planted or phase-1
+/// config said survives a run.
 const CONFIG: &str =
     "[core]\n\trepositoryformatversion = 0\n\tbare = true\n\tlogallrefupdates = false\n";
+const CONFIG_SHA256: &str = "[core]\n\trepositoryformatversion = 1\n\tbare = true\n\tlogallrefupdates = false\n[extensions]\n\tobjectformat = sha256\n";
 const STAGED: &[u8] = b"refs/staged/";
 /// The packs that passed the check, one file name per line. It sits on the same drive as the
 /// packs and is trusted as much as they are.
@@ -59,9 +61,6 @@ const CHECKED: &str = "preserver-checked";
 /// The most one object may make gix allocate, on fetch and in the check: an entry's declared
 /// size is otherwise reserved and zero-filled as is. GitHub refuses files over 100 MiB.
 const ALLOC_LIMIT: usize = 1 << 30;
-/// `CONFIG` names no object format, so every mirror is SHA-1, whose ids are `ID` bytes.
-const HASH: gix::hash::Kind = gix::hash::Kind::Sha1;
-const ID: usize = 20;
 
 /// Whether a token may be sent to `url`: https to exactly github.com, by the parser gix connects with.
 pub(crate) fn token_for(url: &str) -> bool {
@@ -74,8 +73,13 @@ pub(crate) fn token_for(url: &str) -> bool {
     })
 }
 
-/// Brings the bare repo at `dir` (created when missing) up to `url`'s branches, tags and HEAD.
-/// A run with nothing new writes nothing. `stop` ends the transfer and keeps what was published.
+/// Brings the bare repo at `dir` (created when missing) up to `url`'s branches, tags and HEAD,
+/// in the object format the remote advertises. A run with nothing new writes nothing. `stop` ends
+/// the transfer and keeps what was published.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the caller's Remote is spent here; each connection is made from it"
+)]
 pub(crate) fn update(
     dir: &Path,
     url: &str,
@@ -97,54 +101,37 @@ pub(crate) fn update(
     if scheme == Scheme::Https && (parsed.user().is_some() || parsed.password().is_some()) {
         bail!("a git URL with credentials is refused");
     }
-    // The deepest directory already there: `neutralise` creates `dir` and those above it when
-    // they are missing, and their entries are flushed at once, since a run that fails before
-    // publishing would leave the next one nothing that says they are new.
-    let existing = dir.ancestors().find(|a| a.is_dir()).map(Path::to_path_buf);
-    neutralise(dir)?;
-    if let Some(top) = existing.filter(|t| t != dir) {
-        let made = ["objects/pack", "objects/info", "refs"].map(|s| dir.join(s));
-        let changed = platform::with_parents(&top, made.iter().map(PathBuf::as_path));
-        platform::sync_paths(&top, &changed).context("sync")?;
-    }
-    sweep(dir)?;
+    // What a `discard` that was killed half way left behind.
     if matches!(checked, Trust::Host) {
-        mark_host_packs(dir)?;
+        remove_tree(&discarded(dir))?;
     }
-    let repo = open(dir)?;
-    // A staged ref whose objects are gone (a pack that failed the check, deleted by hand) would
-    // make the fetch see no change and never bring them back.
-    let mut gone = Vec::new();
-    for r in repo.references()?.all()? {
-        let r = r?;
-        if r.name().as_bstr().starts_with(STAGED)
-            && r.target().try_id().is_some_and(|id| !repo.has_object(id))
-        {
-            gone.push(edit(
-                r.name().as_bstr(),
-                Change::Delete {
-                    expected: PreviousValue::Any,
-                    log: RefLog::AndReference,
-                },
-            )?);
+    // What the mirror holds decides how it is read, so a planted config cannot; an empty one
+    // keeps the format it was last given.
+    let format = match held(dir)? {
+        Some(format) => format,
+        None if std::fs::read(dir.join("config")).is_ok_and(|c| c == CONFIG_SHA256.as_bytes()) => {
+            gix::hash::Kind::Sha256
+        }
+        None => gix::hash::Kind::Sha1,
+    };
+    create(dir, format, checked)?;
+    let run = || {
+        let mut transport = connect(url, &parsed, &via)?;
+        fetch(dir, &parsed, &mut transport, checked, stop, phase)
+    };
+    if let Some(remote) = run()? {
+        adopt(dir, remote, checked)?;
+        if let Some(again) = run()? {
+            bail!("{url}: the remote's object format changed from {remote} to {again} mid-run");
         }
     }
-    if !gone.is_empty() {
-        transact(&repo, gone)?;
-    }
-    let remote = repo
-        .remote_at_without_url_rewrite(parsed.clone())?
-        .with_refspecs(
-            [
-                "+refs/heads/*:refs/staged/heads/*",
-                "+refs/tags/*:refs/staged/tags/*",
-            ],
-            Direction::Fetch,
-        )?
-        .with_fetch_tags(Tags::None);
-    let transport: Box<dyn Transport + Send> = match via {
+    Ok(())
+}
+
+fn connect(url: &str, parsed: &gix::Url, via: &Via<'_>) -> Result<Box<dyn Transport + Send>> {
+    Ok(match *via {
         Via::Ssh { program } => Box::new(ssh::connect(
-            parsed,
+            parsed.clone(),
             Protocol::V2,
             ssh::connect::Options {
                 command: Some(program.into()),
@@ -153,10 +140,10 @@ pub(crate) fn update(
             },
             false,
         )?),
-        Via::Https { http, token } => {
+        Via::Https { ref http, token } => {
             let mut t = gix::protocol::transport::client::blocking_io::http::Transport::new_http(
-                http,
-                parsed,
+                http.again(),
+                parsed.clone(),
                 Protocol::V2,
                 false,
             );
@@ -180,7 +167,50 @@ pub(crate) fn update(
                 false,
             )?,
         ),
-    };
+    })
+}
+
+/// One run against a mirror already made. `Some` is the remote's object format when it is not
+/// the mirror's; nothing has been fetched then.
+fn fetch(
+    dir: &Path,
+    url: &gix::Url,
+    transport: &mut Box<dyn Transport + Send>,
+    checked: Trust,
+    stop: &AtomicBool,
+    phase: &(dyn Fn(&str) + Sync),
+) -> Result<Option<gix::hash::Kind>> {
+    let repo = open(dir)?;
+    // A staged ref whose objects are gone (a pack that failed the check, deleted by hand) would
+    // make the fetch see no change and never bring them back.
+    let mut gone = Vec::new();
+    for r in repo.references()?.all()? {
+        let r = r?;
+        if r.name().as_bstr().starts_with(STAGED)
+            && r.target().try_id().is_some_and(|id| !repo.has_object(id))
+        {
+            gone.push(edit(
+                r.name().as_bstr(),
+                Change::Delete {
+                    expected: PreviousValue::Any,
+                    log: RefLog::AndReference,
+                },
+            )?);
+        }
+    }
+    if !gone.is_empty() {
+        transact(&repo, gone)?;
+    }
+    let remote = repo
+        .remote_at_without_url_rewrite(url.clone())?
+        .with_refspecs(
+            [
+                "+refs/heads/*:refs/staged/heads/*",
+                "+refs/tags/*:refs/staged/tags/*",
+            ],
+            Direction::Fetch,
+        )?
+        .with_fetch_tags(Tags::None);
     // HEAD is listed only when asked for; it has no destination, so nothing writes it but us.
     let head =
         gix::refspec::parse("HEAD".into(), gix::refspec::parse::Operation::Fetch)?.to_owned();
@@ -201,9 +231,14 @@ pub(crate) fn update(
                 ..Default::default()
             },
         )?;
+    let format = prepare.ref_map().object_hash;
+    if format != repo.object_hash() {
+        return Ok(Some(format));
+    }
     if edits(&repo, prepare.ref_map())?.is_empty() {
         // Nothing to publish, but a pack planted since the last run is still checked.
-        return check_packs(dir, checked, repo.object_hash(), &[], stop, phase);
+        check_packs(dir, checked, format, &[], stop, phase)?;
+        return Ok(None);
     }
     phase("fetching");
     let outcome = prepare
@@ -237,7 +272,153 @@ pub(crate) fn update(
     transact(&repo, edits)?;
     let changed = platform::with_parents(dir, changed.iter().map(PathBuf::as_path));
     platform::sync_paths(dir, &changed).context("sync")?;
+    Ok(None)
+}
+
+/// Makes `dir` a mirror of `format`, ready for a run.
+fn create(dir: &Path, format: gix::hash::Kind, checked: Trust) -> Result<()> {
+    // The deepest directory already there: `neutralise` creates `dir` and those above it when
+    // they are missing, and their entries are flushed at once, since a run that fails before
+    // publishing would leave the next one nothing that says they are new.
+    let existing = dir.ancestors().find(|a| a.is_dir()).map(Path::to_path_buf);
+    neutralise(dir, format)?;
+    if let Some(top) = existing.filter(|t| t != dir) {
+        let made = ["objects/pack", "objects/info", "refs"].map(|s| dir.join(s));
+        let changed = platform::with_parents(&top, made.iter().map(PathBuf::as_path));
+        platform::sync_paths(&top, &changed).context("sync")?;
+    }
+    sweep(dir)?;
+    if matches!(checked, Trust::Host) {
+        mark_host_packs(dir)?;
+    }
     Ok(())
+}
+
+/// Turns the mirror to the object format the remote now uses (the repository was deleted and made
+/// again under its name, or was still empty). One that holds nothing changes in place.
+fn adopt(dir: &Path, remote: gix::hash::Kind, checked: Trust) -> Result<()> {
+    if let Some(have) = held(dir)?.filter(|&have| have != remote) {
+        match checked {
+            Trust::Drive => bail!(
+                "{}: the remote now uses {remote}, but this mirror holds {have} objects and refs; \
+                 nothing was deleted (move the directory aside to mirror it afresh)",
+                dir.display()
+            ),
+            // A cache of the remote, fetched again in full.
+            Trust::Host => {
+                tracing::warn!(
+                    "{}: the remote changed from {have} to {remote}; fetching it afresh",
+                    dir.display()
+                );
+                discard(dir)?;
+            }
+        }
+    }
+    create(dir, remote, checked)
+}
+
+fn discarded(dir: &Path) -> PathBuf {
+    let mut name = dir.as_os_str().to_owned();
+    name.push(".preserver-old");
+    name.into()
+}
+
+/// Removes the mirror at `dir`. The rename comes first, so a crash leaves a whole mirror or none:
+/// a half removed one could have lost `preserver-checked` and kept a pack.
+fn discard(dir: &Path) -> Result<()> {
+    let old = discarded(dir);
+    std::fs::rename(dir, &old).with_context(|| dir.display().to_string())?;
+    if let Some(parent) = dir.parent() {
+        platform::sync_dir(parent).context("sync")?;
+    }
+    remove_tree(&old)
+}
+
+fn remove_tree(path: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(e).with_context(|| path.display().to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The object format whose ids are as long as `hex`.
+fn kind_of(hex: &[u8]) -> Option<gix::hash::Kind> {
+    if !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    match hex.len() {
+        40 => Some(gix::hash::Kind::Sha1),
+        64 => Some(gix::hash::Kind::Sha256),
+        _ => None,
+    }
+}
+
+/// The object format of the first ref in the text of a `packed-refs`.
+fn packed_kind(text: &[u8]) -> Option<gix::hash::Kind> {
+    let line = text
+        .split(|&b| b == b'\n')
+        .find(|l| !matches!(l.first(), None | Some(b'#' | b'^')))?;
+    kind_of(line.split(|&b| b == b' ').next()?)
+}
+
+/// The object format of the packs, refs and loose objects in the mirror, `None` when it holds
+/// none. Their names and lengths say it, whatever the config says.
+fn held(dir: &Path) -> Result<Option<gix::hash::Kind>> {
+    let list = |sub: &str| -> Result<Vec<(String, std::fs::FileType)>> {
+        let path = rel_path(dir, sub);
+        let entries = match std::fs::read_dir(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            r => r.with_context(|| path.display().to_string())?,
+        };
+        let mut out = Vec::new();
+        for e in entries {
+            let e = e?;
+            if let Ok(name) = e.file_name().into_string() {
+                out.push((name, e.file_type()?));
+            }
+        }
+        Ok(out)
+    };
+    let read = |rel: &str| {
+        let path = rel_path(dir, rel);
+        match read_meta(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+            r => r.with_context(|| path.display().to_string()),
+        }
+    };
+    for (name, _) in list("objects/pack")? {
+        let hex = name.strip_prefix("pack-").and_then(|n| n.split_once('.'));
+        if let Some(kind) = hex.and_then(|(hex, _)| kind_of(hex.as_bytes())) {
+            return Ok(Some(kind));
+        }
+    }
+    if let Some(kind) = packed_kind(&read("packed-refs")?) {
+        return Ok(Some(kind));
+    }
+    let mut todo = vec!["refs".to_owned()];
+    while let Some(sub) = todo.pop() {
+        for (name, kind) in list(&sub)? {
+            let rel = format!("{sub}/{name}");
+            if kind.is_dir() {
+                todo.push(rel);
+            } else if let Some(kind) = kind_of(read(&rel)?.trim_ascii()) {
+                return Ok(Some(kind));
+            }
+        }
+    }
+    for (first, kind) in list("objects")? {
+        if first.len() != 2 || !kind.is_dir() {
+            continue;
+        }
+        for (rest, _) in list(&format!("objects/{first}"))? {
+            if let Some(kind) = kind_of(format!("{first}{rest}").as_bytes()) {
+                return Ok(Some(kind));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn transact(repo: &gix::Repository, edits: Vec<RefEdit>) -> Result<()> {
@@ -283,9 +464,14 @@ fn open(dir: &Path) -> Result<gix::Repository> {
     gix::open_opts(dir, options).with_context(|| format!("open {}", dir.display()))
 }
 
-/// Makes `dir` a bare repo whose behaviour comes from `CONFIG` alone: no alternates (objects
-/// the drive would not hold), no commondir, whatever config was there before.
-fn neutralise(dir: &Path) -> Result<()> {
+/// Makes `dir` a bare repo whose behaviour comes from the constant config of `format` alone: no
+/// alternates (objects the drive would not hold), no commondir, whatever config was there before.
+fn neutralise(dir: &Path, format: gix::hash::Kind) -> Result<()> {
+    let text = if format == gix::hash::Kind::Sha256 {
+        CONFIG_SHA256
+    } else {
+        CONFIG
+    };
     for sub in ["objects/pack", "objects/info", "refs"] {
         let path = dir.join(sub);
         std::fs::create_dir_all(&path).with_context(|| path.display().to_string())?;
@@ -298,8 +484,8 @@ fn neutralise(dir: &Path) -> Result<()> {
         Ok(m) if m.is_file() => std::fs::read(&config).ok(),
         _ => None,
     };
-    if current.as_deref() != Some(CONFIG.as_bytes()) {
-        replace(dir, "config", CONFIG.as_bytes())?;
+    if current.as_deref() != Some(text.as_bytes()) {
+        replace(dir, "config", text.as_bytes())?;
     }
     for planted in [
         "commondir",
@@ -588,6 +774,8 @@ pub(crate) struct Published {
     pub tips: BTreeMap<ObjectId, String>,
     /// The packs of `preserver-checked`, sorted.
     pub packs: Vec<String>,
+    /// The mirror's object format, as its refs spell it.
+    pub hash: gix::hash::Kind,
 }
 
 /// A bookkeeping file of the mirror (relative to it) that is damaged, and how.
@@ -650,9 +838,12 @@ pub(crate) fn published(dir: &Path) -> Result<Option<Published>, Damaged> {
         }
     }
     let mut staged = false;
+    let mut hash = None;
     if let Some(text) = read("packed-refs")? {
         let bad = |e: gix::Error| damaged("packed-refs", e.to_string());
-        for r in gix::refs::packed::Iter::new(&text, HASH).map_err(bad)? {
+        hash = packed_kind(&text);
+        let kind = hash.unwrap_or(gix::hash::Kind::Sha1);
+        for r in gix::refs::packed::Iter::new(&text, kind).map_err(bad)? {
             let r = r.map_err(bad)?;
             let name = r.name.as_bstr();
             if name.starts_with(b"refs/heads/") || name.starts_with(b"refs/tags/") {
@@ -699,7 +890,10 @@ pub(crate) fn published(dir: &Path) -> Result<Option<Published>, Damaged> {
         .ok_or_else(|| damaged(CHECKED, "not a whole list of packs".into()))?;
     packs.sort();
     packs.dedup();
-    Ok(Some(Published { tips, packs }))
+    let hash = hash
+        .or_else(|| tips.keys().next().map(ObjectId::kind))
+        .unwrap_or(gix::hash::Kind::Sha1);
+    Ok(Some(Published { tips, packs, hash }))
 }
 
 /// Whether a mirror that has published nothing (`published`) holds nothing of a fetch either: no
@@ -734,24 +928,38 @@ fn wrong(what: &'static str) -> io::Error {
 struct Sealed<R> {
     body: io::Take<BufReader<R>>,
     hash: gix::hash::Hasher,
+    kind: gix::hash::Kind,
 }
 
 impl<R: Read> Sealed<R> {
-    fn new(r: R, len: u64) -> io::Result<Self> {
+    fn new(r: R, len: u64, kind: gix::hash::Kind) -> io::Result<Self> {
         let body = len
-            .checked_sub(ID as u64)
+            .checked_sub(kind.len_in_bytes() as u64)
             .ok_or_else(|| wrong("cut short"))?;
         Ok(Self {
             body: BufReader::with_capacity(1 << 20, r).take(body),
-            hash: gix::hash::hasher(HASH),
+            hash: gix::hash::hasher(kind),
+            kind,
         })
+    }
+
+    fn fill(&mut self, out: &mut [u8]) -> io::Result<()> {
+        self.body.read_exact(out).map_err(cut_short)?;
+        self.hash.update(out);
+        Ok(())
     }
 
     fn take<const N: usize>(&mut self) -> io::Result<[u8; N]> {
         let mut out = [0; N];
-        self.body.read_exact(&mut out).map_err(cut_short)?;
-        self.hash.update(&out);
+        self.fill(&mut out)?;
         Ok(out)
+    }
+
+    fn id(&mut self) -> io::Result<ObjectId> {
+        let mut out = [0; 32];
+        let out = &mut out[..self.kind.len_in_bytes()];
+        self.fill(out)?;
+        Ok(ObjectId::from_bytes_or_panic(out))
     }
 
     fn skip(&mut self, mut n: u64) -> io::Result<()> {
@@ -770,10 +978,11 @@ impl<R: Read> Sealed<R> {
 
     fn finish(mut self) -> io::Result<ObjectId> {
         self.skip(self.body.limit())?;
-        let mut trailer = [0; ID];
+        let mut trailer = [0; 32];
+        let trailer = &mut trailer[..self.kind.len_in_bytes()];
         self.body
             .into_inner()
-            .read_exact(&mut trailer)
+            .read_exact(trailer)
             .map_err(cut_short)?;
         match self.hash.try_finalize() {
             Ok(sum) if sum.as_slice() == trailer => Ok(sum),
@@ -792,8 +1001,8 @@ fn cut_short(e: io::Error) -> io::Error {
 
 /// Reads a pack of `len` bytes and gives its checksum if that is the hash of the rest. Here and
 /// in `check_index` `InvalidData` means wrong bytes, any other error a failed read.
-pub(crate) fn check_pack(r: impl Read, len: u64) -> io::Result<ObjectId> {
-    let mut r = Sealed::new(r, len)?;
+pub(crate) fn check_pack(r: impl Read, len: u64, kind: gix::hash::Kind) -> io::Result<ObjectId> {
+    let mut r = Sealed::new(r, len, kind)?;
     if r.take()? != *b"PACK" {
         return Err(wrong("not a pack"));
     }
@@ -811,9 +1020,10 @@ pub(crate) struct Index {
 pub(crate) fn check_index(
     r: impl Read,
     len: u64,
+    kind: gix::hash::Kind,
     want: &BTreeMap<ObjectId, String>,
 ) -> io::Result<Index> {
-    let mut r = Sealed::new(r, len)?;
+    let mut r = Sealed::new(r, len, kind)?;
     if r.take()? != *b"\xfftOc\0\0\0\x02" {
         return Err(wrong("not a version 2 index"));
     }
@@ -821,14 +1031,14 @@ pub(crate) fn check_index(
     let count = u32::from_be_bytes(r.take()?);
     let mut held = Vec::new();
     for _ in 0..count {
-        let id = ObjectId::Sha1(r.take()?);
+        let id = r.id()?;
         if want.contains_key(&id) {
             held.push(id);
         }
     }
-    let tables = r.body.limit().checked_sub(ID as u64);
+    let tables = r.body.limit().checked_sub(kind.len_in_bytes() as u64);
     r.skip(tables.ok_or_else(|| wrong("cut short"))?)?;
-    let pack = ObjectId::Sha1(r.take()?);
+    let pack = r.id()?;
     r.finish()?;
     Ok(Index { pack, held })
 }
@@ -925,13 +1135,35 @@ mod tests {
         git(src, &["commit", "-q", "-m", text]);
     }
 
+    thread_local! {
+        /// The object format `fixture` makes its source in: `mod sha256` runs tests again.
+        static FORMAT: std::cell::Cell<&'static str> = const { std::cell::Cell::new("sha1") };
+    }
+
+    fn init(dir: &Path, format: &str) {
+        std::fs::create_dir(dir).unwrap();
+        let format = format!("--object-format={format}");
+        git(dir, &["init", "-q", "-b", "main", &format]);
+    }
+
+    fn config_of(format: &str) -> &'static str {
+        if format == "sha256" {
+            CONFIG_SHA256
+        } else {
+            CONFIG
+        }
+    }
+
+    fn config(f: &Fixture) -> String {
+        std::fs::read_to_string(f.mirror.join("config")).unwrap()
+    }
+
     /// A source with two branches, a lightweight and an annotated tag.
     fn fixture() -> Fixture {
         let tmp = TempDir::new();
         let root = tmp.path().to_path_buf();
         let src = root.join("src");
-        std::fs::create_dir(&src).unwrap();
-        git(&src, &["init", "-q", "-b", "main"]);
+        init(&src, FORMAT.get());
         commit(&src, "a", "one");
         git(&src, &["tag", "v1"]);
         git(&src, &["checkout", "-q", "-b", "dev"]);
@@ -1028,10 +1260,7 @@ mod tests {
         let f = fixture();
         f.run().unwrap();
         f.assert_mirrors("refs/heads/main");
-        assert_eq!(
-            std::fs::read_to_string(f.mirror.join("config")).unwrap(),
-            CONFIG
-        );
+        assert_eq!(config(&f), config_of(FORMAT.get()));
     }
 
     #[test]
@@ -1101,10 +1330,7 @@ mod tests {
         .unwrap();
         std::fs::write(f.mirror.join("commondir"), "../src/.git\n").unwrap();
         f.run().unwrap();
-        assert_eq!(
-            std::fs::read_to_string(f.mirror.join("config")).unwrap(),
-            CONFIG
-        );
+        assert_eq!(config(&f), config_of(FORMAT.get()));
         assert!(!f.mirror.join("objects/info/alternates").exists());
         assert!(!f.mirror.join("commondir").exists());
         f.assert_mirrors("refs/heads/main");
@@ -1178,6 +1404,7 @@ mod tests {
 
     /// Flips the last byte before the pack's trailer.
     fn flip(f: &Fixture, name: &str) {
+        let trailer = if FORMAT.get() == "sha256" { 32 } else { 20 };
         let path = f.mirror.join("objects/pack").join(name);
         let mut perm = std::fs::metadata(&path).unwrap().permissions();
         #[expect(
@@ -1187,7 +1414,7 @@ mod tests {
         perm.set_readonly(false);
         std::fs::set_permissions(&path, perm).unwrap();
         let mut bytes = std::fs::read(&path).unwrap();
-        let at = bytes.len() - 21;
+        let at = bytes.len() - trailer - 1;
         bytes[at] ^= 0x40;
         std::fs::write(&path, bytes).unwrap();
     }
@@ -1199,7 +1426,7 @@ mod tests {
         let mut list = String::new();
         for line in git(&f.src, &["rev-list", "--objects", revs]).lines() {
             if !line.starts_with(skip) || skip.is_empty() {
-                list.push_str(&line[..40]);
+                list.push_str(line.split(' ').next().unwrap());
                 list.push('\n');
             }
         }
@@ -1296,8 +1523,9 @@ mod tests {
         let config = repo.config_snapshot();
         let limit = config.integer("gitoxide.objects.allocLimit");
         assert_eq!(limit, i64::try_from(ALLOC_LIMIT).ok());
-        let sha1 = |parts: &[&[u8]]| {
-            let mut h = gix::hash::hasher(gix::hash::Kind::Sha1);
+        let kind = repo.object_hash();
+        let sum_of = |parts: &[&[u8]]| {
+            let mut h = gix::hash::hasher(kind);
             for p in parts {
                 h.update(p);
             }
@@ -1307,17 +1535,17 @@ mod tests {
         // Blob (3), size 1 << 33: four empty 7-bit groups, then 2 << 28.
         pack.extend_from_slice(&[0xb0, 0x80, 0x80, 0x80, 0x80, 0x02]);
         pack.extend_from_slice(b"x\x9c\xab\x00\x00\x00y\x00y");
-        let trailer = sha1(&[&pack]);
+        let trailer = sum_of(&[&pack]);
         pack.extend_from_slice(trailer.as_bytes());
         let mut idx = b"\xfftOc\0\0\0\x02".to_vec();
         for i in 0..=255u8 {
             idx.extend_from_slice(&u32::from(i >= 0x11).to_be_bytes());
         }
-        idx.extend_from_slice(&[0x11; 20]);
+        idx.resize(idx.len() + kind.len_in_bytes(), 0x11);
         idx.extend_from_slice(&[0; 4]);
         idx.extend_from_slice(&12u32.to_be_bytes());
         idx.extend_from_slice(trailer.as_bytes());
-        let sum = sha1(&[&idx]);
+        let sum = sum_of(&[&idx]);
         idx.extend_from_slice(sum.as_bytes());
         let name = format!("pack-{trailer}.pack");
         let path = f.mirror.join("objects/pack").join(&name);
@@ -1357,7 +1585,11 @@ mod tests {
         let f = fixture();
         git(&f.src, &["branch", "-D", "dev"]);
         git(&f.src, &["tag", "-d", "v1", "v2"]);
-        git(f.src.parent().unwrap(), &["init", "-q", "--bare", "m.git"]);
+        let format = format!("--object-format={}", FORMAT.get());
+        git(
+            f.src.parent().unwrap(),
+            &["init", "-q", "--bare", &format, "m.git"],
+        );
         let base = git(&f.src, &["rev-parse", "main"]);
         let a = plant(&f, "main", "");
         commit(&f.src, "n", "on top");
@@ -1451,8 +1683,11 @@ mod tests {
         f.run().unwrap();
         let p = super::published(&f.mirror).unwrap().unwrap();
         assert_eq!(p.packs, [name]);
-        let ids: std::collections::BTreeSet<String> =
-            f.src_refs().lines().map(|l| l[..40].to_owned()).collect();
+        let ids: std::collections::BTreeSet<String> = f
+            .src_refs()
+            .lines()
+            .map(|l| l.split(' ').next().unwrap().to_owned())
+            .collect();
         let tips: Vec<String> = p.tips.keys().map(ToString::to_string).collect();
         assert_eq!(tips, ids.into_iter().collect::<Vec<_>>());
         std::fs::remove_file(f.mirror.join(CHECKED)).unwrap();
@@ -1468,9 +1703,10 @@ mod tests {
         let path = f.mirror.join("objects/pack").join(&p.packs[0]);
         let pack = std::fs::read(&path).unwrap();
         let idx = std::fs::read(path.with_extension("idx")).unwrap();
-        let good = check_index(&idx[..], idx.len() as u64, &p.tips).unwrap();
+        assert_eq!(p.hash.to_string(), FORMAT.get());
+        let good = check_index(&idx[..], idx.len() as u64, p.hash, &p.tips).unwrap();
         assert_eq!(good.held.len(), p.tips.len());
-        let sum = check_pack(&pack[..], pack.len() as u64).unwrap();
+        let sum = check_pack(&pack[..], pack.len() as u64, p.hash).unwrap();
         assert_eq!(good.pack, sum);
         assert_eq!(p.packs[0], format!("pack-{sum}.pack"));
 
@@ -1478,9 +1714,9 @@ mod tests {
             let check = |b: &[u8]| {
                 let len = b.len() as u64;
                 if is_pack {
-                    check_pack(b, len).err()
+                    check_pack(b, len, p.hash).err()
                 } else {
-                    check_index(b, len, &p.tips).err()
+                    check_index(b, len, p.hash, &p.tips).err()
                 }
             };
             for i in 0..data.len() {
@@ -1491,6 +1727,139 @@ mod tests {
                 assert!(check(&data[..i]).is_some(), "cut at {i}");
             }
         }
+    }
+
+    #[test]
+    fn a_corrupt_index_is_refused() {
+        let f = fixture();
+        let name = fetch_only(&f);
+        // As far from the end as a pack's last body byte: in an index, the pack checksum it names.
+        flip(&f, &name.replace(".pack", ".idx"));
+        let err = f.run().unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("{name} failed the check")),
+            "{err:#}"
+        );
+        assert_eq!(published(&f), "");
+        assert_eq!(checked(&f), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_empty_repo_mirrors_and_fills_after_a_push() {
+        let tmp = TempDir::new();
+        let f = Fixture {
+            src: tmp.path().join("src"),
+            mirror: tmp.path().join("m.git"),
+            _tmp: tmp,
+        };
+        init(&f.src, FORMAT.get());
+        f.run().unwrap();
+        assert_eq!(config(&f), config_of(FORMAT.get()));
+        assert_eq!(refs_state(&f.mirror).unwrap(), b"");
+        assert_eq!(super::published(&f.mirror).unwrap(), None);
+        let before = snapshot(&f.mirror);
+        f.run().unwrap();
+        assert_eq!(snapshot(&f.mirror), before);
+        commit(&f.src, "a", "one");
+        f.run().unwrap();
+        f.assert_mirrors("refs/heads/main");
+        assert_eq!(config(&f), config_of(FORMAT.get()));
+    }
+
+    /// The source deleted and made again in the other format.
+    fn recreate(f: &Fixture, format: &str, empty: bool) {
+        std::fs::remove_dir_all(&f.src).unwrap();
+        init(&f.src, format);
+        if !empty {
+            commit(&f.src, "z", "again");
+        }
+    }
+
+    #[test]
+    fn a_drive_mirror_of_the_other_format_is_refused_and_kept() {
+        for (old, new) in [("sha1", "sha256"), ("sha256", "sha1")] {
+            for empty in [false, true] {
+                FORMAT.set(old);
+                let f = fixture();
+                f.run().unwrap();
+                recreate(&f, new, empty);
+                let before = snapshot(&f.mirror);
+                let msg = format!("{:#}", f.run().unwrap_err());
+                // An empty remote may not advertise a format at all, which reads as sha1.
+                assert!(msg.contains("nothing was deleted"), "{msg}");
+                assert_eq!(snapshot(&f.mirror), before, "{old} to {new}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_mirror_of_the_other_format_starts_afresh() {
+        for (old, new) in [("sha1", "sha256"), ("sha256", "sha1")] {
+            FORMAT.set(old);
+            let f = fixture();
+            run_logged(&f, Trust::Host).0.unwrap();
+            recreate(&f, new, false);
+            run_logged(&f, Trust::Host).0.unwrap();
+            f.assert_mirrors("refs/heads/main");
+            assert_eq!(config(&f), config_of(new));
+            assert_eq!(checked(&f), packs(&f.mirror).unwrap());
+            assert!(!discarded(&f.mirror).exists());
+
+            // Killed after the rename, before the old one was gone.
+            std::fs::rename(&f.mirror, discarded(&f.mirror)).unwrap();
+            run_logged(&f, Trust::Host).0.unwrap();
+            f.assert_mirrors("refs/heads/main");
+            assert!(!discarded(&f.mirror).exists());
+        }
+    }
+
+    #[test]
+    fn a_mirror_holding_nothing_changes_format_in_place() {
+        for (old, new) in [("sha1", "sha256"), ("sha256", "sha1")] {
+            let tmp = TempDir::new();
+            let f = Fixture {
+                src: tmp.path().join("src"),
+                mirror: tmp.path().join("m.git"),
+                _tmp: tmp,
+            };
+            init(&f.src, old);
+            f.run().unwrap();
+            recreate(&f, new, false);
+            f.run().unwrap();
+            f.assert_mirrors("refs/heads/main");
+            assert_eq!(config(&f), config_of(new));
+        }
+    }
+
+    /// Everything above that depends on the format, again in SHA-256.
+    mod sha256 {
+        macro_rules! again {
+            ($($name:ident),+) => {$(
+                #[test]
+                fn $name() {
+                    super::FORMAT.set("sha256");
+                    super::$name();
+                }
+            )+};
+        }
+        again!(
+            a_fresh_mirror_matches_the_source,
+            a_run_with_nothing_new_writes_nothing,
+            deletes_and_force_pushes_are_applied,
+            an_interrupted_run_resumes,
+            a_planted_config_is_neutralised,
+            a_stale_lock_is_removed,
+            head_follows_branches_only,
+            a_flipped_byte_is_refused,
+            a_corrupt_index_is_refused,
+            a_size_bomb_is_refused_before_it_is_allocated,
+            a_pack_missing_a_blob_is_refused,
+            a_corrupt_pack_fails_the_packs_that_need_it,
+            a_planted_pack_is_checked_on_the_next_run,
+            published_is_what_a_finished_run_left,
+            check_pack_and_check_index_miss_no_byte,
+            an_empty_repo_mirrors_and_fills_after_a_push
+        );
     }
 
     #[test]
@@ -1548,7 +1917,7 @@ mod tests {
                 &stop,
                 &|_| {},
             )
-            .unwrap();
+            .unwrap_or_else(|e| panic!("{e:#} {:?}", cgi.hits()));
             f.assert_mirrors("refs/heads/main");
             assert!(got.load(Ordering::Relaxed) > 0);
             assert!(cgi.hits().iter().all(|h| h.auth.is_none()));
@@ -1629,18 +1998,57 @@ mod tests {
             assert!(cgi.hits().iter().all(|h| h.auth.is_none()));
         }
 
+        #[test]
+        fn sha256_over_https() {
+            FORMAT.set("sha256");
+            a_fresh_mirror_over_https();
+        }
+
+        /// A fake ssh that runs `script` whatever it is asked.
+        fn fake_ssh(f: &Fixture, script: &str) -> PathBuf {
+            use std::os::unix::fs::PermissionsExt;
+            let ssh = f.src.parent().unwrap().join("fake-ssh");
+            std::fs::write(&ssh, script).unwrap();
+            std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            ssh
+        }
+
+        #[test]
+        fn an_unknown_object_format_is_named() {
+            let f = fixture();
+            let ssh = fake_ssh(
+                &f,
+                "#!/bin/sh\nprintf '000eversion 2\\n0019object-format=sha512\\n\
+                 000cls-refs\\n000afetch\\n00000000'\nexec timeout 2 cat >/dev/null\n",
+            );
+            let stop = AtomicBool::new(false);
+            let via = Via::Ssh { program: &ssh };
+            let err = update(
+                &f.mirror,
+                "git@localhost:r",
+                via,
+                Trust::Host,
+                &stop,
+                &|_| {},
+            )
+            .unwrap_err();
+            assert!(format!("{err:#}").contains("sha512"), "{err:#}");
+        }
+
+        #[test]
+        fn sha256_over_ssh() {
+            FORMAT.set("sha256");
+            over_ssh();
+        }
+
         /// The ssh path end to end, with an "ssh" that runs the remote command locally.
         #[test]
         fn over_ssh() {
-            use std::os::unix::fs::PermissionsExt;
             let f = fixture();
-            let ssh = f.src.parent().unwrap().join("fake-ssh");
-            std::fs::write(
-                &ssh,
+            let ssh = fake_ssh(
+                &f,
                 "#!/bin/sh\nwhile [ \"$1\" != git@localhost ]; do shift; done\nshift\nexec sh -c \"$*\"\n",
-            )
-            .unwrap();
-            std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             let url = format!("git@localhost:{}", f.src.display());
             let stop = AtomicBool::new(false);
             let via = Via::Ssh { program: &ssh };
