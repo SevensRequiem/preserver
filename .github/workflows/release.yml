@@ -62,6 +62,15 @@ jobs:
         run: |
           want=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)
           [ "$TAG" = "v$want" ] || { echo "tag $TAG does not match Cargo.toml version $want" >&2; exit 1; }
+      # Without the key the sign job fails, but only after every build and the approval.
+      - name: The release key is committed
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        working-directory: keys/release
+        run: |
+          key=preserver-release.mldsa65.pub
+          [ -s "$key" ] || { echo "keys/release holds no key: run 'cargo run --example release-key', commit what it writes and tag that commit" >&2; exit 1; }
+          printf '%s  %s\n' "$(tr -d '\r\n' <"$key.sha256")" "$key" | sha256sum -c -
       - name: Linux build tools
         if: endsWith(matrix.target, '-musl')
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld llvm musl-tools
@@ -130,8 +139,8 @@ jobs:
   sign:
     needs: [build, signer]
     runs-on: ubuntu-24.04
-    # Keep PRESERVER_RELEASE_KEY in this environment, limited to v* tags with a required
-    # reviewer, so no other job or ref can read it.
+    # `cargo run --example release-key` makes this environment, limited to v* tags with a required
+    # reviewer, and puts PRESERVER_RELEASE_KEY in it, so no other job or ref can read it.
     environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
