@@ -287,6 +287,14 @@ identity() {
 	return 1
 }
 
+# sha256_hint BUNDLE: after a clone of BUNDLE failed, says when an older git would be why.
+sha256_hint() {
+	{ read -r _ && read -r line; } <"$1" || return 0
+	if [ "$line" = '@object-format=sha256' ]; then
+		echo "this is a SHA-256 repository's bundle, which an older git cannot clone" >&2
+	fi
+}
+
 # kit_sh REL ARGS...: the kit script REL (this script's kit_also), run from its checked copy in a
 # run directory of its own inside this one, with the same SHA256SUMS copy.
 kit_sh() {

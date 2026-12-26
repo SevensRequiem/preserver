@@ -56,7 +56,10 @@ case $name in
 *.bundle.age)
 	b=$run/repo.bundle
 	printf '%s\n' "$key" | "$age" -d -i - -o "$b" -- "$file"
-	git clone -q -- "$b" "$dest"
+	git clone -q -- "$b" "$dest" || {
+		sha256_hint "$b"
+		die "git clone failed"
+	}
 	git -C "$dest" fetch -q --update-head-ok -- "$b" '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*'
 	git -C "$dest" remote remove origin
 	;;

@@ -4,6 +4,7 @@ use crate::personal::local;
 use crate::platform;
 use age::secrecy::SecretString;
 use anyhow::{Context, Result, bail};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -30,6 +31,14 @@ fn git(args: &[&std::ffi::OsStr], what: &str) -> Result<()> {
         bail!("{what}: {status}");
     }
     Ok(())
+}
+
+/// Whether the bundle's header says its ids are SHA-256.
+fn is_sha256(bundle: &Path) -> bool {
+    const HEADER: &[u8] = b"# v3 git bundle\n@object-format=sha256\n";
+    let mut head = [0; HEADER.len()];
+    std::fs::File::open(bundle).is_ok_and(|mut f| f.read_exact(&mut head).is_ok())
+        && head == *HEADER
 }
 
 /// Decrypts a `.bundle.age` and clones it into `dir`, which must be empty or absent. Every branch
@@ -66,7 +75,14 @@ pub(crate) fn restore_bundle(identities: &Identities, file: &Path, dir: &Path) -
                 dir.as_os_str(),
             ],
             "clone",
-        )?;
+        )
+        .map_err(|e| {
+            if is_sha256(&tmp) {
+                e.context("a SHA-256 repository's bundle, which an older git cannot clone")
+            } else {
+                e
+            }
+        })?;
         // `--update-head-ok`: the checked-out branch is among the heads; the bundle gives it the
         // commit the clone already checked out, so the worktree stays clean.
         git(
@@ -287,6 +303,24 @@ mod tests {
         assert_eq!(identity_file(&p, &file), p.gh_dest().join("identity.age"));
         p.mnt = PathBuf::new();
         assert_eq!(identity_file(&p, &file), p.personal.join("identity.age"));
+    }
+
+    #[test]
+    fn a_sha256_bundle_git_cannot_clone_is_named() {
+        let tmp = TempDir::new();
+        let id = x25519::Identity::generate();
+        let file = tmp.path().join("r.bundle.age");
+        let mut w =
+            crypt::encrypt(&[id.to_public()], std::fs::File::create(&file).unwrap()).unwrap();
+        // The header of one, and no pack git can read after it.
+        let id_of = "5".repeat(64);
+        let text =
+            format!("# v3 git bundle\n@object-format=sha256\n{id_of} refs/heads/main\n\njunk");
+        w.write_all(text.as_bytes()).unwrap();
+        w.finish().unwrap();
+        let ids: Identities = vec![Box::new(id)];
+        let err = restore_bundle(&ids, &file, &tmp.path().join("out")).unwrap_err();
+        assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
     }
 
     #[test]

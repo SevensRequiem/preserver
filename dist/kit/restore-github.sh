@@ -51,6 +51,7 @@ restore() {
 		echo "$rel <- ${snap##*/}"
 		return 0
 	fi
+	sha256_hint "$b"
 	rm -rf -- "$out" "$b"
 	echo "$rel: git restore failed" >&2
 	return 1

@@ -163,6 +163,27 @@ clean_run "refused age"
 go "$base" restore-github.sh "$gh" "$t/r4" && fail "ran without git"
 grep -q "git is not installed" "$t/out" && ok "restore-github without git says so" || fail "no git message"
 
+# A SHA-256 repository's bundle: a SHA-256 clone, and a git that cannot read it says why.
+gh256=$t/gh256
+mkdir -p "$gh256/owner/s256" "$t/oldgit"
+cp "$gh/identity.age" "$gh256/"
+git -c init.defaultBranch=main init -q --object-format=sha256 "$t/src256"
+echo wide >"$t/src256/f"
+git -C "$t/src256" add f
+git -C "$t/src256" -c user.name=t -c user.email=t@t commit -qm wide
+git -C "$t/src256" bundle create -q "$t/s256.bundle" --all
+bundle256=$gh256/owner/s256/20261201T000000Z.bundle.age
+"$real_age" -r "$backup_r" -o "$bundle256" "$t/s256.bundle"
+go "$withgit" restore-github.sh "$gh256" "$t/r8" || fail "restore-github with a SHA-256 bundle"
+[ "$(git -C "$t/r8/owner/s256" rev-parse --show-object-format)" = sha256 ] && [ "$(cat "$t/r8/owner/s256/f")" = wide ] &&
+	ok "a SHA-256 bundle restores to a SHA-256 clone" || fail "not a working SHA-256 clone"
+printf '#!/bin/sh\n[ "$1" = clone ] && exit 128\nexit 0\n' >"$t/oldgit/git"
+chmod +x "$t/oldgit/git"
+go "$t/oldgit:$base" restore-github.sh "$gh256" "$t/r9" && fail "a failed clone passed"
+grep -q "older git cannot clone" "$t/out" && ok "restore-github names SHA-256 when git cannot clone" || fail "no SHA-256 message"
+go "$t/oldgit:$base" restore-github.sh "$gh" "$t/r10" && fail "a failed clone passed"
+grep -q "older git cannot clone" "$t/out" && fail "a SHA-1 bundle blamed on SHA-256"
+
 # restore.sh
 go "$base" restore.sh && fail "no usage error"
 go "$base" restore.sh "$bundle" "$t/x" && fail "bundle restore without git"
@@ -194,6 +215,10 @@ go "$withgit" restore.sh "$bundle" "$t/d4" || fail "age fallback for a bundle"
 grep -q "falling back to age" "$t/out" && [ ! -e "$LOG" ] || fail "a preserver ran"
 [ "$(cat "$t/d4/f")" = new ] && [ -n "$(git -C "$t/d4" rev-parse -q --verify refs/heads/feature)" ] || fail "bundle not restored"
 clean_run fallback && ok "age fallback restores a bundle"
+go "$withgit" restore.sh "$bundle256" "$t/d256" || fail "age fallback for a SHA-256 bundle"
+[ "$(git -C "$t/d256" rev-parse --show-object-format)" = sha256 ] || fail "not a SHA-256 clone"
+go "$t/oldgit:$base" restore.sh "$bundle256" "$t/d257" && fail "a failed clone passed"
+grep -q "older git cannot clone" "$t/out" && ok "the fallback names SHA-256 when git cannot clone" || fail "no SHA-256 message"
 
 go "$withgit" restore.sh "$month/D01.tar.zst.age" "$t/d5" || fail "age fallback for a differential"
 [ "$(cat "$t/d5/a")" = changed ] && [ "$(cat "$t/d5/sub/b")" = two ] && [ "$(cat "$t/d5/c")" = three ] ||
