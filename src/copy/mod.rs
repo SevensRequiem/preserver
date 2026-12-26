@@ -424,7 +424,7 @@ fn scan(
                 {
                     let (means, which) = match unlocked_means(&key) {
                         Some(means) => (means, "the same key"),
-                        None => ("it holds no key", "your key"),
+                        None => ("no age X25519 key was found in it", "your key"),
                     };
                     bad_keys.push(format!(
                         "{open}: {means}; replace it with {which} locked by 'age -p', without -a"
@@ -655,7 +655,8 @@ fn replaced(on_target: &mut HashMap<String, u64>, rel: &str, opens: bool) {
 /// How an `identity.age` that anyone who finds it can use reads in an error.
 const UNLOCKED: &str = "not an age file locked with a passphrase";
 
-/// What a key file that is `UNLOCKED` gives whoever finds it, `None` when it holds no key.
+/// What a key file that is `UNLOCKED` gives whoever finds it, `None` when no age X25519
+/// key is found in it.
 fn unlocked_means(key: &[u8]) -> Option<&'static str> {
     if is_age_file(key) {
         Some("it is encrypted to another key, which preserver cannot open")

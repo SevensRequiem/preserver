@@ -534,7 +534,7 @@ fn a_key_without_a_passphrase_never_goes_beside_the_archives() {
         let means = if sealed {
             "it is encrypted to another key"
         } else if bad.is_empty() {
-            "it holds no key"
+            "no age X25519 key was found in it"
         } else {
             "anyone with this copy"
         };
