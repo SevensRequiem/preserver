@@ -14,6 +14,8 @@ struct Bucket {
     rate: f64,
     tokens: f64,
     at: Instant,
+    #[cfg(test)]
+    charged: usize,
 }
 
 fn refill(b: &mut Bucket, now: Instant) {
@@ -33,8 +35,16 @@ impl Throttle {
                 rate,
                 tokens: 0.0,
                 at: Instant::now(),
+                #[cfg(test)]
+                charged: 0,
             }),
         }
+    }
+
+    /// Every byte charged so far.
+    #[cfg(test)]
+    pub(crate) fn charged(&self) -> usize {
+        self.lock().charged
     }
 
     pub(crate) fn from_mbit(mbit: u32) -> Self {
@@ -84,6 +94,10 @@ impl Throttle {
                 return;
             }
             refill(&mut b, Instant::now());
+            #[cfg(test)]
+            {
+                b.charged += n;
+            }
             #[expect(clippy::cast_precision_loss, reason = "a chunk size")]
             let n = n as f64;
             b.tokens -= n;

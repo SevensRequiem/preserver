@@ -1764,8 +1764,8 @@ mod tests {
         let tmp = TempDir::new();
         let data = body(3 << 20, 9);
         let srv = Server::start("127.0.0.1", Behaviour::new(data.clone()));
-        let d = dl(2 << 20);
         let start = Instant::now();
+        let d = dl(2 << 20);
         // Two streams share the one bucket: 6 MiB in all.
         std::thread::scope(|s| {
             for name in ["t1", "t2"] {
@@ -1777,10 +1777,12 @@ mod tests {
                 });
             }
         });
-        #[expect(clippy::cast_precision_loss, reason = "test arithmetic")]
-        let rate = (2 * data.len()) as f64 / start.elapsed().as_secs_f64();
-        let want = f64::from(2u32 << 20);
-        assert!((rate - want).abs() < want * 0.1, "{rate} B/s");
+        let took = start.elapsed();
+        // A slow disk or a busy machine only adds to the 3 s, so there is no upper bound. What
+        // would make the limiter itself too slow is a byte charged twice; its pace is tested in
+        // `throttle`.
+        assert!(took >= Duration::from_millis(2_999), "{took:?}");
+        assert_eq!(d.throttle.charged(), 2 * data.len());
     }
 
     #[test]
