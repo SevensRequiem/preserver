@@ -731,25 +731,16 @@ fn key_there(dst: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
-/// Whether the keys beside `rel` on both sides are one key pair, as far as shows without the
-/// passphrase: the `recipient.txt` next to each names the same keys.
-fn same_pair(src: &Path, dst: &Path, rel: &str) -> bool {
-    let rel = beside(rel, parts::RECIPIENT_NAME);
-    match (read_meta(&src.join(&rel)), read_meta(&dst.join(&rel))) {
-        (Ok(a), Ok(b)) => crate::crypt::same_recipients(&a, &b),
-        _ => false,
-    }
-}
-
-/// Whether `there`, the target's key at `rel`, is no loss once the primary's replaces it: it is
-/// the same key pair, or no key at all. One in clear says itself which pair it is; what an age
-/// file holds shows only in the `recipient.txt` beside it.
-fn gives_way(src: &Path, dst: &Path, rel: &str, there: &[u8]) -> bool {
+/// Whether `there`, the target's key at `rel`, is no loss once the key that `recipient`, the text of
+/// a `recipient.txt`, belongs to replaces it: it is the same key pair, or no key at all. One in
+/// clear says itself which pair it is; what an age file holds shows only in the `recipient.txt`
+/// beside it.
+fn gives_way(recipient: &[u8], dst: &Path, rel: &str, there: &[u8]) -> bool {
     if is_age_file(there) {
-        return same_pair(src, dst, rel);
+        return read_meta(&dst.join(beside(rel, parts::RECIPIENT_NAME)))
+            .is_ok_and(|r| crate::crypt::same_recipients(recipient, &r));
     }
-    let ours = read_meta(&src.join(beside(rel, parts::RECIPIENT_NAME))).unwrap_or_default();
-    names_clear_keys(&ours, there)
+    names_clear_keys(recipient, there)
 }
 
 /// Whether the primary's `key` has to be written to `rel` on the target: not when it is there. An
@@ -763,7 +754,8 @@ fn key_goes(src: &Path, dst: &Path, rel: &str, key: &[u8]) -> Result<bool, Strin
     if there == key {
         return Ok(false);
     }
-    if gives_way(src, dst, rel, &there) {
+    let recipient = read_meta(&src.join(beside(rel, parts::RECIPIENT_NAME))).unwrap_or_default();
+    if gives_way(&recipient, dst, rel, &there) {
         return Ok(true);
     }
     let open = if lock_of(&there) == Lock::Open {
@@ -777,27 +769,78 @@ fn key_goes(src: &Path, dst: &Path, rel: &str, key: &[u8]) -> Result<bool, Strin
     ))
 }
 
-/// Whether the primary's `recipient.txt` at `rel` may go to the target, or why not. Beside a
-/// key it does not belong to, it would vouch for the primary's key the next time.
-fn recipient_goes(src: &Path, dst: &Path, rel: &str) -> Result<(), String> {
-    let key = beside(rel, parts::KEY_NAME);
-    let Some(there) = key_there(dst, &key)? else {
-        return Ok(());
+/// Every `identity.age` in the directory `rel` is in, under any spelling: where case tells them
+/// apart there can be several, and a `recipient.txt` vouches for each.
+fn keys_beside(root: &Path, rel: &str) -> io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(root.join(beside(rel, ""))) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        r => r?,
     };
-    if read_meta(&src.join(&key)).is_ok_and(|b| b == there) || gives_way(src, dst, &key, &there) {
-        return Ok(());
+    let mut keys = Vec::new();
+    for e in entries {
+        if let Some(name) = e?.file_name().to_str()
+            && name.eq_ignore_ascii_case(parts::KEY_NAME)
+        {
+            keys.push(beside(rel, name));
+        }
     }
-    Err(format!(
-        "{rel} on the primary was not copied: nothing shows that it belongs to {} on the target",
-        parts::KEY_NAME
-    ))
+    keys.sort();
+    Ok(keys)
+}
+
+/// Whether `recipient`, the bytes of the `recipient.txt` called `what`, may go to `rel` on the
+/// target, or why not: each key there has to be one of `ours`, the keys it lies beside here, or
+/// of the same pair. Beside a key it does not belong to, it would vouch for ours the next time.
+fn recipient_fits(
+    dst: &Path,
+    rel: &str,
+    what: &str,
+    recipient: &[u8],
+    ours: &[Vec<u8>],
+) -> Result<(), String> {
+    let keys = keys_beside(dst, rel).map_err(|e| {
+        format!("{what} was not copied: the directory it goes to cannot be read ({e})")
+    })?;
+    for key in keys {
+        let Some(there) = key_there(dst, &key)? else {
+            continue;
+        };
+        if !ours.contains(&there) && !gives_way(recipient, dst, &key, &there) {
+            return Err(format!(
+                "{what} was not copied: nothing shows that it belongs to {key} on the target"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the primary's `recipient.txt` at `rel` may go to the target, or why not.
+fn recipient_goes(src: &Path, dst: &Path, rel: &str) -> Result<(), String> {
+    let what = format!("{rel} on the primary");
+    let recipient =
+        read_meta(&src.join(rel)).map_err(|e| format!("{what} cannot be read ({e})"))?;
+    // A key that cannot be read vouches for nothing.
+    let ours: Vec<_> = keys_beside(src, rel)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|k| read_meta(&src.join(k)).ok())
+        .collect();
+    recipient_fits(dst, rel, &what, &recipient, &ours)
+}
+
+/// What `home_key` found to put on the target.
+#[derive(Default)]
+struct HomeKey {
+    files: Vec<(&'static str, Vec<u8>)>,
+    /// Why its `recipient.txt` is not among them.
+    left_out: Option<String>,
 }
 
 /// The key files a copy of a primary without the key takes from home instead: `init` puts them on
 /// the primary of that day only, and backups go on without them on one chosen later. None when the
 /// target has the key already. An error is why the archives would not restore from the target. A
 /// key no passphrase locks never goes beside the archives it opens.
-fn home_key(home: &Path, dst: Option<&Path>) -> Result<Vec<(&'static str, Vec<u8>)>> {
+fn home_key(home: &Path, dst: Option<&Path>) -> Result<HomeKey> {
     let found = |read: io::Result<Vec<u8>>, path: &Path| match read {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         r => r.map(Some).with_context(|| path.display().to_string()),
@@ -819,7 +862,7 @@ fn home_key(home: &Path, dst: Option<&Path>) -> Result<Vec<(&'static str, Vec<u8
             "the primary has no identity.age, and the one on the target is not the one in {}, so the new archives may not restore there; put the right one into preserver/github-repos-personal/ on the primary",
             home.display()
         ),
-        (_, Some(_)) => Ok(Vec::new()),
+        (_, Some(_)) => Ok(HomeKey::default()),
         (Some(key), None) => {
             if let Some(why) = unfit(&key) {
                 bail!(
@@ -827,8 +870,20 @@ fn home_key(home: &Path, dst: Option<&Path>) -> Result<Vec<(&'static str, Vec<u8
                     home.display()
                 );
             }
-            let recipient = at_home("recipient.txt")?.map(|r| (parts::RECIPIENT, r));
-            Ok(recipient.into_iter().chain([(parts::KEY, key)]).collect())
+            let ours = [key];
+            let mut home_key = HomeKey::default();
+            if let Some(recipient) = at_home("recipient.txt")? {
+                let what = home.join("recipient.txt").display().to_string();
+                let fits = dst.map_or(Ok(()), |d| {
+                    recipient_fits(d, parts::RECIPIENT, &what, &recipient, &ours)
+                });
+                match fits {
+                    Ok(()) => home_key.files.push((parts::RECIPIENT, recipient)),
+                    Err(why) => home_key.left_out = Some(why),
+                }
+            }
+            home_key.files.extend(ours.map(|key| (parts::KEY, key)));
+            Ok(home_key)
         }
     }
 }
@@ -1015,10 +1070,12 @@ fn execute(
     let mut keyless = None;
     if scanned.no_key {
         match home_key(env.home, Some(&dst)) {
-            Ok(files) if files.is_empty() => {}
-            Ok(files) => {
-                let files: Vec<_> = files.iter().map(|(r, d)| (*r, &d[..])).collect();
-                put_key(&dst, &files)?;
+            Ok(found) => {
+                scanned.bad_keys.extend(found.left_out);
+                if !found.files.is_empty() {
+                    let files: Vec<_> = found.files.iter().map(|(r, d)| (*r, &d[..])).collect();
+                    put_key(&dst, &files)?;
+                }
             }
             Err(e) => keyless = Some(e),
         }
@@ -1818,9 +1875,14 @@ fn dry_run(
     let src = pm.join("preserver");
     let cat = Catalog::embedded()?;
     let missing = |s: &Scan, dst: Option<&Path>| {
-        let no_key = s.no_key.then(|| home_key(env.home, dst).err()).flatten();
-        let keys = no_key.map(|e| format!("{e:#}"));
-        let keys = keys.into_iter().chain(s.bad_keys.iter().cloned());
+        let no_key = s.no_key.then(|| match home_key(env.home, dst) {
+            Ok(found) => found.left_out,
+            Err(e) => Some(format!("{e:#}")),
+        });
+        let keys = no_key
+            .flatten()
+            .into_iter()
+            .chain(s.bad_keys.iter().cloned());
         let keys = keys.map(|why| ("the key for a restore".to_string(), why));
         s.missing.iter().cloned().chain(keys).collect::<Vec<_>>()
     };

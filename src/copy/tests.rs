@@ -571,7 +571,12 @@ fn recipient() -> String {
 #[test]
 fn another_locked_key_on_the_target_is_kept() {
     let (old, new) = (recipient(), recipient());
-    let deep = "local-personal/docs/identity.age";
+    let keys = [
+        KEY,
+        "local-personal/docs/identity.age",
+        "github-repos-personal/Identity.age",
+        "local-personal/docs/Identity.age",
+    ];
     // The recipients on the primary and on the target, and whether they show one key pair.
     for (ours, theirs, one_pair) in [
         (Some(&new), Some(&old), false),
@@ -580,7 +585,7 @@ fn another_locked_key_on_the_target_is_kept() {
         (None, None, false),
         (Some(&old), Some(&old), true),
     ] {
-        for key in [KEY, deep] {
+        for key in keys {
             let beside = beside(key, "recipient.txt");
             let f = parts_fake();
             let src = f.primary().join("preserver");
@@ -619,6 +624,61 @@ fn another_locked_key_on_the_target_is_kept() {
                 assert_eq!(r.as_ref(), theirs);
             }
         }
+    }
+}
+
+/// Where case tells names apart, the target's key can lie beside the primary's, or the one from
+/// home, under another spelling.
+#[test]
+fn a_recipient_vouches_for_the_keys_of_every_spelling_beside_it() {
+    const OTHER: &str = "github-repos-personal/Identity.age";
+    let (old, new) = (recipient(), recipient());
+    let sets = ["personal/local/docs".to_string()];
+    for (from_home, theirs) in [
+        (false, Some(&old)),
+        (false, None),
+        (true, Some(&old)),
+        (true, None),
+    ] {
+        let f = parts_fake();
+        let src = f.primary().join("preserver");
+        // Marks the target as a copy's.
+        f.copy(&[&sets[0]]);
+        std::fs::remove_file(f.dst().join(KEY)).unwrap();
+        let before = locked("old");
+        write(&f.dst().join(OTHER), &before);
+        if f.dst().join(KEY).exists() {
+            return; // Case does not tell names apart here.
+        }
+        if let Some(r) = theirs {
+            write(&f.dst().join(parts::RECIPIENT), r.as_bytes());
+        }
+        if from_home {
+            std::fs::remove_file(src.join(KEY)).unwrap();
+            write(&f.home().join("recipient.txt"), new.as_bytes());
+        } else {
+            write(&src.join(parts::RECIPIENT), new.as_bytes());
+        }
+        let primary = PRIMARY.parse().unwrap();
+        let plan = f
+            .with_env(|env| dry_run(env, &primary, &f.dir_target(), &sets, None))
+            .unwrap();
+        assert!(plan.contains("nothing shows that it belongs"), "{plan}");
+
+        let job = f.copy(&[&sets[0]]);
+        assert_eq!(job.state, JobState::Failed);
+        let err = job.error.unwrap();
+        assert!(err.contains("nothing shows that it belongs"), "{err}");
+        let r = std::fs::read_to_string(f.dst().join(parts::RECIPIENT)).ok();
+        assert_eq!(r.as_ref(), theirs);
+        assert!(f.dst().join(KEY).exists(), "the key itself goes");
+
+        // A recipient put there would now let this key replace the old one.
+        write(&src.join(OTHER), &locked("new"));
+        write(&src.join(parts::RECIPIENT), new.as_bytes());
+        let err = f.copy(&[&sets[0]]).error.unwrap();
+        assert!(err.contains("is another key than the one"), "{err}");
+        assert_eq!(std::fs::read(f.dst().join(OTHER)).unwrap(), before);
     }
 }
 
