@@ -524,6 +524,15 @@ fn a_key_without_a_passphrase_never_goes_beside_the_archives() {
         let err = f.copy(&[&sets[0]]).error.unwrap();
         assert!(err.contains("anyone with this copy"), "{err}");
         write(&on_primary, &locked("key"));
+        // Which key an encrypted one is shows only beside it.
+        if crate::crypt::is_age_file(&bad) {
+            let one = recipient();
+            write(
+                &f.primary().join("preserver").join(parts::RECIPIENT),
+                one.as_bytes(),
+            );
+            write(&f.dst().join(parts::RECIPIENT), one.as_bytes());
+        }
         let job = f.copy(&[&sets[0]]);
         assert_eq!(job.state, JobState::Done, "{:?}", job.error);
         let key = std::fs::read(f.dst().join(KEY)).unwrap();
@@ -611,6 +620,135 @@ fn another_locked_key_on_the_target_is_kept() {
             }
         }
     }
+}
+
+/// In clear or encrypted to another key, it is a key all the same: nothing else may open the
+/// older archives beside it.
+#[test]
+fn another_key_without_a_passphrase_on_the_target_is_kept() {
+    use age::secrecy::ExposeSecret;
+    let id = age::x25519::Identity::generate();
+    let (own, new) = (id.to_public().to_string(), recipient());
+    let clear = format!("# created: x\n{}\n", id.to_string().expose_secret()).into_bytes();
+    let to = age::x25519::Identity::generate().to_public();
+    let mut w = crate::crypt::encrypt(&[to], Vec::new()).unwrap();
+    io::Write::write_all(&mut w, &clear).unwrap();
+    let sealed = w.finish().unwrap();
+    // The recipients on the primary and on the target, and whether the primary's key takes over.
+    for (there, ours, theirs, goes) in [
+        (&clear, Some(&new), Some(&own), false),
+        (&clear, Some(&new), None, false),
+        (&clear, None, None, false),
+        // The key itself says more than the file beside it.
+        (&clear, Some(&new), Some(&new), false),
+        (&clear, Some(&own), None, true),
+        (&sealed, Some(&new), Some(&own), false),
+        (&sealed, Some(&own), None, false),
+        (&sealed, Some(&own), Some(&own), true),
+    ] {
+        let f = parts_fake();
+        let src = f.primary().join("preserver");
+        if let Some(r) = ours {
+            write(&src.join(parts::RECIPIENT), r.as_bytes());
+        }
+        assert!(f.copy(&["keys", "-personal"]).error.is_none());
+        write(&f.dst().join(KEY), there);
+        if let Some(r) = theirs {
+            write(&f.dst().join(parts::RECIPIENT), r.as_bytes());
+        }
+        // The second run must not find a recipient the first one put there.
+        for _ in 0..2 {
+            let job = f.copy(&["personal"]);
+            let now = std::fs::read(f.dst().join(KEY)).unwrap();
+            assert_eq!(read(&f.dst().join(DOCS)), "level 0");
+            if goes {
+                assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+                assert_eq!(now, std::fs::read(src.join(KEY)).unwrap());
+                continue;
+            }
+            assert_eq!(job.state, JobState::Failed);
+            let err = job.error.unwrap();
+            assert!(err.contains("is another key than the one"), "{err}");
+            assert!(err.contains("anyone with this copy"), "{err}");
+            assert_eq!(&now, there, "{ours:?} {theirs:?}");
+            let r = std::fs::read_to_string(f.dst().join(parts::RECIPIENT)).ok();
+            assert_eq!(r.as_ref(), theirs);
+        }
+    }
+}
+
+/// The header of a rotted key still says it is locked, and an equal `recipient.txt` that it is
+/// the same key pair.
+#[test]
+fn a_key_that_rotted_on_the_primary_replaces_nothing() {
+    let f = parts_fake();
+    let src = f.primary().join("preserver");
+    let good = std::fs::read(src.join(KEY)).unwrap();
+    f.back_up(KEY, &good);
+    write(&src.join(parts::RECIPIENT), recipient().as_bytes());
+    let job = f.copy(&["personal"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    assert_eq!(lock_of(&bad), Lock::Passphrase);
+    rewrite(&src.join(KEY), &bad, 0);
+    let fails = || {
+        let job = f.copy(&["personal"]);
+        assert_eq!(job.state, JobState::Failed);
+        let err = job.error.unwrap();
+        assert!(err.contains("1 personal files are damaged"), "{err}");
+        assert!(err.contains(KEY), "{err}");
+        err
+    };
+    fails();
+    assert_eq!(std::fs::read(f.dst().join(KEY)).unwrap(), good);
+
+    // Nor does it go where there is none, or its recipient without it.
+    std::fs::remove_dir_all(f.dst().join("github-repos-personal")).unwrap();
+    let err = fails();
+    assert!(err.contains("the key beside it is damaged"), "{err}");
+    assert_eq!(f.stored(), [BUNDLE, DOCS_DIFF, DOCS, MUSIC]);
+
+    // A new passphrase is a new file, not rot.
+    let new = locked("yek");
+    rewrite(&src.join(KEY), &new, 600);
+    let job = f.copy(&["personal"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert_eq!(std::fs::read(f.dst().join(KEY)).unwrap(), new);
+}
+
+/// As when two spellings on the primary are one name on the target: the scan saw no key there.
+#[test]
+fn a_key_that_lands_on_the_target_after_the_scan_is_kept() {
+    let f = parts_fake();
+    let src = f.primary().join("preserver");
+    write(&src.join(parts::RECIPIENT), recipient().as_bytes());
+    let other = locked("another");
+    let (there, put) = (f.dst().join(KEY), other.clone());
+    *f.on_say.lock().unwrap() = Some(Box::new(move || write(&there, &put)));
+    let job = f.copy(&["personal"]);
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.error.unwrap();
+    assert!(err.contains("is another key than the one"), "{err}");
+    assert_eq!(std::fs::read(f.dst().join(KEY)).unwrap(), other);
+    assert!(!f.dst().join(parts::RECIPIENT).exists());
+}
+
+#[test]
+fn a_replaced_key_is_found_under_another_spelling() {
+    const OTHER: &str = "github-repos-personal/Identity.age";
+    let left = |there: &[&str], opens| {
+        let mut there = there.iter().map(|r| (r.to_string(), 1)).collect();
+        replaced(&mut there, KEY, opens);
+        let mut left: Vec<String> = there.into_keys().collect();
+        left.sort();
+        left
+    };
+    assert_eq!(left(&[OTHER, BUNDLE], true), [BUNDLE]);
+    assert_eq!(left(&[OTHER, BUNDLE], false), [OTHER, BUNDLE]);
+    // Both are listed only where case tells them apart.
+    assert_eq!(left(&[KEY, OTHER], true), [OTHER]);
 }
 
 /// A key swapped on the target itself is seen though its length and the record say nothing new.

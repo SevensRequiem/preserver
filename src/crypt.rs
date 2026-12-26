@@ -68,13 +68,36 @@ pub(crate) fn lock_of(data: &[u8]) -> Lock {
     }
 }
 
+/// The keys a `recipient.txt` names, `None` when it is not one.
+fn named_keys(recipient: &[u8]) -> Option<BTreeSet<String>> {
+    let keys = parse_recipients(std::str::from_utf8(recipient).ok()?).ok()?;
+    Some(keys.iter().map(ToString::to_string).collect())
+}
+
 /// Whether two `recipient.txt` name the same keys, and at least one.
 pub(crate) fn same_recipients(a: &[u8], b: &[u8]) -> bool {
-    let keys = |data: &[u8]| -> Option<BTreeSet<String>> {
-        let keys = parse_recipients(std::str::from_utf8(data).ok()?).ok()?;
-        Some(keys.iter().map(ToString::to_string).collect())
-    };
-    keys(a).is_some_and(|k| !k.is_empty() && keys(b) == Some(k))
+    named_keys(a).is_some_and(|k| !k.is_empty() && named_keys(b) == Some(k))
+}
+
+/// Whether `data` is an age file, whatever opens it.
+pub(crate) fn is_age_file(data: &[u8]) -> bool {
+    Decryptor::new(data).is_ok() || Decryptor::new(ArmoredReader::new(data)).is_ok()
+}
+
+/// Whether `recipient`, the text of a `recipient.txt`, names every key that stands in clear in
+/// `data`: so also when there is none. Only X25519 keys count, since archives are encrypted to no
+/// other kind.
+pub(crate) fn names_clear_keys(recipient: &[u8], data: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(data);
+    let mut clear = text
+        .lines()
+        .filter_map(|l| l.trim().parse::<x25519::Identity>().ok())
+        .peekable();
+    if clear.peek().is_none() {
+        return true;
+    }
+    let named = named_keys(recipient).unwrap_or_default();
+    clear.all(|k| named.contains(&k.to_public().to_string()))
 }
 
 /// Opens a passphrase-locked `identity.age` and returns the keys inside.
@@ -202,6 +225,41 @@ mod tests {
             assert!(!same(nothing, nothing), "{nothing:?}");
             assert!(!same(&a, nothing) && !same(nothing, &a), "{nothing:?}");
         }
+    }
+
+    #[test]
+    fn a_recipient_names_the_keys_in_clear_or_not() {
+        let [a, b] = [0, 1].map(|_| x25519::Identity::generate());
+        let public = |id: &x25519::Identity| id.to_public().to_string();
+        let line = |id: &x25519::Identity| id.to_string().expose_secret().to_string();
+        let one = format!("# created: now\r\n{}\r\n", line(&a));
+        let two = format!("{one}AGE-PLUGIN-X-1QQQQ\n{}\n", line(&b));
+        let both = format!("{}\n{}\n", public(&b), public(&a));
+        for (recipient, data, want) in [
+            (public(&a), &one, true),
+            (both.clone(), &one, true),
+            (both, &two, true),
+            (public(&a), &two, false),
+            (public(&b), &one, false),
+            (String::new(), &one, false),
+            ("age1x".into(), &one, false),
+            (String::new(), &"AGE-SECRET-KEY-1QQQQ".into(), true),
+            (String::new(), &String::new(), true),
+        ] {
+            let got = names_clear_keys(recipient.as_bytes(), data.as_bytes());
+            assert_eq!(got, want, "{recipient:?}");
+        }
+    }
+
+    #[test]
+    fn an_age_file_is_one_whatever_opens_it() {
+        let to = x25519::Identity::generate().to_public();
+        let for_a_key = encrypt(&[to], Vec::new()).unwrap().finish().unwrap();
+        for sealed in [for_a_key, crate::testutil::locked("key")] {
+            assert!(is_age_file(&sealed));
+            assert!(is_age_file(&crate::testutil::armored(&sealed)));
+        }
+        assert!(!is_age_file(b"AGE-SECRET-KEY-1QQQQ") && !is_age_file(b""));
     }
 
     #[test]

@@ -269,6 +269,32 @@ pub(crate) fn verify(files: &[(PathBuf, String)]) -> Result<()> {
 /// any name, `<name>.copying` too, so nothing is staged beside them.
 pub(crate) const PERSONAL_TMP: &str = ".state/personal.copying";
 
+/// Why a file that rotted is not copied.
+pub(crate) const NOT_RECORDED: &str = "not the bytes its backup recorded";
+
+/// Writes `data` to `rel` on the target, owner-only. It is flushed and read back before the
+/// rename: what it replaces may be the only key its archives open with.
+pub(crate) fn put_private(dst: &Path, rel: &str, data: &[u8]) -> Result<PathBuf> {
+    ensure_dir(dst, ".state")?;
+    let parent = rel.rsplit_once('/').map_or("", |(p, _)| p);
+    let to = ensure_dir(dst, parent)?.join(rel.rsplit('/').next().unwrap_or(rel));
+    let tmp = dst.join(PERSONAL_TMP);
+    let staged = (|| -> Result<()> {
+        remove_if_there(&tmp)?;
+        let mut f = platform::private_file_new(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        verify(&[(tmp.clone(), hex(&Sha256::digest(data)))])?;
+        Ok(std::fs::rename(&tmp, &to)?)
+    })();
+    if staged.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    staged.with_context(|| to.display().to_string())?;
+    Ok(to)
+}
+
 /// Personal files are only added and replaced, never deleted: the target may be the last
 /// copy of something the primary has lost. So a file that rotted on the primary replaces nothing
 /// either: one nothing wrote since it was recorded in `book` has to hold what the record says, or
@@ -318,7 +344,7 @@ pub(crate) fn copy_personal(
                 None => want.clone(),
             };
             if now == want {
-                break Err("not the bytes its backup recorded".to_string());
+                break Err(NOT_RECORDED.to_string());
             }
             want = now;
         };

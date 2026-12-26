@@ -11,7 +11,7 @@ pub(crate) mod rules;
 use crate::actions;
 use crate::catalog::Catalog;
 use crate::config::{Config, DriveId, USER_MODELS, user_models};
-use crate::crypt::{Lock, lock_of};
+use crate::crypt::{Lock, is_age_file, lock_of, names_clear_keys};
 use crate::gate::Gate;
 use crate::paths::Paths;
 use crate::platform::{self, DriveAt, FsInfo};
@@ -21,7 +21,7 @@ use crate::queue::{
     BlockReason, Halt, Job, JobKind, JobState, Lane, Pass, Store, Target, apply_control,
     halt_requested, reset, runnable,
 };
-use crate::scrub::personal::Book;
+use crate::scrub::personal::{Book, Records};
 use crate::status::{self, Status};
 use anyhow::{Context, Result, anyhow, bail};
 use exec::{Ctx, Halted, KitKind, Prog, Vanished};
@@ -406,11 +406,8 @@ fn scan(
                     && on_target.get(&f.rel) == Some(&len)
             };
             if !same {
-                let listed = on_target.remove(&f.rel).is_some();
-                // There under another spelling: the target ignores case, and it is replaced.
-                if is_key && !listed && dst.is_some_and(|d| d.join(&f.rel).exists()) {
-                    on_target.retain(|r, _| !r.eq_ignore_ascii_case(&f.rel));
-                }
+                let opens = is_key && dst.is_some_and(|d| d.join(&f.rel).exists());
+                replaced(&mut on_target, &f.rel, opens);
                 personal.push(f);
             }
         }
@@ -419,10 +416,13 @@ fn scan(
             let mut there: Vec<_> = on_target.keys().filter(|r| parts::is_key(r)).collect();
             there.sort();
             for there in there.into_iter().map(|r| d.join(r)) {
-                if read_meta(&there).is_ok_and(|b| lock_of(&b) == Lock::Open) {
+                let open = format!("{} is {UNLOCKED}", there.display());
+                // `key_goes` says so of one it keeps.
+                if !bad_keys.iter().any(|b| b.starts_with(&open))
+                    && read_meta(&there).is_ok_and(|b| lock_of(&b) == Lock::Open)
+                {
                     bad_keys.push(format!(
-                        "{} is {UNLOCKED}: anyone with this copy can open its archives; replace it with the locked one",
-                        there.display()
+                        "{open}: anyone with this copy can open its archives; replace it with the same key locked by 'age -p', without -a"
                     ));
                 }
             }
@@ -639,6 +639,14 @@ fn scan(
     ))
 }
 
+/// Takes the file a copy replaces with `rel` out of what stays `on_target`. One listed under
+/// another spelling only is it when `rel` `opens` there: that target ignores case.
+fn replaced(on_target: &mut HashMap<String, u64>, rel: &str, opens: bool) {
+    if on_target.remove(rel).is_none() && opens {
+        on_target.retain(|r, _| !r.eq_ignore_ascii_case(rel));
+    }
+}
+
 /// How an `identity.age` that anyone who finds it can use reads in an error.
 const UNLOCKED: &str = "not an age file locked with a passphrase";
 
@@ -733,10 +741,21 @@ fn same_pair(src: &Path, dst: &Path, rel: &str) -> bool {
     }
 }
 
+/// Whether `there`, the target's key at `rel`, is no loss once the primary's replaces it: it is
+/// the same key pair, or no key at all. One in clear says itself which pair it is; what an age
+/// file holds shows only in the `recipient.txt` beside it.
+fn gives_way(src: &Path, dst: &Path, rel: &str, there: &[u8]) -> bool {
+    if is_age_file(there) {
+        return same_pair(src, dst, rel);
+    }
+    let ours = read_meta(&src.join(beside(rel, parts::RECIPIENT_NAME))).unwrap_or_default();
+    names_clear_keys(&ours, there)
+}
+
 /// Whether the primary's `key` has to be written to `rel` on the target: not when it is there. An
-/// error is why the target keeps its own: a locked key may be the only one the older archives
-/// there open with, so only the same key pair under a new passphrase replaces it. The filesystem
-/// finds the target's under any spelling it takes for `rel`.
+/// error is why the target keeps its own: it may be the only one the older archives there open
+/// with, locked or not, so only the same key pair replaces it. The filesystem finds the target's
+/// under any spelling it takes for `rel`.
 fn key_goes(src: &Path, dst: &Path, rel: &str, key: &[u8]) -> Result<bool, String> {
     let Some(there) = key_there(dst, rel)? else {
         return Ok(true);
@@ -744,26 +763,28 @@ fn key_goes(src: &Path, dst: &Path, rel: &str, key: &[u8]) -> Result<bool, Strin
     if there == key {
         return Ok(false);
     }
-    if lock_of(&there) == Lock::Open || same_pair(src, dst, rel) {
+    if gives_way(src, dst, rel, &there) {
         return Ok(true);
     }
+    let open = if lock_of(&there) == Lock::Open {
+        format!("is {UNLOCKED}, so anyone with this copy can open its archives, and it ")
+    } else {
+        String::new()
+    };
     Err(format!(
-        "{} is another key than the one on the primary, and may be the only one older archives there open with, so it was kept and the new archives may not restore there; copy to another target, or, if it is the same key under another passphrase, put its recipient.txt beside it on both",
+        "{} {open}is another key than the one on the primary, and may be the only one older archives there open with, so it was kept and the new archives may not restore there; copy to another target, or, if it is the same key pair, put its recipient.txt beside it on both",
         dst.join(rel).display()
     ))
 }
 
 /// Whether the primary's `recipient.txt` at `rel` may go to the target, or why not. Beside a
-/// locked key it does not belong to, it would vouch for the primary's key the next time.
+/// key it does not belong to, it would vouch for the primary's key the next time.
 fn recipient_goes(src: &Path, dst: &Path, rel: &str) -> Result<(), String> {
     let key = beside(rel, parts::KEY_NAME);
     let Some(there) = key_there(dst, &key)? else {
         return Ok(());
     };
-    if lock_of(&there) == Lock::Open
-        || read_meta(&src.join(&key)).is_ok_and(|b| b == there)
-        || same_pair(src, dst, rel)
-    {
+    if read_meta(&src.join(&key)).is_ok_and(|b| b == there) || gives_way(src, dst, &key, &there) {
         return Ok(());
     }
     Err(format!(
@@ -812,17 +833,14 @@ fn home_key(home: &Path, dst: Option<&Path>) -> Result<Vec<(&'static str, Vec<u8
     }
 }
 
-/// Puts `files` on the target and reads them back.
-fn put_key(dst: &Path, files: &[(&str, Vec<u8>)]) -> Result<()> {
-    let mut check = Vec::new();
+/// Puts `files` on the target, each whole on the device before it takes its name.
+fn put_key(dst: &Path, files: &[(&str, &[u8])]) -> Result<()> {
+    let mut put = Vec::new();
     for (rel, data) in files {
-        let to = dst.join(rel);
-        platform::write_private(&to, data).with_context(|| to.display().to_string())?;
-        check.push((to, crate::resolve::hex(&Sha256::digest(data))));
+        put.push(exec::put_private(dst, rel, data)?);
     }
-    let changed = platform::with_parents(dst, check.iter().map(|(p, _)| p.as_path()));
-    platform::sync_paths(dst, &changed).with_context(|| dst.display().to_string())?;
-    exec::verify(&check)
+    let changed = platform::with_parents(dst, put.iter().map(PathBuf::as_path));
+    platform::sync_paths(dst, &changed).with_context(|| dst.display().to_string())
 }
 
 /// Plans a copy and runs it. `Ok(Some(_))`: a drive is not there, and why.
@@ -953,6 +971,13 @@ fn execute(
         .filter(|f| !early.contains(&f.rel) && !scanned.keys.contains_key(&f.rel))
         .cloned()
         .collect();
+    let book = (env.book)(&job.drive, &primary);
+    let mut damaged = Vec::new();
+    let known = if scanned.keys.is_empty() {
+        Records::new()
+    } else {
+        book.load()?
+    };
     // Before the archives, so an interrupted run leaves none on the target that cannot be opened.
     // Looked at again, since an earlier key may have landed on the same name. A key goes before
     // its recipient.txt, which `key_goes` compares with the primary's.
@@ -960,17 +985,23 @@ fn execute(
         let Some(key) = scanned.keys.get(&f.rel) else {
             continue;
         };
+        // `lock_of` reads the header only. As in `copy_personal`, one that rotted since it was
+        // recorded replaces nothing, and the records may have changed since they were read.
+        let sha256 = crate::resolve::hex(&Sha256::digest(key));
+        let good = |want: &[String]| want.is_empty() || want.contains(&sha256);
+        let had = known.get(&f.rel).map_or(&[][..], Vec::as_slice);
+        if !good(&book.sums(&f.rel, had)) && !good(&book.sums(&f.rel, &book.now(&f.rel)?.0)) {
+            damaged.push((f.rel.clone(), exec::NOT_RECORDED.to_string()));
+            continue;
+        }
         match key_goes(&src, &dst, &f.rel, key) {
             Ok(goes) => {
                 if goes {
-                    let parent = f.rel.rsplit_once('/').map_or("", |(p, _)| p);
-                    exec::ensure_dir(&dst, parent)?;
-                    put_key(&dst, &[(&f.rel, key.clone())])?;
+                    put_key(&dst, &[(&f.rel, key)])?;
                 }
                 prog.bytes.fetch_add(f.len, Ordering::Relaxed);
                 prog.files.fetch_add(1, Ordering::Relaxed);
                 let (size, mtime_ns) = scanned.personal_meta[&f.rel];
-                let sha256 = crate::resolve::hex(&Sha256::digest(key));
                 let copied = Copied {
                     size,
                     mtime_ns,
@@ -986,7 +1017,7 @@ fn execute(
         match home_key(env.home, Some(&dst)) {
             Ok(files) if files.is_empty() => {}
             Ok(files) => {
-                exec::ensure_dir(&dst, "github-repos-personal")?;
+                let files: Vec<_> = files.iter().map(|(r, d)| (*r, &d[..])).collect();
                 put_key(&dst, &files)?;
             }
             Err(e) => keyless = Some(e),
@@ -994,13 +1025,20 @@ fn execute(
     }
     // Which key is there is known only now.
     todo.retain(|f| {
-        !parts::is_recipient(&f.rel)
-            || recipient_goes(&src, &dst, &f.rel)
-                .map_err(|why| scanned.bad_keys.push(why))
-                .is_ok()
+        if !parts::is_recipient(&f.rel) {
+            return true;
+        }
+        let key = beside(&f.rel, parts::KEY_NAME);
+        let goes = if damaged.iter().any(|(r, _)| r.eq_ignore_ascii_case(&key)) {
+            Err(format!(
+                "{} on the primary was not copied: the key beside it is damaged",
+                f.rel
+            ))
+        } else {
+            recipient_goes(&src, &dst, &f.rel)
+        };
+        goes.map_err(|why| scanned.bad_keys.push(why)).is_ok()
     });
-    let book = (env.book)(&job.drive, &primary);
-    let mut damaged = Vec::new();
     let here = || mounted(env, &job.drive).is_ok_and(|p| p == primary);
     let written = exec::copy_personal(&ctx, &src, &dst, &todo, Some(&book), &here, &mut damaged)?;
     for (rel, sha256) in written {
