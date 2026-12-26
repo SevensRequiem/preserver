@@ -22,6 +22,8 @@ while [ $# -gt 1 ]; do
 	[ "$1" != -o ] || out=$2
 	shift
 done
+# A run without arguments ends at alpine-ncopa, before gpg would look for the kernel's keys.
+case "$*" in *alpinelinux.org*) echo "curl: (22) 404" >&2; exit 22 ;; esac
 [ -e "$SERVED" ] || { echo "curl: (22) 404" >&2; exit 22; }
 cp "$SERVED" "$out"
 CURL
@@ -64,6 +66,7 @@ g 0 --export "$stays" "$leaves" >"$stored"
 g 0 --export "$leaves" >"$t/keys/other.gpg"
 printf 'gnu-keyring.gpg %s\ngnu-keyring.gpg %s\nother.gpg %s\n' "$stays" "$leaves" "$leaves" | LC_ALL=C sort >"$prints"
 cp "$stored" "$t/before.gpg"
+cp "$stored" "$t/first.gpg"
 cp "$prints" "$t/before.txt"
 kept() {
 	cmp -s "$stored" "$t/before.gpg" && cmp -s "$prints" "$t/before.txt" || fail "$1 changed a stored file"
@@ -137,6 +140,45 @@ if update; then fail "--update without a name"; fi
 if update ../gnu-keyring; then fail "a path as a name"; fi
 kept "a refused call"
 ok "refusals leave everything as it was"
+
+# The same key twice, once as it was before its subkey was revoked: gpg shows the two as one.
+# $t/before.gpg holds $stays and $joins after the revocation, $t/first.gpg $stays and $leaves
+# before it.
+cat "$stored" "$t/first.gpg" >"$SERVED"
+if on_tty yes gnu-keyring; then fail "a key listed twice was taken"; fi
+says "lists a key more than once, so it is not taken: ${stays: -16}"
+kept "a key listed twice"
+# One entry, with the old packets of its first subkey, unrevoked, listed after the new ones.
+g 0 --export "$stays" >"$t/one.gpg"
+g 0 --list-packets "$t/first.gpg" | awk '/^# off=/{sub("off=", "", $2); o=$2} /^:public/{n++; if (n == 2) from=o; if (n == 3) to=o} END{print from, to}' >"$t/span"
+read -r from to <"$t/span"
+{ cat "$t/one.gpg"; tail -c +$((from + 1)) "$t/first.gpg" | head -c $((to - from)); } >"$SERVED"
+if on_tty yes gnu-keyring; then fail "a subkey listed twice was taken"; fi
+says "so it is not taken: ${stays: -16}/"
+kept "a subkey listed twice"
+ok "a keyring that lists a key twice is refused"
+
+# The first fetch of a keyring asks no question, and holds it to the same.
+fetched=$t/keys/fedora.gpg
+cat "$stored" "$t/first.gpg" >"$SERVED"
+if "$t/keys/fetch.sh" </dev/null >"$t/out" 2>&1; then fail "a new keyring that lists a key twice was taken"; fi
+says "the fedora keyring just fetched lists a key more than once, so it is not taken: ${stays: -16}"
+[ ! -e "$fetched" ] || fail "a new keyring that lists a key twice was stored"
+kept "a new keyring that lists a key twice"
+cp "$stored" "$SERVED"
+if "$t/keys/fetch.sh" </dev/null >"$t/out" 2>&1; then fail "the fake curl served alpine-ncopa"; fi
+cmp -s "$fetched" "$SERVED" || fail "a sound new keyring was not stored"
+rm "$fetched"
+kept "a new keyring"
+ok "a new keyring that lists a key twice is refused"
+
+# Every stored keyring passes that check.
+for f in "$repo"/keys/*.gpg; do
+	cp "$f" "$SERVED"
+	update gnu-keyring || fail "update to $f"
+	kept "$f"
+done
+ok "no stored keyring is refused"
 
 # The real keyring: hundreds of keys, some with names that are not UTF-8.
 cp "$repo/keys/gnu-keyring.gpg" "$SERVED"

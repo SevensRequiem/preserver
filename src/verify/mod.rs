@@ -223,8 +223,16 @@ impl Verifier<'_> {
     fn check_stored_key(&self, s: &Source, file: &Path) -> Result<()> {
         let stored = keys::find(self.keys, &s.stored)
             .with_context(|| format!("keyring {:?} is not in keys/", s.stored))?;
-        let fetched = std::fs::read(file)?;
-        let gone = pgp::revocations(&fetched);
+        let fetched = read_side(file, SIDE_LIMIT)?;
+        // One the stored keyring carries too is no news. The same subkey revoked by another
+        // primary key is: until now it could sign under that one.
+        let known = pgp::revocations(stored)?;
+        let gone: Vec<String> = pgp::revocations(&fetched)
+            .with_context(|| format!("key {} upstream", s.stored))?
+            .into_iter()
+            .filter(|r| !known.contains(r))
+            .map(|(_, key)| key)
+            .collect();
         if !gone.is_empty() {
             let msg = format!("key {} revoked upstream: {gone:?}", s.stored);
             (self.note)(true, "Signing key revoked", &msg);
@@ -733,8 +741,71 @@ mod tests {
             let err = v.item(&s, &item("key.asc"), &file).unwrap_err();
             assert!(err.to_string().contains("revoked upstream"), "{err}");
         });
+        // Once stored with its revocation it is no news: gnu-keyring holds such keys.
+        env.with(&[("test", &key.public())], |v| {
+            let file = env.write("key.asc", key.armored().as_bytes());
+            assert_eq!(v.item(&s, &item("key.asc"), &file).unwrap().0, "pinned-key");
+        });
         let notes = env.notes();
         assert!(notes[0].starts_with("Signing key revoked"), "{notes:?}");
+    }
+
+    #[test]
+    fn upstream_revocation_of_a_stored_subkey_raises_an_alert() {
+        let (key, other) = (TestKey::make(3600, true), TestKey::make(3600, true));
+        let sub = key.subkey_fingerprint();
+        let sub_gone = key.public_with_subkey_revoked_by(&key);
+        let other_gone = other.public_with_subkey_revoked_by(&other);
+        // The other primary key lists the same subkey, with a revocation by `by` on it.
+        let shared = |by: &TestKey| {
+            let listed = pgp::keyring(&key.public_with_subkey_revoked_by(by)).remove(0);
+            let mut public = other.secret.to_public_key();
+            public.public_subkeys = listed.public_subkeys;
+            ::pgp::ser::Serialize::to_bytes(&public).unwrap()
+        };
+        let cases = [
+            ("the only one", key.public(), sub_gone.clone()),
+            (
+                "next to a known one",
+                [other_gone.clone(), key.public()].concat(),
+                [other_gone, sub_gone.clone()].concat(),
+            ),
+            (
+                "known under another primary key",
+                [sub_gone.clone(), shared(&key)].concat(),
+                [sub_gone, shared(&other)].concat(),
+            ),
+        ];
+        let mut s = source();
+        s.stored = "test".into();
+        let it = item("key.gpg");
+        for (name, stored, fetched) in cases {
+            let env = Env::new();
+            env.with(&[("test", &stored)], |v| {
+                let file = env.write("key.gpg", &stored);
+                assert_eq!(v.item(&s, &it, &file).unwrap().0, "pinned-key", "{name}");
+                let file = env.write("key.gpg", &fetched);
+                let err = v.item(&s, &it, &file).unwrap_err().to_string();
+                let want = format!("revoked upstream: [{sub:?}]");
+                assert!(err.contains(&want), "{name}: {err}");
+            });
+            assert_eq!(env.notes().len(), 1, "{name}: {:?}", env.notes());
+        }
+    }
+
+    #[test]
+    fn a_huge_key_file_is_refused() {
+        let env = Env::new();
+        let key = TestKey::new();
+        let mut s = source();
+        s.stored = "test".into();
+        let mut body = key.armored().into_bytes();
+        body.resize(usize::try_from(SIDE_LIMIT).unwrap() + 1, b'\n');
+        env.with(&[("test", &key.public())], |v| {
+            let file = env.write("key.asc", &body);
+            let err = v.item(&s, &item("key.asc"), &file).unwrap_err();
+            assert!(err.to_string().contains("is larger than"), "{err}");
+        });
     }
 
     #[test]

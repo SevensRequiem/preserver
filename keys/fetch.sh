@@ -8,6 +8,8 @@
 #   fetch.sh --update NAME   Fetch a stored keyring again, print which keys, subkeys and user
 #                            ids changed, and replace it only after "yes" on the terminal.
 #
+# A fetched keyring that lists a primary key or a subkey twice is refused.
+#
 # FINGERPRINTS is rewritten from the keyrings whenever one may have been added or replaced.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -45,6 +47,30 @@ fprs() {
         awk -F: '/^pub/{p=1} /^fpr/&&p{print $10; p=0}' | sort
 }
 
+# A subkey that upstream's gnu-keyring lists twice, neither time revoked: primary key and subkey.
+# A test in src/verify/pgp.rs holds the stored keyrings to it.
+known='C015E1AE00989199/AB915D93EF9E0F9A'
+
+# distinct FILE WHAT: dies when FILE lists a primary key twice, or one subkey twice under a primary
+# key. gpg merges such a pair in every listing, and so hides what only one of the two says, a
+# revocation for one; the packets show both.
+distinct() {
+    local twice
+    gpg --batch --list-packets "$1" 2>/dev/null >"$work/packets" || die "gpg cannot read $2"
+    twice=$(awk -v known="$known" '
+        /^:/ { if (kind != "") { bad = 1; exit } }
+        /^:public key packet:/ { kind = "pub" }
+        /^:public sub key packet:/ { kind = "sub" }
+        kind != "" && $1 == "keyid:" {
+            if (kind == "pub") { p = $2; k = p } else k = p "/" $2
+            kind = ""
+            n++
+            if (++seen[k] > 1 + (k == known)) print k
+        }
+        END { exit bad || kind != "" || !n }' "$work/packets") || die "no list of the keys in $2"
+    [[ -z $twice ]] || die "$2 lists a key more than once, so it is not taken: ${twice//$'\n'/ }"
+}
+
 # put NAME: stores $work/NAME.gpg unless keys/ holds a NAME.gpg already.
 put() {
     local name=$1 fprs
@@ -57,6 +83,7 @@ put() {
         fi
         return
     fi
+    distinct "$work/$name.gpg" "the $name keyring just fetched"
     install -m644 "$work/$name.gpg" "$here/$name.gpg"
     printf '%s:\n  %s\n' "$name" "${fprs//$'\n'/$'\n'  }"
 }
@@ -196,6 +223,7 @@ update() {
         echo "$name: nothing changed"
         return
     fi
+    distinct "$work/$name.gpg" "what $(url "$name") serves"
     table "$here/$name.gpg" "the stored $name.gpg" >"$work/old"
     table "$work/$name.gpg" "what $(url "$name") serves" >"$work/new"
     [[ -s $work/new ]] || die "$(url "$name") serves no key"

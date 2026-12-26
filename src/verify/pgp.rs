@@ -3,22 +3,33 @@
 //! The verdict follows what `gpgv` reports as VALIDSIG with a zero exit: every signature in the
 //! file must verify under a key of the keyring, an expired key still counts (upstreams keep
 //! signing past expiry and old releases stay valid), an expired signature or one older than
-//! its key does not, a post-dated one is accepted, and a signing subkey needs a valid, cross-certified binding. One rule is stricter than
-//! gpgv: a key or subkey its owner revoked is refused.
+//! its key does not, a post-dated one is accepted, and a subkey signs when its newest valid
+//! binding says so and holds the subkey's own signature. Two rules are stricter than gpgv: a key
+//! or subkey its owner revoked is refused, whichever entry of the keyring says so, and a binding
+//! without key flags does not make a signing subkey. A key file with more revocations than any
+//! real one is refused whole, since each costs a public-key operation to try.
 
 use anyhow::{Context, Result, bail};
+use pgp::armor::Dearmor;
 use pgp::composed::{
     ArmorOptions, CleartextSignedMessage, Deserializable, DetachedSignature, SignedPublicKey,
     SignedPublicSubKey,
 };
 use pgp::crypto::hash::HashAlgorithm;
-use pgp::packet::{Signature, SignatureType};
-use pgp::types::{KeyDetails, Timestamp};
+use pgp::packet::{PacketHeader, PublicKey, PublicSubkey, Signature, SignatureType};
+use pgp::ser::Serialize;
+use pgp::types::{KeyDetails, PacketLength, Tag, Timestamp, VerifyingKey};
 use std::io::Read;
 
 const ARMOR_BEGIN: &str = "-----BEGIN PGP PUBLIC KEY BLOCK-----";
 const ARMOR_END: &str = "-----END PGP PUBLIC KEY BLOCK-----";
 const SIGNATURE_END: &str = "-----END PGP SIGNATURE-----";
+/// The largest key of an algorithm rpgp verifies takes under 3 KiB.
+const KEY_LIMIT: usize = 8 << 10;
+/// Revocations tried on one copy of a key, and in a whole key file. The stored keyrings hold at
+/// most one on a copy and 23 in a file.
+const COPY_REVOCATIONS: usize = 64;
+const FILE_REVOCATIONS: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Signer {
@@ -42,16 +53,52 @@ fn fpr(k: &impl KeyDetails) -> String {
     format!("{:X}", k.fingerprint())
 }
 
+/// The packets of each primary key in `ring`, without the trust packets, the notes `GnuPG` keeps
+/// in a keyring file of its own (gnu-keyring.gpg is one). rpgp ends a key at the first of them, so
+/// it would see neither the subkeys nor the revocations behind it. And it drops a key along with
+/// the next one when it cannot read that, so each is parsed alone.
+fn entries(ring: &[u8]) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut rest = ring;
+    loop {
+        let mut body = rest;
+        let Ok(header) = PacketHeader::try_from_reader(&mut body) else {
+            break;
+        };
+        // Keys and signatures have a fixed length. Whatever else is here, rpgp judges.
+        let PacketLength::Fixed(len) = header.packet_length() else {
+            break;
+        };
+        let Some(next) = usize::try_from(len).ok().and_then(|n| body.get(n..)) else {
+            break;
+        };
+        let packet = &rest[..rest.len() - next.len()];
+        match (header.tag(), out.last_mut()) {
+            (Tag::Trust, _) => {}
+            (Tag::PublicKey, _) | (_, None) => out.push(packet.to_vec()),
+            (_, Some(key)) => key.extend_from_slice(packet),
+        }
+        rest = next;
+    }
+    match out.last_mut() {
+        Some(key) => key.extend_from_slice(rest),
+        None => out.push(rest.to_vec()),
+    }
+    out
+}
+
 /// The keys that parse, from one binary block. A key that doesn't parse is skipped: one
 /// ancient key must not take the whole keyring down.
 fn binary(bytes: &[u8], out: &mut Vec<SignedPublicKey>) {
-    let Ok(keys) = SignedPublicKey::from_bytes_many(bytes) else {
-        return;
-    };
-    for k in keys {
-        match k {
-            Ok(k) => out.push(k),
-            Err(e) => tracing::debug!("keyring: skipping a key: {e}"),
+    for entry in entries(bytes) {
+        for k in SignedPublicKey::from_bytes_many(&entry[..])
+            .into_iter()
+            .flatten()
+        {
+            match k {
+                Ok(k) => out.push(k),
+                Err(e) => tracing::debug!("keyring: skipping a key: {e}"),
+            }
         }
     }
 }
@@ -71,15 +118,9 @@ pub(crate) fn keyring(bytes: &[u8]) -> Vec<SignedPublicKey> {
         let end = block
             .find(ARMOR_END)
             .map_or(block.len(), |e| e + ARMOR_END.len());
-        match SignedPublicKey::from_armor_many(&block.as_bytes()[..end]) {
-            Ok((keys, _)) => {
-                for k in keys {
-                    match k {
-                        Ok(k) => out.push(k),
-                        Err(e) => tracing::debug!("keyring: skipping a key: {e}"),
-                    }
-                }
-            }
+        let mut packets = Vec::new();
+        match Dearmor::new(&block.as_bytes()[..end]).read_to_end(&mut packets) {
+            Ok(_) => binary(&packets, &mut out),
             Err(e) => tracing::debug!("keyring: skipping an armor block: {e}"),
         }
         rest = &block[end..];
@@ -108,69 +149,165 @@ pub(crate) fn primary_fingerprints(bytes: &[u8]) -> Vec<String> {
     f
 }
 
-fn revoked(key: &SignedPublicKey) -> bool {
-    key.details.revocation_signatures.iter().any(|s| {
-        s.typ() == Some(SignatureType::KeyRevocation) && s.verify_key(&key.primary_key).is_ok()
-    })
+/// rpgp hashes a key again for every signature over it. A key too large to be of any use would
+/// make a file of many such signatures cost its size squared.
+fn plausible(key: &impl Serialize) -> bool {
+    key.write_len() <= KEY_LIMIT
 }
 
-/// The fingerprints of the keys and subkeys of a keyring file that carry a revocation made by
-/// their own primary key: what an upstream publishes when a signing key is stolen.
-pub(crate) fn revocations(bytes: &[u8]) -> Vec<String> {
+/// The revocations of `typ` among one key copy's `sigs`, each of which may cost a public-key
+/// operation: none where a key they are over is not `plausible`, and an error over the bound,
+/// since leaving some untried could read a revoked key as a good one.
+fn claimed(sigs: &[Signature], typ: SignatureType, plausible: bool) -> Result<Vec<&Signature>> {
+    let out: Vec<_> = sigs
+        .iter()
+        .filter(|s| plausible && s.typ() == Some(typ))
+        .collect();
+    if out.len() > COPY_REVOCATIONS {
+        bail!(
+            "implausible key file: a key carries {} revocations, more than {COPY_REVOCATIONS}",
+            out.len()
+        );
+    }
+    Ok(out)
+}
+
+/// Whether any entry of the ring for `key` as a primary carries its revocation. A keyring can hold
+/// a key twice, with the revocation in one entry only: gpg merges the two, rpgp keeps both. Each
+/// signature is checked with `key` itself, so nobody else can revoke it.
+fn revoked(ring: &[SignedPublicKey], key: &(impl VerifyingKey + Serialize)) -> Result<bool> {
+    let copies = ring
+        .iter()
+        .filter(|k| k.primary_key.fingerprint() == key.fingerprint());
+    for copy in copies {
+        let sigs = &copy.details.revocation_signatures;
+        let claims = claimed(sigs, SignatureType::KeyRevocation, plausible(key))?;
+        if claims.iter().any(|s| s.verify_key(key).is_ok()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The subkey revocations one copy claims. Each is over both keys, so both have to be plausible.
+fn claimed_over<'a>(
+    primary: &PublicKey,
+    sub: &'a SignedPublicSubKey,
+) -> Result<Vec<&'a Signature>> {
+    let small = plausible(primary) && plausible(&sub.key);
+    claimed(&sub.signatures, SignatureType::SubkeyRevocation, small)
+}
+
+/// Whether this copy of a subkey carries a revocation by `primary`, which alone can revoke it:
+/// another primary key that lists the subkey has no say.
+fn revoked_by(primary: &PublicKey, sub: &SignedPublicSubKey) -> Result<bool> {
+    let claims = claimed_over(primary, sub)?;
+    Ok(claims
+        .iter()
+        .any(|s| s.verify_subkey_binding(primary, &sub.key).is_ok()))
+}
+
+/// The keys and subkeys of a keyring file that carry a revocation made by their own primary key,
+/// each after that primary key: what an upstream publishes when a signing key is stolen. The file
+/// may be anyone's, so each copy is asked for its own signatures only.
+pub(crate) fn revocations(bytes: &[u8]) -> Result<Vec<(String, String)>> {
+    let ring = keyring(bytes);
+    // Many copies of a key cost as much as many revocations on one: all are counted before any is
+    // tried.
+    let mut claims = 0;
+    for key in &ring {
+        let primary = &key.primary_key;
+        let sigs = &key.details.revocation_signatures;
+        claims += claimed(sigs, SignatureType::KeyRevocation, plausible(primary))?.len();
+        for sub in &key.public_subkeys {
+            claims += claimed_over(primary, sub)?.len();
+        }
+    }
+    if claims > FILE_REVOCATIONS {
+        bail!("implausible key file: {claims} revocations, more than {FILE_REVOCATIONS}");
+    }
     let mut out = Vec::new();
-    for key in keyring(bytes) {
-        if revoked(&key) {
-            out.push(fpr(&key.primary_key));
+    for key in &ring {
+        let primary = &key.primary_key;
+        if revoked(std::slice::from_ref(key), primary)? {
+            out.push((fpr(primary), fpr(primary)));
         }
         for sub in &key.public_subkeys {
-            let gone = sub.signatures.iter().any(|s| {
-                s.typ() == Some(SignatureType::SubkeyRevocation)
-                    && s.verify_subkey_binding(&key.primary_key, &sub.key).is_ok()
-            });
-            if gone {
-                out.push(fpr(&sub.key));
+            if revoked_by(primary, sub)? {
+                out.push((fpr(primary), fpr(&sub.key)));
             }
         }
     }
-    out
+    Ok(out)
 }
 
-/// A subkey may sign when one of its bindings is valid, carries the signing flag and holds
-/// the subkey's own signature back over the primary; a valid revocation ends that.
-fn subkey_usable(key: &SignedPublicKey, sub: &SignedPublicSubKey) -> Result<()> {
-    let valid = |s: &&Signature| s.verify_subkey_binding(&key.primary_key, &sub.key).is_ok();
-    let of = |t: SignatureType| sub.signatures.iter().filter(move |s| s.typ() == Some(t));
-    if of(SignatureType::SubkeyRevocation).any(|s| valid(&s)) {
-        bail!("subkey {} is revoked", fpr(&sub.key));
+/// What gpg asks of a signature in a key besides that it verifies: made with a hash that still
+/// counts, and not before the key that made it.
+fn sound(sig: &Signature, signer: &impl KeyDetails) -> bool {
+    sig.hash_alg() != Some(HashAlgorithm::Md5)
+        && sig.created().is_some_and(|c| c >= signer.created_at())
+}
+
+/// A subkey may sign when the newest of its valid, unexpired bindings carries the signing flag
+/// and holds the subkey's own signature back over the primary. Only the newest counts, from any
+/// entry of the primary key: that is how an owner takes signing away. A valid revocation ends it
+/// for good, also the subkey's own where the ring lists it as a primary key.
+fn subkey_usable(ring: &[SignedPublicKey], primary: &PublicKey, sub: &PublicSubkey) -> Result<()> {
+    let copies: Vec<&SignedPublicSubKey> = ring
+        .iter()
+        .filter(|k| k.primary_key.fingerprint() == primary.fingerprint())
+        .flat_map(|k| &k.public_subkeys)
+        .filter(|s| s.key.fingerprint() == sub.fingerprint())
+        .collect();
+    let mut gone = revoked(ring, sub)?;
+    for copy in &copies {
+        gone |= revoked_by(primary, copy)?;
     }
-    let bound = of(SignatureType::SubkeyBinding).any(|s| {
-        valid(&s)
-            && s.key_flags().sign()
+    if gone {
+        bail!("subkey {} is revoked", fpr(sub));
+    }
+    // Of two made in the same second max_by_key takes the later in the ring, as gpg does.
+    let newest = copies
+        .iter()
+        .flat_map(|s| &s.signatures)
+        .filter(|s| {
+            s.typ() == Some(SignatureType::SubkeyBinding)
+                && sound(s, primary)
+                && !expired(s)
+                && s.verify_subkey_binding(primary, sub).is_ok()
+        })
+        .max_by_key(|s| s.created());
+    let signs = newest.is_some_and(|s| {
+        s.key_flags().sign()
             && s.embedded_signature().is_some_and(|back| {
-                back.verify_primary_key_binding(&sub.key, &key.primary_key)
-                    .is_ok()
+                sound(back, sub) && back.verify_primary_key_binding(sub, primary).is_ok()
             })
     });
-    if !bound {
+    if !signs {
         bail!(
-            "subkey {} has no valid cross-certified signing binding",
-            fpr(&sub.key)
+            "the newest binding of subkey {} is not a valid cross-certified signing binding",
+            fpr(sub)
         );
     }
     Ok(())
 }
 
+/// Whether the signature's own life is over, whatever that of its key.
+fn expired(sig: &Signature) -> bool {
+    let life = sig
+        .signature_expiration_time()
+        .map_or(0, |d| std::time::Duration::from(d).as_secs());
+    let created = sig.created().map_or(0, Timestamp::as_secs);
+    life > 0 && u64::from(created) + life < u64::from(Timestamp::now().as_secs())
+}
+
 fn times(sig: &Signature, key_created: Timestamp) -> Result<()> {
     let created = sig.created().context("signature has no creation time")?;
-    let now = Timestamp::now();
     if created < key_created {
         bail!("signature is older than its key");
     }
-    if let Some(d) = sig.signature_expiration_time() {
-        let life = std::time::Duration::from(d).as_secs();
-        if life > 0 && u64::from(created.as_secs()) + life < u64::from(now.as_secs()) {
-            bail!("signature has expired");
-        }
+    if expired(sig) {
+        bail!("signature has expired");
     }
     Ok(())
 }
@@ -193,7 +330,7 @@ fn check(
         let primary = &key.primary_key;
         if issued(primary.fingerprint(), primary.legacy_key_id()) {
             let r = (|| {
-                if revoked(key) {
+                if revoked(ring, primary)? {
                     bail!("key {} is revoked", fpr(primary));
                 }
                 times(sig, primary.created_at())?;
@@ -215,10 +352,10 @@ fn check(
                 continue;
             }
             let r = (|| {
-                if revoked(key) {
+                if revoked(ring, primary)? {
                     bail!("key {} is revoked", fpr(primary));
                 }
-                subkey_usable(key, sub)?;
+                subkey_usable(ring, primary, &sub.key)?;
                 times(sig, sub.key.created_at())?;
                 sig.verify(&sub.key, open()?)
                     .map_err(|e| anyhow::anyhow!("{e}"))
@@ -371,7 +508,8 @@ mod tests {
     use crate::keys;
     use crate::testutil::TempDir;
     use crate::verify::testkey::TestKey;
-    use ::pgp::ser::Serialize;
+    use ::pgp::composed::KeyType;
+    use base64ct::{Base64, Encoding};
     use std::io::Cursor;
     use std::path::Path;
     use std::process::Command;
@@ -423,6 +561,390 @@ mod tests {
             keys::EMBEDDED.len(),
             "a listed keyring is not embedded"
         );
+    }
+
+    /// Subkey 652006D4... of gnu-keyring's C015E1AE00989199 is there twice, as upstream has it.
+    /// `known` in keys/fetch.sh lists it too. gpg shows such a pair as one, so a keyring that
+    /// holds one hides what differs between them.
+    #[test]
+    fn no_other_embedded_key_is_listed_twice() {
+        for (name, bytes) in keys::EMBEDDED {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut twice = Vec::new();
+            for key in keyring(bytes) {
+                let subs = key.public_subkeys.iter().map(|s| fpr(&s.key));
+                for f in std::iter::once(fpr(&key.primary_key)).chain(subs) {
+                    if !seen.insert(f.clone()) {
+                        twice.push(f);
+                    }
+                }
+            }
+            let known: &[&str] = match *name {
+                "gnu-keyring" => &["652006D4169BED1E5E16DAB6AB915D93EF9E0F9A"],
+                _ => &[],
+            };
+            assert_eq!(twice, known, "{name}");
+        }
+    }
+
+    #[test]
+    fn every_stored_keyring_is_under_the_revocation_bounds() {
+        for (name, bytes) in keys::EMBEDDED {
+            revocations(bytes).unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        }
+    }
+
+    /// Past the bound a key file is refused: with some revocations untried, "not revoked" would
+    /// be a guess.
+    #[test]
+    fn too_many_revocations_fail_the_key_file() {
+        let mut key = TestKey::make(3600, true);
+        let (sig, sub_sig) = (key.sign(DATA), key.sign_with_subkey(DATA));
+        let sub_gone = key.public_with_subkey_revoked_by(&key);
+        let over = |ring: &[u8], sig: &[u8]| {
+            let e = format!("{:#}", revocations(ring).unwrap_err());
+            assert!(e.contains("implausible key file"), "{e}");
+            let e = format!("{:#}", verify(ring, sig, DATA).unwrap_err());
+            assert!(e.contains("implausible key file"), "{e}");
+        };
+
+        let subkey = |n| {
+            let mut k = keyring(&sub_gone).remove(0);
+            let sigs = &mut k.public_subkeys[0].signatures;
+            let is_gone = |s: &&Signature| s.typ() == Some(SignatureType::SubkeyRevocation);
+            let gone = sigs.iter().find(is_gone).unwrap().clone();
+            sigs.resize(sigs.len() + n - 1, gone);
+            k.to_bytes().unwrap()
+        };
+        assert_eq!(revocations(&subkey(64)).unwrap().len(), 1);
+        over(&subkey(65), &sub_sig);
+
+        key.revoke();
+        let primary = |n| {
+            let mut k = keyring(&key.public()).remove(0);
+            let gone = k.details.revocation_signatures[0].clone();
+            k.details.revocation_signatures.resize(n, gone);
+            k.to_bytes().unwrap()
+        };
+        assert_eq!(revocations(&primary(64)).unwrap().len(), 1);
+        over(&primary(65), &sig);
+
+        // No copy over its own bound, and the file over its.
+        let copies = primary(64);
+        assert_eq!(revocations(&copies.repeat(16)).unwrap().len(), 16);
+        let e = format!("{:#}", revocations(&copies.repeat(17)).unwrap_err());
+        assert!(e.contains("1088 revocations"), "{e}");
+    }
+
+    /// `GnuPG`'s trust packets stand between a key and its revocation in a keyring file.
+    #[test]
+    fn trust_packets_hide_nothing() {
+        // The two revoked primary keys gpg shows in gnu-keyring, which is such a file.
+        let gone = revocations(keys::embedded("gnu-keyring").unwrap()).unwrap();
+        for f in [
+            "90A79E2FC6F4AAB5B604974FE15DD857B15C37D1",
+            "58A9F369146C4EC55B15B5AA00A8BAE9F1AA0623",
+        ] {
+            assert!(gone.contains(&(f.into(), f.into())), "{f}: {gone:?}");
+        }
+        // And one of its revoked subkeys.
+        let sub = "BEFABCDFC996D20A62C0DBFDAE808815352116BD";
+        assert!(gone.iter().any(|(_, f)| f == sub), "{gone:?}");
+
+        let mut key = TestKey::make(3600, true);
+        let (sig, sub_sig) = (key.sign(DATA), key.sign_with_subkey(DATA));
+        // One after every packet, as gpg writes them: old format, two bytes.
+        let noted = |ring: &[u8]| {
+            let mut out = Vec::new();
+            let mut rest = ring;
+            while !rest.is_empty() {
+                let mut body = rest;
+                let header = PacketHeader::try_from_reader(&mut body).unwrap();
+                let PacketLength::Fixed(len) = header.packet_length() else {
+                    panic!("{header:?}");
+                };
+                let end = rest.len() - body.len() + len as usize;
+                out.extend_from_slice(&rest[..end]);
+                out.extend([0xb0, 2, 0, 3]);
+                rest = &rest[end..];
+            }
+            out
+        };
+        let ring = noted(&key.public());
+        assert_eq!(entries(&ring), [key.public()]);
+        assert_eq!(entries(&[&ring[..], &ring].concat()).len(), 2);
+        verify(&ring, &sig, DATA).unwrap();
+        verify(&ring, &sub_sig, DATA).unwrap();
+        let ring = noted(&key.public_with_subkey_revoked_by(&key));
+        verify(&ring, &sig, DATA).unwrap();
+        assert!(verify(&ring, &sub_sig, DATA).is_err());
+        key.revoke();
+        assert!(verify(&noted(&key.public()), &sig, DATA).is_err());
+        // A stream cut off anywhere is passed on as it is.
+        let ring = key.public();
+        for n in 0..ring.len() {
+            assert_eq!(entries(&ring[..n]).concat(), &ring[..n]);
+        }
+    }
+
+    /// gpg merges two entries of one key and rpgp keeps both: a revocation in either counts.
+    #[test]
+    fn a_revocation_in_any_entry_of_the_key_counts() {
+        let mut key = TestKey::make(3600, true);
+        let (sig, sub_sig) = (key.sign(DATA), key.sign_with_subkey(DATA));
+        let doc = key.clearsign("Codename: trixie\n");
+        let sub_doc = key.clearsign_subkey("Codename: trixie\n");
+        let clean = key.public();
+        let refused = |other: &[u8], sigs: &[&[u8]], docs: &[&str]| {
+            for ring in [[&clean, other].concat(), [other, &clean].concat()] {
+                for sig in sigs {
+                    let err = format!("{:#}", verify(&ring, sig, DATA).unwrap_err());
+                    assert!(err.contains("revoked"), "{err}");
+                }
+                for doc in docs {
+                    let err = release(&keyring(&ring), doc.as_bytes()).unwrap_err();
+                    assert!(format!("{err:#}").contains("revoked"), "{err:#}");
+                }
+            }
+        };
+
+        let sub_gone = key.public_with_subkey_revoked_by(&key);
+        refused(&sub_gone, &[&sub_sig], &[&sub_doc]);
+        // The primary key signs on.
+        verify(&[&clean[..], &sub_gone].concat(), &sig, DATA).unwrap();
+        // The same subkey twice under one entry, as gnu-keyring has one.
+        let mut one = key.secret.to_public_key();
+        one.public_subkeys
+            .extend(keyring(&sub_gone).remove(0).public_subkeys);
+        let err = verify(&one.to_bytes().unwrap(), &sub_sig, DATA).unwrap_err();
+        assert!(format!("{err:#}").contains("revoked"), "{err:#}");
+
+        // The subkey, listed as a primary key too, revoked itself there.
+        refused(&key.subkey_as_revoked_primary(), &[&sub_sig], &[&sub_doc]);
+
+        key.revoke();
+        refused(&key.public(), &[&sig, &sub_sig], &[&doc, &sub_doc]);
+    }
+
+    /// Bindings of a subkey and whether it may sign with them: name, keyring, signature, verdict.
+    fn binding_cases() -> Vec<(&'static str, Vec<u8>, Vec<u8>, bool)> {
+        const SHA256: HashAlgorithm = HashAlgorithm::Sha256;
+        let (made, old, mid, new) = (3600, now() - 1800, now() - 1500, now() - 900);
+        let early = now() - 7200;
+        let key = TestKey::make(made, true);
+        let thief = TestKey::make(made, true);
+        let signs = |at| key.bind(SHA256, at, true, None, Some(at));
+        let encrypts = |at| key.bind(SHA256, at, false, None, None);
+        // Its ten minutes were over a quarter of an hour ago.
+        let lapsed = |sign| key.bind(SHA256, mid, sign, Some(600), Some(mid));
+        let sig = key.sign_with_subkey(DATA);
+        let mut cases: Vec<_> = [
+            ("signs", vec![signs(old)], true),
+            ("taken away", vec![signs(old), encrypts(new)], false),
+            (
+                "taken away, listed first",
+                vec![encrypts(new), signs(old)],
+                false,
+            ),
+            ("added", vec![encrypts(old), signs(new)], true),
+            ("added, listed first", vec![signs(new), encrypts(old)], true),
+            (
+                "same second, signs last",
+                vec![encrypts(old), signs(old)],
+                true,
+            ),
+            (
+                "same second, signs first",
+                vec![signs(old), encrypts(old)],
+                false,
+            ),
+            ("expired binding", vec![lapsed(true)], false),
+            (
+                "expired over a live one",
+                vec![signs(old), lapsed(false)],
+                true,
+            ),
+            (
+                "newest without a signature back",
+                vec![signs(old), key.bind(SHA256, new, true, None, None)],
+                false,
+            ),
+            (
+                "signature back older than the subkey",
+                vec![key.bind(SHA256, old, true, None, Some(early))],
+                false,
+            ),
+            (
+                "binding older than the key",
+                vec![key.bind(SHA256, early, true, None, Some(old))],
+                false,
+            ),
+            (
+                "newest made by someone else",
+                vec![signs(old), thief.bind(SHA256, new, false, None, None)],
+                true,
+            ),
+        ]
+        .into_iter()
+        .map(|(name, bindings, want)| (name, key.public_bound_by(bindings), sig.clone(), want))
+        .collect();
+        // Ed25519 takes no MD5 hash, RSA does.
+        let rsa = TestKey::of(KeyType::Rsa(2048), made, true);
+        for (name, hash, want) in [
+            ("RSA binding", SHA256, true),
+            ("MD5 binding", HashAlgorithm::Md5, false),
+        ] {
+            let ring = rsa.public_bound_by(vec![rsa.bind(hash, old, true, None, Some(old))]);
+            cases.push((name, ring, rsa.sign_with_subkey(DATA), want));
+        }
+        cases
+    }
+
+    #[test]
+    fn only_the_newest_binding_of_a_subkey_counts() {
+        for (name, ring, sig, want) in binding_cases() {
+            let got = verify(&ring, &sig, DATA);
+            assert_eq!(got.is_ok(), want, "{name}: {got:?}");
+        }
+        // Also when the newest stands in another entry of the same key.
+        let key = TestKey::make(3600, true);
+        let sig = key.sign_with_subkey(DATA);
+        let bound = |at, sign| {
+            key.public_bound_by(vec![key.bind(
+                HashAlgorithm::Sha256,
+                at,
+                sign,
+                None,
+                Some(at),
+            )])
+        };
+        let (a, b) = (bound(now() - 1800, true), bound(now() - 900, false));
+        verify(&a, &sig, DATA).unwrap();
+        for ring in [[&a[..], &b].concat(), [&b[..], &a].concat()] {
+            let err = verify(&ring, &sig, DATA).unwrap_err();
+            assert!(format!("{err:#}").contains("newest binding"), "{err:#}");
+        }
+    }
+
+    /// The subkeys that sign GCC, glibc, Emacs and others stand behind trust packets.
+    #[test]
+    fn signing_subkeys_of_the_gnu_keyring() {
+        let ring = keyring(keys::embedded("gnu-keyring").unwrap());
+        let usable = |fp: &str| {
+            let (key, sub) = ring
+                .iter()
+                .flat_map(|k| k.public_subkeys.iter().map(move |s| (k, s)))
+                .find(|(_, s)| fpr(&s.key) == fp)
+                .unwrap_or_else(|| panic!("{fp} is not in the ring"));
+            assert!(!revoked(&ring, &key.primary_key).unwrap(), "{fp}");
+            subkey_usable(&ring, &key.primary_key, &sub.key)
+        };
+        for fp in [
+            "7F74F97C103468EE5D750B583AB00996FC26A641",
+            // Expired in 2026: what it signed still verifies.
+            "FD19E6D31B192EE4DC63EAD3DC2B16215ED5412A",
+            "9B917007AE030E36E4FC248B695B7AE4BF066240",
+            "D5D527E7E338A682CBADB1C1217FCF7314636C07",
+        ] {
+            usable(fp).unwrap();
+        }
+        // Its owner made an encryption key of it.
+        usable("12375A12BCB5DF97A19AF9C5E34D7BADA3DACC14").unwrap_err();
+    }
+
+    /// A fetched key file is anyone's bytes: the work on it grows with its size, not the square.
+    /// Squared, each of these takes minutes; the bound leaves room for a slow machine.
+    #[test]
+    fn a_hostile_key_file_costs_no_more_than_its_size() {
+        let start = std::time::Instant::now();
+        // One subkey many times over, each with a revocation that fails only at the last step.
+        let key = TestKey::make(3600, true);
+        let mut bare = key.secret.to_public_key();
+        bare.public_subkeys.clear();
+        let mut ring = bare.to_bytes().unwrap();
+        let mut copy = key.public_bound_by(vec![key.revoke_own_subkey()])[ring.len()..].to_vec();
+        *copy.last_mut().unwrap() ^= 1;
+        ring.extend(copy.repeat(4000));
+        assert_eq!(keyring(&ring)[0].public_subkeys.len(), 4000);
+        // Too many to try, and so not to be read as none revoked.
+        let e = revocations(&ring).unwrap_err().to_string();
+        assert!(e.contains("implausible key file: 4000"), "{e}");
+
+        // A huge key of an unknown algorithm under many signatures: each would hash all of it.
+        let packet = |tag: u8, body: &[u8]| {
+            let len = u32::try_from(body.len()).unwrap().to_be_bytes();
+            [&[0xc0 | tag, 0xff], &len[..], body].concat()
+        };
+        let params = vec![0; 4 << 20];
+        let len = u32::try_from(params.len()).unwrap().to_be_bytes();
+        let mut ring = packet(6, &[&[6, 0, 0, 0, 1, 99], &len[..], &params].concat());
+        // Version, key revocation, algorithm, SHA-256; no subpackets, hash bytes; salt, signature.
+        let sig = [&[6, 0x20, 99, 8][..], &[0; 10], &[16], &[0; 24]].concat();
+        ring.extend(packet(2, &sig).repeat(50_000));
+        let n = keyring(&ring)[0].details.revocation_signatures.len();
+        assert_eq!(n, 50_000);
+        assert_eq!(revocations(&ring).unwrap().len(), 0);
+
+        // The same under a subkey revocation, which hashes the primary key and the subkey: either
+        // one of them huge. Untried for its size, so no number of them is over the bound.
+        let unknown = |tag: u8, len: usize| {
+            let size = u32::try_from(len).unwrap().to_be_bytes();
+            packet(
+                tag,
+                &[&[6, 0, 0, 0, 1, 99], &size[..], &vec![0; len]].concat(),
+            )
+        };
+        let sig = [&[6, 0x28, 99, 8][..], &[0; 10], &[16], &[0; 24]].concat();
+        let sigs = packet(2, &sig).repeat(50_000);
+        for (primary, sub) in [(32, 4 << 20), (4 << 20, 32)] {
+            let ring = [unknown(6, primary), unknown(14, sub), sigs.clone()].concat();
+            let n = keyring(&ring)[0]
+                .public_subkeys
+                .first()
+                .unwrap_or_else(|| panic!("no subkey for {primary}, {sub}"))
+                .signatures
+                .len();
+            assert_eq!(n, 50_000);
+            assert_eq!(revocations(&ring).unwrap().len(), 0);
+        }
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
+    }
+
+    /// A key only goes out of use by its owner's word.
+    #[test]
+    fn nobody_else_can_revoke_a_key() {
+        let key = TestKey::make(3600, true);
+        let (sig, sub_sig) = (key.sign(DATA), key.sign_with_subkey(DATA));
+        let mut thief = TestKey::new();
+        thief.revoke();
+        // The thief's revocation of its own key, put on an entry of this one.
+        let mut whole = key.secret.to_public_key();
+        whole.details.revocation_signatures = thief
+            .secret
+            .to_public_key()
+            .details
+            .revocation_signatures
+            .clone();
+        // The thief revokes the subkey, on an entry of this key and as a subkey of its own.
+        let planted = key.public_with_subkey_revoked_by(&thief);
+        let mut own = thief.secret.to_public_key();
+        own.public_subkeys = keyring(&planted).remove(0).public_subkeys;
+        // The thief lists the primary key as a subkey that it revokes.
+        let mut below = thief.secret.to_public_key();
+        below.public_subkeys = key.primary_as_subkey_revoked_by(&thief);
+        for junk in [
+            whole.to_bytes().unwrap(),
+            planted,
+            own.to_bytes().unwrap(),
+            below.to_bytes().unwrap(),
+        ] {
+            for ring in [[key.public(), junk.clone()], [junk, key.public()]] {
+                let ring = ring.concat();
+                assert_eq!(keyring(&ring).len(), 2);
+                verify(&ring, &sig, DATA).unwrap();
+                verify(&ring, &sub_sig, DATA).unwrap();
+            }
+        }
     }
 
     #[test]
@@ -664,6 +1186,35 @@ mod tests {
         assert_eq!(primary_fingerprints(b"no keys here"), Vec::<String>::new());
     }
 
+    /// An armored keyring is read as the binary one is.
+    #[test]
+    fn armor_hides_nothing_either() {
+        let armor = |ring: &[u8]| {
+            let mut text = format!("{ARMOR_BEGIN}\n\n");
+            for line in ring.chunks(48) {
+                text += &Base64::encode_string(line);
+                text.push('\n');
+            }
+            format!("{text}{ARMOR_END}\n").into_bytes()
+        };
+        // Trust packets, and two keys rpgp cannot read.
+        let ring = keys::embedded("gnu-keyring").unwrap();
+        let text = armor(ring);
+        assert!(keyring(ring) == keyring(&text), "the armored one differs");
+        assert_eq!(revocations(&text).unwrap(), revocations(ring).unwrap());
+
+        // The key before one that cannot be read, here an RSA key of 9888 bits, stays.
+        let key = TestKey::new();
+        let mut body = vec![4, 0, 0, 0, 1, 1, 0x26, 0xa0];
+        body.extend([0xff; 1236]);
+        body.extend([0, 17, 1, 0, 1]);
+        let len = u16::try_from(body.len()).unwrap().to_be_bytes();
+        let ring = [&key.public()[..], &[0x99], &len, &body].concat();
+        for ring in [armor(&ring), ring] {
+            assert_eq!(primary_fingerprints(&ring), [key.fingerprint()]);
+        }
+    }
+
     #[test]
     fn armored_keyring_holds_the_same_keys_byte_for_byte() {
         let ring = keys::embedded("fedora").unwrap();
@@ -834,6 +1385,10 @@ mod tests {
                 DATA,
             ),
         ];
+        let bindings = binding_cases()
+            .into_iter()
+            .map(|(name, ring, sig, _)| (name, ring, sig, DATA));
+        let cases: Vec<Case> = cases.into_iter().chain(bindings).collect();
         let mut diffs = Vec::new();
         for (i, (name, ring, sig, data)) in cases.iter().enumerate() {
             let dir = tmp.path().join(i.to_string());
