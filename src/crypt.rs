@@ -45,6 +45,11 @@ pub(crate) fn decrypt<R: Read>(identities: &Identities, input: R) -> Result<Stre
     Ok(Decryptor::new(input)?.decrypt(identities.iter().map(|i| i.as_ref() as &dyn Identity))?)
 }
 
+/// Whether `data` is an age file only a passphrase opens, as an `identity.age` must be.
+pub(crate) fn is_locked(data: &[u8]) -> bool {
+    Decryptor::new(data).is_ok_and(|d| d.is_scrypt())
+}
+
 /// Opens a passphrase-locked `identity.age` and returns the keys inside.
 pub(crate) fn unlock(locked: &[u8], passphrase: SecretString) -> Result<Identities> {
     let mut key = scrypt::Identity::new(passphrase);
@@ -136,6 +141,17 @@ mod tests {
             .read_to_end(&mut plain)
             .unwrap();
         assert_eq!(plain, b"payload");
+    }
+
+    #[test]
+    fn only_a_passphrase_file_counts_as_locked() {
+        let sealed = crate::testutil::locked("AGE-SECRET-KEY-1QQQQ");
+        assert!(is_locked(&sealed));
+        assert!(!is_locked(&sealed[..sealed.len() / 4]), "cut off");
+        let to = x25519::Identity::generate().to_public();
+        let for_a_key = encrypt(&[to], Vec::new()).unwrap().finish().unwrap();
+        assert!(!is_locked(&for_a_key));
+        assert!(!is_locked(b"AGE-SECRET-KEY-1QQQQ") && !is_locked(b""));
     }
 
     #[test]

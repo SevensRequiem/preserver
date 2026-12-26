@@ -4,7 +4,7 @@ use super::*;
 use crate::public::versioned::SetFile;
 use crate::resolve::hex;
 use crate::scrub::personal::Tee;
-use crate::testutil::TempDir;
+use crate::testutil::{TempDir, locked};
 use std::fmt::Write as _;
 use std::os::unix::fs::MetadataExt;
 use std::sync::Mutex;
@@ -69,7 +69,7 @@ impl Fake {
             capacity: Mutex::new(None),
             on_say: Mutex::new(None),
         };
-        write(&f.home().join("identity.age"), b"home key");
+        write(&f.home().join("identity.age"), &locked("home key"));
         f.version(
             "keys",
             "2026-11-01",
@@ -320,9 +320,10 @@ const MUSIC: &str = "local-personal/music/2026-11/L0.tar.zst.age";
 /// A primary with a key, two folders and a differential.
 fn parts_fake() -> Fake {
     let f = Fake::new();
-    for rel in [KEY, DOCS_DIFF, MUSIC] {
+    for rel in [DOCS_DIFF, MUSIC] {
         write(&f.primary().join("preserver").join(rel), rel.as_bytes());
     }
+    write(&f.primary().join("preserver").join(KEY), &locked("key"));
     f
 }
 
@@ -426,10 +427,12 @@ fn a_primary_without_the_key_makes_no_copy_without_one() {
         let f = parts_fake();
         std::fs::remove_file(f.primary().join("preserver").join(KEY)).unwrap();
         write(&f.home().join("recipient.txt"), b"age1x");
+        let home_key = std::fs::read(f.home().join("identity.age")).unwrap();
+        let on_target = || std::fs::read(f.dst().join(KEY)).unwrap();
         let job = f.copy(&[sets]);
         assert_eq!(job.state, JobState::Done, "{:?}", job.error);
         assert!(f.stored().iter().any(|r| r == archive), "{sets}");
-        assert_eq!(read(&f.dst().join(KEY)), "home key", "{sets}");
+        assert_eq!(on_target(), home_key, "{sets}");
         assert_eq!(read(&f.dst().join(parts::RECIPIENT)), "age1x", "{sets}");
 
         // The target has it now, so home may lose its own.
@@ -438,11 +441,11 @@ fn a_primary_without_the_key_makes_no_copy_without_one() {
         assert_eq!(job.state, JobState::Done, "{:?}", job.error);
 
         // Another key there is the only one its older archives open with: it stays.
-        write(&f.home().join("identity.age"), b"new key");
+        write(&f.home().join("identity.age"), &locked("new key"));
         let job = f.copy(&[sets]);
         assert_eq!(job.state, JobState::Failed);
         assert!(job.error.unwrap().contains("not the one in"), "{sets}");
-        assert_eq!(read(&f.dst().join(KEY)), "home key", "{sets}");
+        assert_eq!(on_target(), home_key, "{sets}");
     }
 
     // No key anywhere: the archives go, and the job says what they lack.
@@ -473,6 +476,74 @@ fn a_primary_without_the_key_makes_no_copy_without_one() {
     std::fs::remove_file(f.home().join("identity.age")).unwrap();
     let job = f.copy(&["keys"]);
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+}
+
+/// A key in clear beside the archives it opens is no better than archives in clear.
+#[test]
+fn a_key_without_a_passphrase_never_goes_beside_the_archives() {
+    // As age-keygen writes it, and encrypted for a key instead of a passphrase.
+    let clear = b"# created: 2026-11-01\nAGE-SECRET-KEY-1QQQQ\n".to_vec();
+    let to = age::x25519::Identity::generate().to_public();
+    let mut w = crate::crypt::encrypt(&[to], Vec::new()).unwrap();
+    io::Write::write_all(&mut w, &clear).unwrap();
+    let sets = ["personal/local/docs".to_string()];
+    for bad in [clear, w.finish().unwrap(), Vec::new()] {
+        // The one at home, with none on the primary.
+        let f = parts_fake();
+        let on_primary = f.primary().join("preserver").join(KEY);
+        std::fs::remove_file(&on_primary).unwrap();
+        write(&f.home().join("identity.age"), &bad);
+        write(&f.home().join("recipient.txt"), b"age1x");
+        let plan = || {
+            let primary = PRIMARY.parse().unwrap();
+            f.with_env(|env| dry_run(env, &primary, &f.dir_target(), &sets, None))
+                .unwrap()
+        };
+        assert!(plan().contains("not an age file locked with a passphrase"));
+        let job = f.copy(&[&sets[0]]);
+        assert_eq!(job.state, JobState::Failed);
+        let err = job.error.unwrap();
+        assert!(err.contains("cannot be restored by itself"), "{err}");
+        assert!(err.contains(&f.home().display().to_string()), "{err}");
+        assert!(err.contains("locked with a passphrase"), "{err}");
+        assert_eq!(f.stored(), [DOCS_DIFF, DOCS], "no key file");
+
+        // The one on the primary. The key at home does not make up for it.
+        write(&f.home().join("identity.age"), &locked("home key"));
+        write(&on_primary, &bad);
+        assert!(plan().contains("on the primary is not an age file locked"));
+        let job = f.copy(&[&sets[0]]);
+        assert_eq!(job.state, JobState::Failed);
+        let err = job.error.unwrap();
+        assert!(err.contains("on the primary is not an age file"), "{err}");
+        assert_eq!(f.stored(), [DOCS_DIFF, DOCS]);
+
+        // One a copy put on the target before this was checked is not passed over.
+        write(&f.dst().join(KEY), &bad);
+        write(&on_primary, &bad);
+        let err = f.copy(&[&sets[0]]).error.unwrap();
+        assert!(err.contains("anyone with this copy"), "{err}");
+        write(&on_primary, &locked("key"));
+        let job = f.copy(&[&sets[0]]);
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+        let key = std::fs::read(f.dst().join(KEY)).unwrap();
+        assert_eq!(key, std::fs::read(&on_primary).unwrap());
+    }
+}
+
+/// The key was replaced by a clear one after the scan looked at it.
+#[test]
+fn a_key_that_changes_under_the_copy_is_not_copied() {
+    let f = parts_fake();
+    let on_primary = f.primary().join("preserver").join(KEY);
+    *f.on_say.lock().unwrap() = Some(Box::new(move || {
+        write(&on_primary, b"AGE-SECRET-KEY-1QQQQ");
+    }));
+    let job = f.copy(&["personal/local/docs"]);
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.error.unwrap();
+    assert!(err.contains(KEY), "{err}");
+    assert_eq!(f.stored(), [DOCS_DIFF, DOCS]);
 }
 
 /// What a part is for: with nothing but the copy, its archives restore.

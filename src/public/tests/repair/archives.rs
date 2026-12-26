@@ -28,7 +28,8 @@ struct Arch {
 impl Arch {
     fn new() -> Self {
         let fx = Fx::new();
-        write(&fx.env.paths.personal.join("identity.age"), b"home key");
+        let key = crate::testutil::locked("home key");
+        write(&fx.env.paths.personal.join("identity.age"), &key);
         Self { fx }
     }
 

@@ -27,6 +27,19 @@ impl Drop for TempDir {
     }
 }
 
+/// `text` as an age file locked with a passphrase, at a work factor no real one may have.
+pub(crate) fn locked(text: &str) -> Vec<u8> {
+    let mut lock = age::scrypt::Recipient::new("pw".to_string().into());
+    lock.set_work_factor(2);
+    let to = std::iter::once(&lock as &dyn age::Recipient);
+    let mut w = age::Encryptor::with_recipients(to)
+        .unwrap()
+        .wrap_output(Vec::new())
+        .unwrap();
+    std::io::Write::write_all(&mut w, text.as_bytes()).unwrap();
+    w.finish().unwrap()
+}
+
 /// A FIFO at `path`, which a blocking open would wait on forever.
 #[cfg(unix)]
 pub(crate) fn fifo(path: &Path) {

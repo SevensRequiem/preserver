@@ -273,7 +273,8 @@ pub(crate) const PERSONAL_TMP: &str = ".state/personal.copying";
 /// copy of something the primary has lost. So a file that rotted on the primary replaces nothing
 /// either: one nothing wrote since it was recorded in `book` has to hold what the record says, or
 /// it goes into `damaged` with what is wrong and the rest goes on. So does one that cannot be read,
-/// while `here` says the primary is still mounted. Returns `(rel, sha256)` per file written.
+/// while `here` says the primary is still mounted. A file with a hash in `files` has to be that one
+/// too. Returns `(rel, sha256)` per file written.
 pub(crate) fn copy_personal(
     ctx: &Ctx,
     src: &Path,
@@ -302,7 +303,10 @@ pub(crate) fn copy_personal(
             _ => Vec::new(),
         };
         let h = loop {
-            let good = |got: &str| want.is_empty() || want.iter().any(|w| w == got);
+            let good = |got: &str| {
+                (want.is_empty() || want.iter().any(|w| w == got))
+                    && (f.sha256.is_empty() || f.sha256 == got)
+            };
             match copy_file_via(ctx, &from, &to, &tmp, &good) {
                 Err(e) if e.is::<Rotted>() => {}
                 Err(e) if e.is::<Unread>() && here() => {

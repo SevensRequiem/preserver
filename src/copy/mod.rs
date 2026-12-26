@@ -298,6 +298,9 @@ struct Scan {
     missing: Vec<(String, String)>,
     /// Personal archives are selected and the primary has no key to go with them.
     no_key: bool,
+    /// What is wrong with an `identity.age` on the primary or the target. One on the primary that
+    /// no passphrase locks is not among the files to copy.
+    bad_keys: Vec<String>,
 }
 
 /// Reads the primary and the target (`None`: an empty, absent target) into planner inputs.
@@ -348,6 +351,7 @@ fn scan(
         .map(|t| (t, "no backups of it on the primary yet".to_string()))
         .collect();
     let (mut archives, mut key) = (false, false);
+    let mut bad_keys = Vec::new();
     for tree in PERSONAL {
         let busy = tree != KIT_EXTRA;
         let want = if busy {
@@ -362,7 +366,25 @@ fn scan(
             walk_taken(&src.join(tree), tree, busy, &take, &mut files)?;
         }
         archives |= busy && files.iter().any(|(rel, ..)| parts::is_archive(rel));
-        key |= files.iter().any(|(rel, ..)| rel == parts::KEY);
+        let mut key_sha256 = String::new();
+        if files.iter().any(|(rel, ..)| rel == parts::KEY) {
+            key = true;
+            let bad = match read_meta(&src.join(parts::KEY)) {
+                Ok(b) if crate::crypt::is_locked(&b) => {
+                    key_sha256 = crate::resolve::hex(&Sha256::digest(&b));
+                    None
+                }
+                Ok(_) => Some(format!("is {UNLOCKED}")),
+                Err(e) => Some(format!("cannot be read ({e})")),
+            };
+            if let Some(bad) = bad {
+                files.retain(|(rel, ..)| rel != parts::KEY);
+                bad_keys.push(format!(
+                    "{} on the primary {bad}, so it was not copied; put the locked one there",
+                    parts::KEY
+                ));
+            }
+        }
         let mut on_target = HashMap::new();
         if let Some(d) = dst {
             plain_dirs(&[&d.join(tree)])?;
@@ -375,7 +397,12 @@ fn scan(
             .map(|(rel, len, _)| FileEnt {
                 rel: rel.clone(),
                 len: *len,
-                sha256: String::new(),
+                // The bytes found locked above are the only ones to copy.
+                sha256: if rel == parts::KEY {
+                    key_sha256.clone()
+                } else {
+                    String::new()
+                },
             })
             .collect();
         let admitted = limits.admit(&ents, "", &mut skipped);
@@ -393,6 +420,17 @@ fn scan(
                 on_target.remove(&f.rel);
                 personal.push(f);
             }
+        }
+        // One that stays: an earlier copy may have put a key in clear there.
+        if want
+            && on_target.contains_key(parts::KEY)
+            && let Some(there) = dst.map(|d| d.join(parts::KEY))
+            && read_meta(&there).is_ok_and(|b| !crate::crypt::is_locked(&b))
+        {
+            bad_keys.push(format!(
+                "{} is {UNLOCKED}: anyone with this copy can open its archives; replace it with the locked one",
+                there.display()
+            ));
         }
         personal_kept += on_target.values().map(|l| limits.fp(*l)).sum::<u64>();
     }
@@ -600,13 +638,18 @@ fn scan(
             skipped,
             missing,
             no_key: archives && !key,
+            bad_keys,
         },
     ))
 }
 
+/// How an `identity.age` that anyone who finds it can use reads in an error.
+const UNLOCKED: &str = "not an age file locked with a passphrase";
+
 /// The key files a copy of a primary without the key takes from home instead: `init` puts them on
 /// the primary of that day only, and backups go on without them on one chosen later. None when the
-/// target has the key already. An error is why the archives would not restore from the target.
+/// target has the key already. An error is why the archives would not restore from the target. A
+/// key no passphrase locks never goes beside the archives it opens.
 fn home_key(home: &Path, dst: Option<&Path>) -> Result<Vec<(&'static str, Vec<u8>)>> {
     let found = |read: io::Result<Vec<u8>>, path: &Path| match read {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -630,6 +673,10 @@ fn home_key(home: &Path, dst: Option<&Path>) -> Result<Vec<(&'static str, Vec<u8
             home.display()
         ),
         (_, Some(_)) => Ok(Vec::new()),
+        (Some(key), None) if !crate::crypt::is_locked(&key) => bail!(
+            "the primary has no identity.age, and the one in {} is {UNLOCKED}, so it was not put beside the archives it opens; lock it ('age -p') and put it into preserver/github-repos-personal/ on the primary",
+            home.display()
+        ),
         (Some(key), None) => {
             let recipient = at_home("recipient.txt")?.map(|r| (parts::RECIPIENT, r));
             Ok(recipient.into_iter().chain([(parts::KEY, key)]).collect())
@@ -863,6 +910,7 @@ fn execute(
     if let Some(e) = keyless {
         failed.push(format!("this copy cannot be restored by itself: {e:#}"));
     }
+    failed.extend(scanned.bad_keys);
     // Verify reads the archives only: nothing says what a person's file should hold.
     let (archives, own): (Vec<_>, Vec<_>) = damaged.iter().partition(|(rel, _)| {
         crate::scrub::personal::UNITS
@@ -1571,8 +1619,10 @@ fn dry_run(
     let cat = Catalog::embedded()?;
     let missing = |s: &Scan, dst: Option<&Path>| {
         let no_key = s.no_key.then(|| home_key(env.home, dst).err()).flatten();
-        let no_key = no_key.map(|e| ("the key for a restore".to_string(), format!("{e:#}")));
-        s.missing.iter().cloned().chain(no_key).collect::<Vec<_>>()
+        let keys = no_key.map(|e| format!("{e:#}"));
+        let keys = keys.into_iter().chain(s.bad_keys.iter().cloned());
+        let keys = keys.map(|why| ("the key for a restore".to_string(), why));
+        s.missing.iter().cloned().chain(keys).collect::<Vec<_>>()
     };
     let (inputs, skipped, missing, limits, note) = match target_root(env, target, false)? {
         Ok(root) if root.exists() => {
