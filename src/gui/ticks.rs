@@ -9,10 +9,11 @@ use crate::public::gb;
 use crate::public::versioned::version_dirs;
 use crate::queue::Target;
 use anyhow::Result;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 
+const GITHUB_TREE: &str = "github-repos-personal";
 const KIT: &str = "kit";
 const KIT_EXTRA: &str = "kit-extra";
 
@@ -35,6 +36,9 @@ pub(super) struct Item {
     pub note: String,
     /// A set the rule names and the catalog no longer has.
     pub lost: bool,
+    /// The files on the primary a copy only ever adds to a drive, by path below `preserver/`:
+    /// the archives of a personal part, and `kit-extra/`.
+    files: Vec<(String, u64)>,
 }
 
 impl Item {
@@ -46,7 +50,21 @@ impl Item {
             bytes: None,
             note: String::new(),
             lost: false,
+            files: Vec::new(),
         }
+    }
+
+    /// Lists what `tree` holds, with `busy` as the copy's scan reads it, and adds it to the size.
+    fn add_files(&mut self, archive: &Path, tree: &str, busy: bool) {
+        let mut files = Vec::new();
+        if walk(&archive.join(tree), tree, busy, &mut files).is_err() {
+            self.bytes = None;
+            return;
+        }
+        let files = files.into_iter().map(|(rel, len, _)| (rel, len));
+        self.files.extend(files);
+        let sum: u64 = self.files.iter().map(|(_, len)| len).sum();
+        self.bytes = self.bytes.map(|b| b + sum);
     }
 
     /// The size, as it stands beside the tick.
@@ -55,12 +73,10 @@ impl Item {
     }
 }
 
-/// What the files below the directories take; `None` when one cannot be read.
-fn size(dirs: &[PathBuf]) -> Option<u64> {
+/// What the files below a directory take; `None` when it cannot be read.
+fn size(dir: &Path) -> Option<u64> {
     let mut files = Vec::new();
-    for d in dirs {
-        walk(d, "", false, &mut files).ok()?;
-    }
+    walk(dir, "", false, &mut files).ok()?;
     Some(files.iter().map(|(_, len, _)| len).sum())
 }
 
@@ -78,9 +94,12 @@ fn dir_names(dir: &Path) -> Vec<String> {
 
 fn personal_items(cfg: &Config, archive: Option<&Path>) -> Vec<Item> {
     let mut github = Item::new(parts::GITHUB, "GitHub backups", Group::Personal);
-    github.bytes = archive.and_then(|a| size(&[a.join("github-repos-personal")]));
-    if archive.is_some_and(|a| !parts::has_github(a)) {
-        github.note = "not backed up yet".into();
+    if let Some(a) = archive {
+        github.bytes = Some(0);
+        github.add_files(a, GITHUB_TREE, true);
+        if !parts::has_github(a) {
+            github.note = "not backed up yet".into();
+        }
     }
     let mut out = vec![github];
     let mut seen = BTreeSet::new();
@@ -90,8 +109,10 @@ fn personal_items(cfg: &Config, archive: Option<&Path>) -> Vec<Item> {
         if archive.is_some_and(|a| !backed_up(a)) {
             i.note = "not backed up yet".into();
         }
-        i.bytes = archive
-            .and_then(|a| dir.map_or(Some(0), |d| size(&[a.join(parts::LOCAL_TREE).join(d)])));
+        i.bytes = archive.map(|_| 0);
+        if let (Some(a), Some(d)) = (archive, dir) {
+            i.add_files(a, &format!("{}/{d}", parts::LOCAL_TREE), true);
+        }
         i
     };
     for f in &cfg.local {
@@ -121,7 +142,7 @@ fn set_items(cat: &Catalog, archive: Option<&Path>) -> Vec<Item> {
     let newest = |name: &str| {
         let dir = archive?.join("public").join(name);
         Some(match version_dirs(&dir).first() {
-            Some(v) => (size(&[dir.join(v)]), true),
+            Some(v) => (size(&dir.join(v)), true),
             None => (Some(0), false),
         })
     };
@@ -173,7 +194,10 @@ pub(super) fn items(
         "Recovery kit, with your own files in kit-extra/",
         Group::Kit,
     );
-    kit.bytes = archive.and_then(|a| size(&[a.join(KIT), a.join(KIT_EXTRA)]));
+    if let Some(a) = archive {
+        kit.bytes = size(&a.join(KIT));
+        kit.add_files(a, KIT_EXTRA, false);
+    }
     out.push(kit);
     out.extend(set_items(cat, archive));
     for t in tokens {
@@ -280,18 +304,6 @@ impl Ticks {
         self.personal || !self.later
     }
 
-    /// Whether a copy selects what a target holds under this name, listed or not.
-    fn takes(&self, token: &str, items: &[Item]) -> bool {
-        if items.iter().any(|i| i.token == token) {
-            return self.has(token);
-        }
-        if parts::is_part(token) {
-            self.personal
-        } else {
-            self.later
-        }
-    }
-
     /// The tokens a rule keeps for these ticks, or `None` when nothing is ticked.
     pub(super) fn tokens(&self, items: &[Item]) -> Option<Vec<String>> {
         if self.on.is_empty() {
@@ -327,11 +339,14 @@ impl Ticks {
     }
 }
 
-/// The room on a target: what is free, and what the copy there takes per name.
+/// The room on a target: what is free, and what the copy there takes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Room {
     pub free: u64,
+    /// The kit and the directories in `public/`, which a run may replace.
     held: BTreeMap<String, u64>,
+    /// The personal files and `kit-extra/`, which no run deletes, by path below `preserver/`.
+    personal: HashMap<String, u64>,
 }
 
 impl Room {
@@ -339,42 +354,64 @@ impl Room {
     /// error, as it is for a run.
     pub(super) fn read(free: u64, archive: &Path) -> Result<Self> {
         check_owned(archive)?;
-        let mut held = BTreeMap::new();
-        let mut add = |token: String, dir: &Path| {
-            held.insert(token, size(&[dir.to_path_buf()]).unwrap_or_default());
-        };
-        add(parts::GITHUB.into(), &archive.join("github-repos-personal"));
-        add(KIT_EXTRA.into(), &archive.join(KIT_EXTRA));
-        add(KIT.into(), &archive.join(KIT));
-        for (tree, local) in [(parts::LOCAL_TREE, true), ("public", false)] {
-            for name in dir_names(&archive.join(tree)) {
-                let dir = archive.join(tree).join(&name);
-                add(if local { parts::local(&name) } else { name }, &dir);
-            }
-        }
+        let public = archive.join("public");
+        let sets = dir_names(&public);
+        let mut held: BTreeMap<String, u64> = sets
+            .into_iter()
+            .map(|name| {
+                let bytes = size(&public.join(&name)).unwrap_or_default();
+                (name, bytes)
+            })
+            .collect();
         let tar = std::fs::symlink_metadata(archive.join("kit.tar")).map_or(0, |m| m.len());
-        *held.entry(KIT.into()).or_default() += tar;
-        Ok(Self { free, held })
+        let kit = size(&archive.join(KIT)).unwrap_or_default() + tar;
+        held.insert(KIT.into(), kit);
+        let mut personal = Vec::new();
+        for (tree, busy) in [
+            (GITHUB_TREE, true),
+            (parts::LOCAL_TREE, true),
+            (KIT_EXTRA, false),
+        ] {
+            walk(&archive.join(tree), tree, busy, &mut personal)?;
+        }
+        Ok(Self {
+            free,
+            held,
+            personal: personal
+                .into_iter()
+                .map(|(rel, len, _)| (rel, len))
+                .collect(),
+        })
     }
 
     /// What the ticked things may take, as `copy::plan` budgets it: the free space and what the
-    /// ticked ones take now, less the reserve. Personal files on the target always stay, so
-    /// those of an unticked part only count against a size limit.
+    /// ticked sets take now, less the reserve, and the ticked files that are there already.
+    /// Everything else on the target stays and only counts against a size limit: a personal file
+    /// the primary no longer has, an unticked set, and a directory that is no set here.
     fn for_ticks(&self, ticks: &Ticks, items: &[Item], cap: Option<u64>) -> u64 {
-        let (mut kept, mut stays, mut goes) = (0, 0, 0);
-        for (token, bytes) in &self.held {
-            let name = if token == KIT_EXTRA { KIT } else { token };
-            if !ticks.takes(name, items) {
-                stays += bytes;
-            } else if parts::is_part(token) || token == KIT_EXTRA {
-                kept += bytes;
-            } else {
+        let ticked = || items.iter().filter(|i| ticks.has(&i.token));
+        let mut stays: u64 = self.personal.values().sum();
+        let mut there = 0;
+        for (rel, len) in ticked().flat_map(|i| &i.files) {
+            match self.personal.get(rel) {
+                Some(have) if have == len => there += len,
+                // Copied anew over the old one.
+                Some(have) => stays = stays.saturating_sub(*have),
+                None => {}
+            }
+        }
+        let mut goes = 0;
+        for (name, bytes) in &self.held {
+            // A set with nothing on the primary to copy leaves the target's as it is.
+            if ticked().any(|i| i.token == *name && i.bytes != Some(0)) {
                 goes += bytes;
+            } else {
+                stays += bytes;
             }
         }
         let avail = self.free + goes;
-        let base = cap.map_or(avail, |c| avail.min(c.saturating_sub(kept + stays)));
-        base - base / 20 + kept
+        let base = cap.map_or(avail, |c| avail.min(c.saturating_sub(stays)));
+        base - base / 20 + there
     }
 }
 
@@ -387,13 +424,10 @@ pub(super) fn total(
     cap: Option<u64>,
 ) -> (String, bool) {
     let ticked = || items.iter().filter(|i| ticks.has(&i.token));
-    let sum = |personal: bool| -> u64 {
-        ticked()
-            .filter(|i| !personal || i.group == Group::Personal)
-            .filter_map(|i| i.bytes)
-            .sum()
-    };
-    let all = gb(sum(false));
+    let sum: u64 = ticked().filter_map(|i| i.bytes).sum();
+    // What a run fails over when it does not fit; `kit-extra/` is part of it.
+    let must: u64 = ticked().flat_map(|i| &i.files).map(|(_, len)| len).sum();
+    let all = gb(sum);
     let unknown = ticked().any(|i| i.bytes.is_none());
     let more = if unknown {
         ", not counting what has no size here"
@@ -414,12 +448,12 @@ pub(super) fn total(
     };
     let have = room.for_ticks(ticks, items, cap);
     let of = format!("About {all} ticked{more}, room for {}", gb(have));
-    if sum(true) > have {
+    if must > have {
         (
             format!("{of}. The personal backups alone do not fit, so the copy would fail."),
             false,
         )
-    } else if sum(false) > have {
+    } else if sum > have {
         (
             format!(
                 "{of}. A run takes smaller variants of some sets and leaves out the last ones in the list."
@@ -749,15 +783,18 @@ mod tests {
         write(a.join("local-personal/music/2026-11/L0.tar.zst.age"), 500);
         write(a.join("public/keys/2026-11-01/s/f"), 1000);
         write(a.join("public/specs/2026-11-01/s/f"), 700);
-        let room = Room::read(10_000, &a).unwrap();
+        let primary = tmp.path().join("primary");
+        write(primary.join("github-repos-personal/o/r.bundle.age"), 300);
+        write(primary.join("public/keys/2026-11-01/s/f"), 1000);
+        write(primary.join("public/keys/2026-11-01/SET.toml"), 0);
         let cat = Catalog::embedded().unwrap();
         let rule = strings(&["personal/github", "keys"]);
-        let items = items(&cat, &cfg(&["music"]), None, &rule);
-        let ticks = Ticks::of(&rule, &items);
-        for cap in [None, Some(5_000), Some(1_000_000), Some(100)] {
-            let p = plan(&Inputs {
+        let listed = items(&cat, &cfg(&["music"]), Some(&primary), &rule);
+        let ticks = Ticks::of(&rule, &listed);
+        let budget = |personal_kept, other_kept, cap| {
+            plan(&Inputs {
                 personal: Vec::new(),
-                personal_kept: 800,
+                personal_kept,
                 kit: None,
                 sets: vec![SetIn {
                     name: "keys".into(),
@@ -769,15 +806,52 @@ mod tests {
                     }),
                     stale: 0,
                 }],
-                other_kept: 700,
+                other_kept,
                 free: 10_000,
                 cap,
                 limits: Limits::of("ext4", 1),
             })
-            .unwrap();
-            let got = room.for_ticks(&ticks, &items, cap);
-            assert_eq!(got, p.budget + 300, "{cap:?}");
+            .unwrap()
+            .budget
+        };
+        let caps = [None, Some(5_000), Some(1_000_000), Some(100)];
+        let room = Room::read(10_000, &a).unwrap();
+        for cap in caps {
+            let got = room.for_ticks(&ticks, &listed, cap);
+            assert_eq!(got, budget(800, 700, cap) + 300, "{cap:?}");
         }
+
+        // Archives only the target has and a directory no set has here stay, whatever is ticked,
+        // and are no room for what is still to copy.
+        write(a.join("github-repos-personal/gone/r.bundle.age"), 4000);
+        write(a.join("public/oldset/2026-01-01/s/f"), 2000);
+        let room = Room::read(10_000, &a).unwrap();
+        for cap in caps {
+            let got = room.for_ticks(&ticks, &listed, cap);
+            assert_eq!(got, budget(4800, 2700, cap) + 300, "{cap:?}");
+        }
+        // 'Everything' does not take them either, nor what the primary has nothing of.
+        let all = items(&cat, &cfg(&["music"]), Some(&primary), &[]);
+        let ticks = Ticks::of(&[], &all);
+        for cap in caps {
+            let got = room.for_ticks(&ticks, &all, cap);
+            assert_eq!(got, budget(4800, 2700, cap) + 300, "{cap:?}");
+        }
+        write(primary.join("github-repos-personal/o/new.bundle.age"), 9500);
+        let more = items(&cat, &cfg(&["music"]), Some(&primary), &rule);
+        let ticks = Ticks::of(&rule, &more);
+        // 9500 to copy into 9500 fits to the byte (the kept 300 count on both sides).
+        let room = |free| Room {
+            free,
+            ..room.clone()
+        };
+        let text = |free| total(&ticks, &more, Some(&room(free)), None).0;
+        assert!(
+            !text(9000).contains("the copy would fail"),
+            "{}",
+            text(9000)
+        );
+        assert!(text(8998).contains("the copy would fail"), "{}", text(8998));
 
         std::fs::remove_file(a.join(".state/copy.json")).unwrap();
         assert!(Room::read(5, &a).is_err(), "someone's other archive");
@@ -786,7 +860,12 @@ mod tests {
     #[test]
     fn the_total_says_what_a_run_would_do() {
         const G: u64 = 1_000_000_000;
-        let item = |token: &str, group, bytes| Item {
+        let item = |token: &str, group, bytes: Option<u64>| Item {
+            files: bytes
+                .filter(|_| group == Group::Personal)
+                .map(|n| (token.to_string(), n))
+                .into_iter()
+                .collect(),
             bytes,
             ..Item::new(token, token, group)
         };
