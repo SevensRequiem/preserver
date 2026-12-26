@@ -3,18 +3,18 @@
 //! (`actions`, `copy`, `public`, `config_edit`, `write_iso`); nothing here writes state of its own. Long
 //! actions run on std threads that send a `Done` back and wake the window.
 
-mod copy;
+mod drives;
 mod iso;
 mod public;
 mod settings;
 mod status;
+mod ticks;
 
 use crate::actions;
 use crate::copy::rules::Rule;
 use crate::paths::Paths;
 use crate::tray_model::{self, Command, Inputs, Model};
 use eframe::egui;
-use jiff::Timestamp;
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -44,7 +44,7 @@ enum Page {
     Status,
     Actions,
     Settings,
-    Copy,
+    Drives,
     Public,
     Iso,
 }
@@ -55,7 +55,10 @@ enum Done {
     Ran(Command, Result<String, String>),
     /// Anything that only reports a line.
     Said(Result<String, String>),
-    Plan(Result<String, String>),
+    /// Where the target of the rule with this id is.
+    Place(String, ticks::Place),
+    /// For the edit of this number on the Drives page.
+    Drive(u64, drives::Answer),
     PublicList(Result<String, String>),
     Drives(Result<Vec<(String, String)>, String>),
     Saved(Result<String, String>),
@@ -67,8 +70,9 @@ enum Done {
 struct Snapshot {
     inputs: Inputs,
     model: Model,
-    rules: Vec<Rule>,
-    last_runs: HashMap<String, Timestamp>,
+    rules: Result<Vec<Rule>, String>,
+    /// By rule id.
+    last: HashMap<String, crate::copy::Last>,
     at: Instant,
 }
 
@@ -87,7 +91,7 @@ struct App {
     rx: Receiver<Done>,
     drives: Vec<(String, String)>,
     settings: settings::Form,
-    copy: copy::Form,
+    drives_page: drives::Form,
     public: Option<Result<String, String>>,
     iso: iso::Form,
 }
@@ -108,7 +112,7 @@ impl App {
             rx,
             drives: Vec::new(),
             settings: settings::Form::default(),
-            copy: copy::Form::default(),
+            drives_page: drives::Form::default(),
             public: None,
             iso: iso::Form::default(),
         }
@@ -187,7 +191,8 @@ impl App {
                     self.toast = Some(r);
                 }
                 Done::Said(r) => self.toast = Some(r),
-                Done::Plan(r) => self.copy.plan = Some(r),
+                Done::Place(rule, place) => self.drive_found(rule, place),
+                Done::Drive(n, answer) => self.drive_answer(n, answer),
                 Done::PublicList(r) => self.public = Some(r),
                 Done::Drives(Ok(d)) => self.drives = d,
                 Done::Drives(Err(e)) => self.toast = Some(Err(e)),
@@ -223,8 +228,8 @@ impl App {
         self.snap = Some(Snapshot {
             model: tray_model::model(&inputs),
             inputs,
-            rules: crate::copy::rules::load(&paths.copy_rules).unwrap_or_default(),
-            last_runs: crate::copy::last_runs(&paths.status_file("copy")),
+            rules: crate::copy::rules::load(&paths.copy_rules).map_err(|e| format!("{e:#}")),
+            last: crate::copy::last_results(&paths.status_file("copy")),
             at: Instant::now(),
         });
         self.stale = false;
@@ -235,7 +240,7 @@ impl App {
             (Page::Status, "Status"),
             (Page::Actions, "Actions"),
             (Page::Settings, "Settings"),
-            (Page::Copy, "Copy rules"),
+            (Page::Drives, "Drives"),
             (Page::Public, "Public sets"),
             (Page::Iso, "Write ISO"),
         ] {
@@ -290,7 +295,7 @@ impl eframe::App for App {
                 Page::Status => status::page(self, ui),
                 Page::Actions => status::actions(self, ui),
                 Page::Settings => settings::page(self, ui),
-                Page::Copy => copy::page(self, ui),
+                Page::Drives => drives::page(self, ui),
                 Page::Public => public::page(self, ui),
                 Page::Iso => iso::page(self, ui),
             });

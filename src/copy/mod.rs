@@ -145,7 +145,7 @@ fn target_root(env: &Env, target: &Target, create: bool) -> Result<Result<PathBu
 
 /// Refuses to write into a `preserver/` tree no copy made: the primary itself under another
 /// name, or someone's other archive.
-fn check_owned(archive: &Path) -> Result<()> {
+pub(crate) fn check_owned(archive: &Path) -> Result<()> {
     let has_entries = std::fs::read_dir(archive).is_ok_and(|mut d| d.next().is_some());
     if has_entries && std::fs::symlink_metadata(archive.join(STATE)).is_err() {
         bail!(
@@ -168,7 +168,12 @@ fn mtime_ns(m: &std::fs::Metadata) -> u64 {
 /// files a writer is still busy with (`.tmp`, `.copying`) are left for the next run. No writer
 /// of ours stages a file in `kit-extra/` (the copy stages in `exec::PERSONAL_TMP`), so there
 /// such a name is a person's file like any other.
-fn walk(dir: &Path, rel: &str, busy: bool, out: &mut Vec<(String, u64, u64)>) -> Result<()> {
+pub(crate) fn walk(
+    dir: &Path,
+    rel: &str,
+    busy: bool,
+    out: &mut Vec<(String, u64, u64)>,
+) -> Result<()> {
     walk_taken(dir, rel, busy, &|_| true, out)
 }
 

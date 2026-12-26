@@ -41,7 +41,7 @@ preserver restore FILE.bundle.age DIR
 preserver verify                    # read the whole archive back and check it
 preserver verify --list             # damage found so far
 preserver verify --repair           # mend what it found, from another copy or upstream
-preserver-gui                       # settings, progress, the same actions as the tray
+preserver-gui                       # settings, progress, a tick list per drive, the same actions as the tray
 ```
 
 `personal`, `public`, `copy` and `verify` add a job to the daemon's queue and return. Add `--foreground` to run the job in the terminal instead. To have the daemon run jobs on a timer, add a `[schedule]` table to the config:
