@@ -1,25 +1,10 @@
 //! preserver's own releases: CI signs each release's `SHA256SUMS` with ML-DSA-65
 //! (`tools/sign-sums`) and a source with `sums_sig = "mldsa65"` trusts those sums only under the
-//! compiled-in key (`keys::RELEASE`). The secret is the 32-byte FIPS 204 seed, base64 (padded).
+//! compiled-in key (`keys::RELEASE`). The secret is the 32-byte FIPS 204 seed, base64 (padded);
+//! `release_key` makes it.
 
 use super::mldsa;
-use crate::catalog::Catalog;
-use crate::paths::Paths;
-use crate::resolve::hex;
-use crate::{crypt, platform};
-use anyhow::{Context, Result, anyhow, bail};
-use base64ct::{Base64, Encoding};
-use sha2::{Digest, Sha256};
-use std::fs::File;
-use std::io::Write;
-use std::path::Path;
-use std::process::{Command, Stdio};
-use zeroize::Zeroizing;
-
-/// The GitHub Actions secret release.yml signs with.
-const SECRET: &str = "PRESERVER_RELEASE_KEY";
-const ENVIRONMENT: &str = "release";
-const PUB_FILE: &str = "preserver-release.mldsa65.pub";
+use anyhow::{Result, anyhow};
 
 /// Checks `sig` over the exact bytes of `sums` under `key`, an encoded public key. An empty
 /// key is a build without one, and fails closed.
@@ -27,111 +12,15 @@ pub(crate) fn verify(key: &[u8], sums: &[u8], sig: &[u8]) -> Result<()> {
     mldsa::verify(key, sums, sig).map_err(|e| anyhow!(e))
 }
 
-/// For `examples/release-key.rs`: makes the release key from `seed`, backs the secret up to
-/// `~/.config/preserver/release-key.age` for the personal recipient, hands it to
-/// `gh secret set` on stdin and writes the public key and its SHA-256 pin into `keys_dir`.
-///
-/// # Errors
-/// A key already in `keys_dir`, an existing backup, no recipient, or a failed gh call (which
-/// removes the backup again: the key went nowhere).
-pub fn setup_release_key(keys_dir: &Path, seed: &[u8; 32]) -> Result<()> {
-    let paths = Paths::from_env()?;
-    let cat = Catalog::embedded()?;
-    let repo = cat
-        .kit
-        .iter()
-        .flat_map(|k| &k.sources)
-        .find(|s| s.name == "preserver")
-        .map(|s| s.repo.clone())
-        .context("the catalog has no [kit] preserver source")?;
-    setup(keys_dir, &paths.cfg, Path::new("gh"), &repo, seed)
-}
-
-fn setup(keys_dir: &Path, cfg: &Path, gh: &Path, repo: &str, seed: &[u8; 32]) -> Result<()> {
-    let pub_file = keys_dir.join(PUB_FILE);
-    if std::fs::metadata(&pub_file).is_ok_and(|m| m.len() > 0) {
-        bail!(
-            "{} already holds a key; replacing it is a key rotation, done by hand",
-            pub_file.display()
-        );
-    }
-    let backup = cfg.join("release-key.age");
-    if std::fs::symlink_metadata(&backup).is_ok() {
-        bail!("{} exists: it may back up the key in use", backup.display());
-    }
-    let recipients = crypt::read_recipients(&cfg.join("personal/recipient.txt"))?;
-    let secret = Zeroizing::new(Base64::encode_string(seed));
-    let public = mldsa::signing_key(&secret)
-        .map_err(|e| anyhow!(e))?
-        .verifying_key()
-        .encode();
-
-    let mut w = crypt::encrypt(&recipients, Vec::new())?;
-    w.write_all(secret.as_bytes())?;
-    w.write_all(b"\n")?;
-    platform::write_private(&backup, &w.finish()?).with_context(|| backup.display().to_string())?;
-    File::open(&backup)?.sync_all()?;
-    platform::sync_dir(cfg)?;
-
-    if let Err(e) = gh_secret_set(gh, repo, secret.as_bytes()) {
-        return Err(match std::fs::remove_file(&backup) {
-            Ok(()) => e,
-            Err(rm) => e.context(format!("and {} is left behind: {rm}", backup.display())),
-        });
-    }
-    let pinned = || -> Result<()> {
-        std::fs::write(&pub_file, public.as_slice())?;
-        std::fs::write(
-            keys_dir.join(format!("{PUB_FILE}.sha256")),
-            format!("{}\n", hex(&Sha256::digest(public.as_slice()))),
-        )?;
-        Ok(())
-    };
-    pinned().with_context(|| {
-        format!(
-            "the secret is on GitHub and in {}, but writing {} failed",
-            backup.display(),
-            pub_file.display()
-        )
-    })
-}
-
-/// The secret goes to gh on stdin only: never in its argv, its environment or a file. It is an
-/// environment secret of `release`, the environment only release.yml's sign job runs in; a
-/// repository secret any job on any ref could read.
-fn gh_secret_set(gh: &Path, repo: &str, secret: &[u8]) -> Result<()> {
-    let mut child = Command::new(gh)
-        .args([
-            "secret",
-            "set",
-            SECRET,
-            "--env",
-            ENVIRONMENT,
-            "--repo",
-            repo,
-        ])
-        .stdin(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("running {}", gh.display()))?;
-    let mut stdin = child.stdin.take().context("gh has no stdin")?;
-    let wrote = stdin.write_all(secret);
-    drop(stdin);
-    let status = child.wait()?;
-    if !status.success() {
-        bail!(
-            "gh secret set {SECRET} --env {ENVIRONMENT} failed ({status}); the {ENVIRONMENT} environment must exist in the repository's settings"
-        );
-    }
-    wrote.context("writing the secret to gh")
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::keys;
-    use crate::testutil::TempDir;
+    use crate::resolve::hex;
+    use base64ct::{Base64, Encoding};
     use ml_dsa::{EncodedVerifyingKey, MlDsa65};
     use mldsa::{sign, signing_key};
+    use sha2::{Digest, Sha256};
 
     pub(crate) const SEED: [u8; 32] = [7; 32];
 
@@ -152,7 +41,7 @@ pub(crate) mod tests {
         sign(&public(), &secret(), sums).unwrap()
     }
 
-    const SUMS: &[u8] = b"0123  preserver-x86_64-unknown-linux-musl\n";
+    pub(crate) const SUMS: &[u8] = b"0123  preserver-x86_64-unknown-linux-musl\n";
 
     #[test]
     fn round_trip_and_tampering() {
@@ -238,127 +127,5 @@ pub(crate) mod tests {
             signed(SUMS),
             "a trailing newline is trimmed"
         );
-    }
-
-    /// A stand-in for gh that records its argv, environment and stdin next to itself.
-    #[cfg(unix)]
-    fn fake_gh(dir: &Path, exit: u8) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let gh = dir.join("gh");
-        std::fs::write(
-            &gh,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$0.args\"\nenv > \"$0.env\"\ncat > \"$0.stdin\"\nexit {exit}\n"
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-        gh
-    }
-
-    #[cfg(unix)]
-    fn recorded(gh: &Path, what: &str) -> String {
-        std::fs::read_to_string(format!("{}.{what}", gh.display())).unwrap()
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn gh_gets_the_secret_on_stdin_only() {
-        let tmp = TempDir::new();
-        let gh = fake_gh(tmp.path(), 0);
-        let s = secret();
-        gh_secret_set(&gh, "o/r", s.as_bytes()).unwrap();
-        assert_eq!(recorded(&gh, "stdin"), s);
-        assert_eq!(
-            recorded(&gh, "args"),
-            "secret\nset\nPRESERVER_RELEASE_KEY\n--env\nrelease\n--repo\no/r\n"
-        );
-        assert!(!recorded(&gh, "env").contains(&s));
-    }
-
-    /// A recipient file in `cfg` and the identity that opens what is sealed to it.
-    #[cfg(unix)]
-    fn personal(cfg: &Path) -> age::x25519::Identity {
-        let id = age::x25519::Identity::generate();
-        std::fs::create_dir_all(cfg.join("personal")).unwrap();
-        std::fs::write(
-            cfg.join("personal/recipient.txt"),
-            id.to_public().to_string(),
-        )
-        .unwrap();
-        id
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn setup_backs_up_then_hands_over_then_pins() {
-        use std::io::Read;
-        let tmp = TempDir::new();
-        let (keys_dir, cfg) = (tmp.path().join("keys"), tmp.path().join("cfg"));
-        std::fs::create_dir_all(&keys_dir).unwrap();
-        std::fs::write(keys_dir.join(PUB_FILE), b"").unwrap();
-        let id = personal(&cfg);
-        let gh = fake_gh(tmp.path(), 0);
-        setup(&keys_dir, &cfg, &gh, "o/r", &SEED).unwrap();
-
-        assert_eq!(recorded(&gh, "stdin"), secret());
-        assert!(!recorded(&gh, "args").contains(&secret()));
-        let key = std::fs::read(keys_dir.join(PUB_FILE)).unwrap();
-        assert_eq!(key, public());
-        verify(&key, SUMS, &signed(SUMS)).unwrap();
-        let pin = std::fs::read_to_string(keys_dir.join(format!("{PUB_FILE}.sha256"))).unwrap();
-        assert_eq!(pin, format!("{}\n", hex(&Sha256::digest(&key))));
-
-        let sealed = std::fs::read(cfg.join("release-key.age")).unwrap();
-        assert!(
-            !sealed
-                .windows(secret().len())
-                .any(|w| w == secret().as_bytes())
-        );
-        let ids: crypt::Identities = vec![Box::new(id)];
-        let mut text = String::new();
-        crypt::decrypt(&ids, &sealed[..])
-            .unwrap()
-            .read_to_string(&mut text)
-            .unwrap();
-        assert_eq!(text, format!("{}\n", secret()));
-
-        let e = setup(&keys_dir, &cfg, &gh, "o/r", &[9; 32]).unwrap_err();
-        assert!(e.to_string().contains("already holds a key"), "{e}");
-        assert_eq!(std::fs::read(keys_dir.join(PUB_FILE)).unwrap(), key);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_handover_leaves_no_backup_and_no_key() {
-        let tmp = TempDir::new();
-        let (keys_dir, cfg) = (tmp.path().join("keys"), tmp.path().join("cfg"));
-        std::fs::create_dir_all(&keys_dir).unwrap();
-        personal(&cfg);
-        let gh = fake_gh(tmp.path(), 1);
-        let e = setup(&keys_dir, &cfg, &gh, "o/r", &SEED).unwrap_err();
-        assert!(e.to_string().contains("gh secret set"), "{e}");
-        assert!(!cfg.join("release-key.age").exists());
-        assert!(!keys_dir.join(PUB_FILE).exists());
-
-        // An existing backup is never overwritten.
-        std::fs::write(cfg.join("release-key.age"), b"old").unwrap();
-        let e = setup(&keys_dir, &cfg, &fake_gh(tmp.path(), 0), "o/r", &SEED).unwrap_err();
-        assert!(e.to_string().contains("may back up the key in use"), "{e}");
-        assert_eq!(std::fs::read(cfg.join("release-key.age")).unwrap(), b"old");
-    }
-
-    #[test]
-    fn setup_needs_a_recipient() {
-        let tmp = TempDir::new();
-        let e = setup(
-            tmp.path(),
-            tmp.path(),
-            Path::new("/nonexistent/gh"),
-            "o/r",
-            &SEED,
-        );
-        assert!(format!("{:#}", e.unwrap_err()).contains("preserver init"));
-        assert!(!tmp.path().join("release-key.age").exists());
     }
 }

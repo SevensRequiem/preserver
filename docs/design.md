@@ -146,7 +146,7 @@ src/git/{mirror.rs (gix fetch, refs state), bundle.rs (exec git bundle create; n
 src/net/{client.rs (ureq Agent, https-only incl. redirects, timeouts, doc size limits), throttle.rs (token bucket), download.rs (resumable Range/If-Range, sidecars), hash.rs (ResumableSha256/512 on sha2::compress*)}
 src/queue/{job.rs, store.rs, sched.rs}
 src/resolve/{mod.rs (Item, dispatch, name/URL checks), listing.rs, github.rs, json.rs (kernel/go/rust/node/zig), hf.rs, yaml_lite.rs, static_.rs, href.rs, scrape.rs (scrape and crawl)}
-src/verify/{mod.rs (verify_item, TOFU), sums.rs (findSum port), pgp.rs, minisign.rs, sigsum.rs (Sigsum proofs), release.rs + mldsa.rs (ML-DSA-65 release signatures, release key setup)}
+src/verify/{mod.rs (verify_item, TOFU), sums.rs (findSum port), pgp.rs, minisign.rs, sigsum.rs (Sigsum proofs), release.rs + mldsa.rs (ML-DSA-65 release signatures), release_key.rs (release environment and key setup)}
 src/public/{mod.rs (enqueue, budget, record), versioned.rs (staging/hardlinks/SET.toml/SHA256SUMS/prune), index.rs (INDEX.html), dry_run.rs}
 src/mirror/{generation.rs (stage -> verify -> swap -> prune, done.tsv), fedora.rs, debian.rs, deb822.rs, alpine.rs}
 src/copy/{mod.rs (scan, run, lane, CLI), plan.rs (auto-fit, FAT/exFAT/NTFS limits), exec.rs (stage, read back, kit.tar), rules.rs (copy.toml, due)}
@@ -339,7 +339,18 @@ The policy format is `log`, `witness`, `group <name> <N|all|any> <members>` and 
 - `sign`, in the `release` environment, checks the binary against the hash `signer` output and runs it in the release directory with the seed on stdin. It writes `SHA256SUMS.mldsa65` (FIPS 204 deterministic signature, context `preserver-release-v1`) and refuses to sign unless the result verifies under the compiled-in key.
 - `publish` holds the write token and no secret.
 
-The secret is the 32-byte seed, base64, in the `PRESERVER_RELEASE_KEY` Actions secret and in an age backup. A build with an empty `keys/release/` public key compiles (a const assert allows 0 or 1952 bytes), and every `mldsa65` check fails closed with "no release key compiled in": the kit's preserver source fails and no release can be signed until a key exists. Setup is `cargo run --example release-key`, run by hand. It refuses when the public key file is not empty or `~/.config/preserver/release-key.age` exists, writes the encrypted backup, sends the secret to `gh secret set` on stdin (a failed call deletes the backup), then writes the public key and its SHA-256 pin. A new key ships in a release; an older binary's kit job then fails closed until that host upgrades.
+The secret is the 32-byte seed, base64, in the `PRESERVER_RELEASE_KEY` Actions secret and in an age backup. A build with an empty `keys/release/` public key compiles (a const assert allows 0 or 1952 bytes), and every `mldsa65` check fails closed with "no release key compiled in": the kit's preserver source fails and no release can be signed until a key exists. The release workflow's `build` job refuses a tag on a commit without the key before it builds anything. A new key ships in a release; an older binary's kit job then fails closed until that host upgrades.
+
+Setup is `cargo run --example release-key` (`src/verify/release_key.rs`), run by hand with `gh` signed in as the repository's owner. It asks once, after it has shown what it will change and before anything is written:
+
+1. The signed-in user must administer the repository the catalog names, and GitHub must know it by that name.
+2. The environment `release` must let in only tags matching `v*` (a deployment policy of type tag) and need the owner's approval (self-review allowed, since there is one owner). It is created or changed through `gh api`, and read back; anything else than that ends the run before a key exists. A policy that lets in another ref is never removed: it is named, and nothing is changed. An existing wait timer is kept; other reviewers are named in the question and replaced.
+3. The seed is sealed to the personal recipient in `~/.config/preserver/release-key.age` and the file read back (the bytes, and that they are an age file for a key; opening it needs the identity). Then it goes to `gh secret set` on stdin, and GitHub must list the secret.
+4. The public key and its SHA-256 pin go into `keys/release/`.
+
+It can be run again after a failure at any step. GitHub never shows a secret, so two files beside the backup record how far the seed got. `release-key.pending.pub` is written before the seed is sent, and only while the environment holds no secret: with a secret there now, that seed arrived and the run finishes with its public key; without one it went nowhere and is replaced. `release-key.pub` says GitHub confirmed it, and from then on no other seed is made. A secret in the environment with neither file here is left alone, and so is a non-empty `keys/release/`: replacing a key is a rotation, done by hand.
+
+A release: raise the version in `Cargo.toml`, push the commit to `main`, push the tag `v<version>`, and approve the `sign` job when the run waits for it.
 
 ### 3.8 LAN serving (`preserver serve`)
 

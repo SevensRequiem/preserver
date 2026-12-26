@@ -10,6 +10,7 @@
 mod mldsa;
 pub(crate) mod pgp;
 pub(crate) mod release;
+pub(crate) mod release_key;
 pub(crate) mod sigsum;
 mod sums;
 #[cfg(test)]

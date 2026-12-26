@@ -39,4 +39,4 @@ mod verify;
 mod write_iso;
 
 pub use git::ssh::{SHIM, shim_main};
-pub use verify::release::setup_release_key;
+pub use verify::release_key::setup_release_key;
