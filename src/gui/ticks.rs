@@ -39,6 +39,8 @@ pub(super) struct Item {
     /// The files on the primary a copy only ever adds to a drive, by path below `preserver/`:
     /// the archives of a personal part, and `kit-extra/`.
     files: Vec<(String, u64)>,
+    /// Folder tokens of the rule in another spelling that a run takes for this same folder.
+    also: Vec<String>,
 }
 
 impl Item {
@@ -51,6 +53,7 @@ impl Item {
             note: String::new(),
             lost: false,
             files: Vec::new(),
+            also: Vec::new(),
         }
     }
 
@@ -92,7 +95,11 @@ fn dir_names(dir: &Path) -> Vec<String> {
     names
 }
 
-fn personal_items(cfg: &Config, archive: Option<&Path>) -> Vec<Item> {
+fn personal_items(
+    cfg: &Config,
+    archive: Option<&Path>,
+    spelling: &dyn Fn(&Path, &str) -> Option<String>,
+) -> Vec<Item> {
     let mut github = Item::new(parts::GITHUB, "GitHub backups", Group::Personal);
     if let Some(a) = archive {
         github.bytes = Some(0);
@@ -116,7 +123,7 @@ fn personal_items(cfg: &Config, archive: Option<&Path>) -> Vec<Item> {
         i
     };
     for f in &cfg.local {
-        let dir = archive.and_then(|a| parts::spelling(a, &f.name));
+        let dir = archive.and_then(|a| spelling(a, &f.name));
         out.push(folder(&f.name, dir.as_deref()));
         seen.extend(dir);
     }
@@ -188,7 +195,17 @@ pub(super) fn items(
     archive: Option<&Path>,
     tokens: &[String],
 ) -> Vec<Item> {
-    let mut out = personal_items(cfg, archive);
+    items_spelled(cat, cfg, archive, tokens, &parts::spelling)
+}
+
+fn items_spelled(
+    cat: &Catalog,
+    cfg: &Config,
+    archive: Option<&Path>,
+    tokens: &[String],
+    spelling: &dyn Fn(&Path, &str) -> Option<String>,
+) -> Vec<Item> {
+    let mut out = personal_items(cfg, archive, spelling);
     let mut kit = Item::new(
         KIT,
         "Recovery kit, with your own files in kit-extra/",
@@ -207,6 +224,17 @@ pub(super) fn items(
             continue;
         }
         if let Some(f) = parts::folder(name) {
+            // As `parts::on_primary` maps it: a primary that ignores case has one directory for
+            // `Docs` and `docs`.
+            let dir = |f: &str| archive.and_then(|a| spelling(a, f));
+            let there = dir(f);
+            let same = |i: &&mut Item| {
+                there.is_some() && parts::folder(&i.token).is_some_and(|g| dir(g) == there)
+            };
+            if let Some(i) = out.iter_mut().find(same) {
+                i.also.push(name.to_string());
+                continue;
+            }
             let mut i = Item::new(name, f, Group::Personal);
             i.note = match archive {
                 Some(_) => "not in config.toml, and the primary has nothing of it",
@@ -257,7 +285,11 @@ impl Ticks {
         };
         let on = items
             .iter()
-            .filter(|i| !minus(&i.token) && (all(i) || plus(&i.token)))
+            .filter(|i| {
+                let named =
+                    |by: &dyn Fn(&str) -> bool| by(&i.token) || i.also.iter().any(|t| by(t));
+                !named(&minus) && (all(i) || named(&plus))
+            })
             .map(|i| i.token.clone())
             .collect();
         Self {
@@ -754,7 +786,7 @@ mod tests {
             std::fs::create_dir_all(a.join("local-personal").join(d).join("2026-11")).unwrap();
         }
         write(a.join("local-personal/half/2026-11/L0.tar.zst.age.tmp"), 5);
-        let items = personal_items(&cfg(&["empty", "half"]), Some(&a));
+        let items = personal_items(&cfg(&["empty", "half"]), Some(&a), &parts::spelling);
         let notes: Vec<(&str, &str)> = items[1..]
             .iter()
             .map(|i| (i.title.as_str(), i.note.as_str()))
@@ -855,6 +887,40 @@ mod tests {
 
         std::fs::remove_file(a.join(".state/copy.json")).unwrap();
         assert!(Room::read(5, &a).is_err(), "someone's other archive");
+    }
+
+    /// On a primary that ignores case, a rule's `docs` is the archive directory `Docs`.
+    #[test]
+    fn a_folder_in_another_spelling_is_one_tick() {
+        let tmp = TempDir::new();
+        let a = tmp.path().join("preserver");
+        write(a.join("local-personal/Docs/2026-11/L0.tar.zst.age"), 20);
+        write(a.join("local-personal/Former/2026-11/L0.tar.zst.age"), 30);
+        let blind = |_: &Path, f: &str| {
+            let names = ["Docs", "Former"];
+            let hit = names.iter().find(|n| n.eq_ignore_ascii_case(f));
+            hit.map(ToString::to_string)
+        };
+        let cat = Catalog::embedded().unwrap();
+        for (folder, rule, docs, former) in [
+            ("Docs", &["-personal/local/docs"][..], false, true),
+            ("docs", &["-personal/local/Docs"], false, true),
+            ("Docs", &["personal/local/docs"], true, false),
+            ("Docs", &["-personal/local/former"], true, false),
+        ] {
+            let rule = strings(rule);
+            let items = items_spelled(&cat, &cfg(&[folder]), Some(&a), &rule, &blind);
+            let folders: Vec<&str> = items
+                .iter()
+                .filter_map(|i| parts::folder(&i.token))
+                .collect();
+            assert_eq!(folders, [folder, "Former"], "{rule:?}");
+            let ticks = Ticks::of(&rule, &items);
+            assert_eq!(ticks.has(&parts::local(folder)), docs, "{rule:?}");
+            assert_eq!(ticks.has("personal/local/Former"), former, "{rule:?}");
+            let back = ticks.tokens(&items).unwrap();
+            assert_eq!(Ticks::of(&back, &items), ticks, "{rule:?} {back:?}");
+        }
     }
 
     #[test]
