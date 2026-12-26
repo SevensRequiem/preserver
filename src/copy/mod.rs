@@ -21,7 +21,7 @@ use crate::queue::{
     BlockReason, Halt, Job, JobKind, JobState, Lane, Pass, Store, Target, apply_control,
     halt_requested, reset, runnable,
 };
-use crate::scrub::personal::{Book, Records};
+use crate::scrub::personal::{Book, Record, Records};
 use crate::status::{self, Status};
 use anyhow::{Context, Result, anyhow, bail};
 use exec::{Ctx, Halted, KitKind, Prog, Vanished};
@@ -419,10 +419,15 @@ fn scan(
                 let open = format!("{} is {UNLOCKED}", there.display());
                 // `key_goes` says so of one it keeps.
                 if !bad_keys.iter().any(|b| b.starts_with(&open))
-                    && read_meta(&there).is_ok_and(|b| lock_of(&b) == Lock::Open)
+                    && let Ok(key) = read_meta(&there)
+                    && lock_of(&key) == Lock::Open
                 {
+                    let (means, which) = match unlocked_means(&key) {
+                        Some(means) => (means, "the same key"),
+                        None => ("it holds no key", "your key"),
+                    };
                     bad_keys.push(format!(
-                        "{open}: anyone with this copy can open its archives; replace it with the same key locked by 'age -p', without -a"
+                        "{open}: {means}; replace it with {which} locked by 'age -p', without -a"
                     ));
                 }
             }
@@ -650,6 +655,18 @@ fn replaced(on_target: &mut HashMap<String, u64>, rel: &str, opens: bool) {
 /// How an `identity.age` that anyone who finds it can use reads in an error.
 const UNLOCKED: &str = "not an age file locked with a passphrase";
 
+/// What a key file that is `UNLOCKED` gives whoever finds it, `None` when it holds no key.
+fn unlocked_means(key: &[u8]) -> Option<&'static str> {
+    if is_age_file(key) {
+        Some("it is encrypted to another key, which preserver cannot open")
+    } else if names_clear_keys(&[], key) {
+        // No recipient names a key, so this holds only of a file without one.
+        None
+    } else {
+        Some("anyone with this copy can open its archives")
+    }
+}
+
 /// Why a copy leaves `key` out, `None` for one it takes.
 fn unfit(key: &[u8]) -> Option<&'static str> {
     match lock_of(key) {
@@ -711,6 +728,13 @@ fn check_keys(
     });
 }
 
+/// Whether `got`, the hash of the primary's `rel`, is one its records allow: `had`, read earlier,
+/// or for a file backed up since, the ones there now.
+fn recorded(book: &Book, rel: &str, had: &[Record], got: &str) -> Result<bool> {
+    let good = |want: Vec<String>| want.is_empty() || want.iter().any(|w| w == got);
+    Ok(good(book.sums(rel, had)) || good(book.sums(rel, &book.now(rel)?.0)))
+}
+
 /// The file `name` in the directory `rel` is in.
 fn beside(rel: &str, name: &str) -> String {
     rel.rsplit_once('/')
@@ -758,10 +782,12 @@ fn key_goes(src: &Path, dst: &Path, rel: &str, key: &[u8]) -> Result<bool, Strin
     if gives_way(&recipient, dst, rel, &there) {
         return Ok(true);
     }
-    let open = if lock_of(&there) == Lock::Open {
-        format!("is {UNLOCKED}, so anyone with this copy can open its archives, and it ")
-    } else {
-        String::new()
+    // One without a key gave way above.
+    let open = match unlocked_means(&there) {
+        Some(means) if lock_of(&there) == Lock::Open => {
+            format!("is {UNLOCKED}: {means}, and it ")
+        }
+        _ => String::new(),
     };
     Err(format!(
         "{} {open}is another key than the one on the primary, and may be the only one older archives there open with, so it was kept and the new archives may not restore there; copy to another target, or, if it is the same key pair, put its recipient.txt beside it on both",
@@ -1043,9 +1069,8 @@ fn execute(
         // `lock_of` reads the header only. As in `copy_personal`, one that rotted since it was
         // recorded replaces nothing, and the records may have changed since they were read.
         let sha256 = crate::resolve::hex(&Sha256::digest(key));
-        let good = |want: &[String]| want.is_empty() || want.contains(&sha256);
         let had = known.get(&f.rel).map_or(&[][..], Vec::as_slice);
-        if !good(&book.sums(&f.rel, had)) && !good(&book.sums(&f.rel, &book.now(&f.rel)?.0)) {
+        if !recorded(&book, &f.rel, had, &sha256)? {
             damaged.push((f.rel.clone(), exec::NOT_RECORDED.to_string()));
             continue;
         }

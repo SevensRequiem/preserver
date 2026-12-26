@@ -478,11 +478,19 @@ fn a_primary_without_the_key_makes_no_copy_without_one() {
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);
 }
 
+/// A key in clear as `age-keygen` writes it, and the `recipient.txt` that names it.
+fn clear_key() -> (Vec<u8>, String) {
+    use age::secrecy::ExposeSecret;
+    let id = age::x25519::Identity::generate();
+    let key = format!("# created: x\n{}\n", id.to_string().expose_secret());
+    (key.into_bytes(), id.to_public().to_string())
+}
+
 /// A key in clear beside the archives it opens is no better than archives in clear.
 #[test]
 fn a_key_without_a_passphrase_never_goes_beside_the_archives() {
-    // As age-keygen writes it, and encrypted for a key instead of a passphrase.
-    let clear = b"# created: 2026-11-01\nAGE-SECRET-KEY-1QQQQ\n".to_vec();
+    // In clear, and encrypted for a key instead of a passphrase.
+    let (clear, own) = clear_key();
     let to = age::x25519::Identity::generate().to_public();
     let mut w = crate::crypt::encrypt(&[to], Vec::new()).unwrap();
     io::Write::write_all(&mut w, &clear).unwrap();
@@ -522,11 +530,24 @@ fn a_key_without_a_passphrase_never_goes_beside_the_archives() {
         write(&f.dst().join(KEY), &bad);
         write(&on_primary, &bad);
         let err = f.copy(&[&sets[0]]).error.unwrap();
-        assert!(err.contains("anyone with this copy"), "{err}");
+        let sealed = crate::crypt::is_age_file(&bad);
+        let means = if sealed {
+            "it is encrypted to another key"
+        } else if bad.is_empty() {
+            "it holds no key"
+        } else {
+            "anyone with this copy"
+        };
+        assert!(err.contains(means), "{err}");
+        assert_eq!(
+            err.contains("anyone with this copy"),
+            !sealed && !bad.is_empty(),
+            "{err}"
+        );
         write(&on_primary, &locked("key"));
-        // Which key an encrypted one is shows only beside it.
-        if crate::crypt::is_age_file(&bad) {
-            let one = recipient();
+        // Which key a clear one is it says itself, an encrypted one only beside it.
+        if !bad.is_empty() {
+            let one = if sealed { recipient() } else { own.clone() };
             write(
                 &f.primary().join("preserver").join(parts::RECIPIENT),
                 one.as_bytes(),
@@ -686,10 +707,7 @@ fn a_recipient_vouches_for_the_keys_of_every_spelling_beside_it() {
 /// older archives beside it.
 #[test]
 fn another_key_without_a_passphrase_on_the_target_is_kept() {
-    use age::secrecy::ExposeSecret;
-    let id = age::x25519::Identity::generate();
-    let (own, new) = (id.to_public().to_string(), recipient());
-    let clear = format!("# created: x\n{}\n", id.to_string().expose_secret()).into_bytes();
+    let ((clear, own), new) = (clear_key(), recipient());
     let to = age::x25519::Identity::generate().to_public();
     let mut w = crate::crypt::encrypt(&[to], Vec::new()).unwrap();
     io::Write::write_all(&mut w, &clear).unwrap();
@@ -729,7 +747,9 @@ fn another_key_without_a_passphrase_on_the_target_is_kept() {
             assert_eq!(job.state, JobState::Failed);
             let err = job.error.unwrap();
             assert!(err.contains("is another key than the one"), "{err}");
-            assert!(err.contains("anyone with this copy"), "{err}");
+            let open = there == &clear;
+            assert_eq!(err.contains("anyone with this copy"), open, "{err}");
+            assert_eq!(err.contains("encrypted to another key"), !open, "{err}");
             assert_eq!(&now, there, "{ours:?} {theirs:?}");
             let r = std::fs::read_to_string(f.dst().join(parts::RECIPIENT)).ok();
             assert_eq!(r.as_ref(), theirs);
@@ -776,6 +796,22 @@ fn a_key_that_rotted_on_the_primary_replaces_nothing() {
     let job = f.copy(&["personal"]);
     assert_eq!(job.state, JobState::Done, "{:?}", job.error);
     assert_eq!(std::fs::read(f.dst().join(KEY)).unwrap(), new);
+}
+
+/// A backup of the same day lands between the read of the records and the look at the key.
+#[test]
+fn a_key_recorded_again_since_the_records_were_read_is_not_damaged() {
+    let f = parts_fake();
+    f.back_up(KEY, &locked("key"));
+    let had = f.book().load().unwrap().remove(KEY).unwrap();
+    let new = locked("yek");
+    f.back_up(KEY, &new);
+    let book = f.book();
+    // The earlier record still looks like this file's: it alone would call the key damaged.
+    assert_eq!(book.sums(KEY, &had).len(), 1);
+    let sha = |data: &[u8]| hex(&Sha256::digest(data));
+    assert!(recorded(&book, KEY, &had, &sha(&new)).unwrap());
+    assert!(!recorded(&book, KEY, &had, &sha(b"rotted")).unwrap());
 }
 
 /// As when two spellings on the primary are one name on the target: the scan saw no key there.
@@ -848,7 +884,7 @@ fn a_recipient_does_not_go_beside_a_key_it_is_not_shown_to_belong_to() {
 /// `restore` takes the key from any directory above an archive.
 #[test]
 fn a_clear_key_anywhere_in_the_personal_trees_is_left_out() {
-    let clear = b"AGE-SECRET-KEY-1QQQQ";
+    let (clear, own) = clear_key();
     for rel in [
         "local-personal/identity.age",
         "local-personal/docs/identity.age",
@@ -858,7 +894,7 @@ fn a_clear_key_anywhere_in_the_personal_trees_is_left_out() {
     ] {
         let f = parts_fake();
         let on_primary = f.primary().join("preserver").join(rel);
-        write(&on_primary, clear);
+        write(&on_primary, &clear);
         let job = f.copy(&["personal"]);
         assert_eq!(job.state, JobState::Failed, "{rel}");
         let err = job.error.unwrap();
@@ -867,10 +903,14 @@ fn a_clear_key_anywhere_in_the_personal_trees_is_left_out() {
         assert_eq!(f.stored(), [KEY, BUNDLE, DOCS_DIFF, DOCS, MUSIC]);
 
         // One an earlier copy left there is named, and a locked one takes its place.
-        write(&f.dst().join(rel), clear);
+        write(&f.dst().join(rel), &clear);
         let err = f.copy(&["personal"]).error.unwrap();
         assert!(err.contains("anyone with this copy"), "{err}");
         write(&on_primary, &locked("key"));
+        write(
+            &on_primary.with_file_name(parts::RECIPIENT_NAME),
+            own.as_bytes(),
+        );
         let job = f.copy(&["personal"]);
         assert_eq!(job.state, JobState::Done, "{:?}", job.error);
         let there = std::fs::read(f.dst().join(rel)).unwrap();
