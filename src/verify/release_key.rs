@@ -298,7 +298,7 @@ fn next(local: &Local, state: &State, repo: &str) -> Result<Step> {
         let how = if backed_up {
             format!(
                 "Put it back from its backup:\n{}\nThen run this again",
-                local.put_back(repo, &ours)
+                local.put_back(repo, &ours, false)
             )
         } else {
             format!(
@@ -320,7 +320,7 @@ fn next(local: &Local, state: &State, repo: &str) -> Result<Step> {
     let what = match &state.sum {
         Some(s) => format!(
             "and its variable {PUB_SUM} names a public key with the SHA-256 {s}. The key here, {file}, has {ours}: another machine or checkout set that variable since. Finish the setup there. If two ran at the same time, the secret may still not be the key the variable names, so send that key again from its backup there:\n{}\nOnce a release signed with it is out, the key here is of no use",
-            local.resend(repo)
+            local.send(repo, "")
         ),
         None => format!(
             "but not the variable {PUB_SUM}, which is set before the key is sent: nothing says the secret is the key here, {file} (SHA-256 {ours}), and not one another machine set"
@@ -328,8 +328,8 @@ fn next(local: &Local, state: &State, repo: &str) -> Result<Step> {
     };
     let how = if backed_up {
         format!(
-            "send the key here from its backup:\n{}\nThen run this again",
-            local.put_back(repo, &ours)
+            "send the key here from its backup, in place of the secret that is there:\n{}\nThen run this again",
+            local.put_back(repo, &ours, true)
         )
     } else {
         format!("the key here is no way on either: there is no {backup} to send it from")
@@ -389,8 +389,7 @@ fn plan(
         )),
         Step::PutBack(_) => {
             out.push(format!(
-                "- make and send no key: the one in {} may be in use. Once the environment is protected, this says what to do about {SECRET}",
-                local.backup.display()
+                "- make and send no key: which key is in use is for you to say. Once the environment is protected, this says what to do about {SECRET}"
             ));
             return out.join("\n");
         }
@@ -611,22 +610,30 @@ fn check_backup(file: &Path, sealed: &[u8]) -> Result<()> {
 
 impl Local {
     /// The shell command that sends the key in the backup to the environment, on gh's stdin. gh
-    /// runs only if age opened the backup: it would store an empty secret.
-    fn resend(&self, repo: &str) -> String {
+    /// runs only if age opened the backup: it would store an empty secret. `first` is what has to
+    /// happen between the two.
+    fn send(&self, repo: &str, first: &str) -> String {
         let quoted = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
         format!(
-            "  (seed=$(age -d -i {} {}) && printf %s \"$seed\" | gh secret set {SECRET} --env {ENVIRONMENT} --repo github.com/{repo})",
+            "  (seed=$(age -d -i {} {}) && {first}printf %s \"$seed\" | gh secret set {SECRET} --env {ENVIRONMENT} --repo github.com/{repo})",
             quoted(&self.identity),
             quoted(&self.backup)
         )
     }
 
-    /// `resend`, after the variable that names the key: `sum`.
-    fn put_back(&self, repo: &str, sum: &str) -> String {
-        format!(
-            "  gh variable set {PUB_SUM} --env {ENVIRONMENT} --repo github.com/{repo} --body {sum}\n{}",
-            self.resend(repo)
-        )
+    /// `send`, after the variable that names the key: `sum`. A secret that is `held` may be
+    /// another machine's, so it goes before the variable changes: a command that then fails leaves
+    /// none, not one the variable gives to the key here.
+    fn put_back(&self, repo: &str, sum: &str, held: bool) -> String {
+        let delete = if held {
+            format!("gh secret delete {SECRET} --env {ENVIRONMENT} --repo github.com/{repo} && ")
+        } else {
+            String::new()
+        };
+        let name = format!(
+            "gh variable set {PUB_SUM} --env {ENVIRONMENT} --repo github.com/{repo} --body {sum} && "
+        );
+        self.send(repo, &(delete + &name))
     }
 
     /// Forgets a seed that never reached GitHub. The backup first: one without a public key
@@ -1071,6 +1078,7 @@ case "$*" in
 "api --hostname github.com --method "*) ;;
 "secret set PRESERVER_RELEASE_KEY --env release --repo github.com/o/r") ;;
 "variable set PRESERVER_RELEASE_KEY_PUB_SHA256 --env release --repo github.com/o/r --body $last") ;;
+"secret delete PRESERVER_RELEASE_KEY --env release --repo github.com/o/r") ;;
 *) echo "fake gh: not pinned: $*" >&2; exit 2 ;;
 esac
 fail=0
@@ -1095,6 +1103,7 @@ case $call in
 	if [ -f "$d/variable" ]; then printf '{"total_count":1,"variables":[{"name":"PRESERVER_RELEASE_KEY_PUB_SHA256","value":"%s"}]}' "$(cat "$d/variable")"; else none variables; fi ;;
 "variable set") printf %s "$last" >"$d/variable" ;;
 "secret set") cat >"$d/secret" ;;
+"secret delete") rm "$d/secret" || exit 1 ;;
 *) echo "fake gh: $call" >&2; exit 2 ;;
 esac
 if [ "$call" = "$(cat "$d/rival-at" 2>/dev/null)" ]; then
@@ -1305,18 +1314,32 @@ exit $fail
                 w.at("gh").display(),
                 std::env::var("PATH").unwrap()
             );
-            let send = || {
+            let send = |held| {
+                let _ = std::fs::remove_file(w.at("gh/calls"));
                 let mut sh = Command::new("sh"); // guard:allow a test of a line for the shell
-                sh.arg("-c").arg(local.put_back("o/r", "abc"));
+                sh.arg("-c").arg(local.put_back("o/r", "abc", held));
                 sh.env("PATH", &path).status().unwrap().success()
             };
-            // No backup to open: an empty secret would look like the key.
-            assert!(!send());
-            assert_eq!(w.got("calls"), "variable set\n");
+            // No backup to open: an empty secret would look like the key, and nothing on GitHub
+            // is to change for a key that cannot be sent.
+            for held in [false, true] {
+                assert!(!send(held));
+                assert_eq!(w.got("calls"), "", "{held}");
+            }
             std::fs::write(&local.backup, "the seed\n").unwrap();
-            assert!(send());
+            assert!(send(false));
+            assert_eq!(w.got("calls"), "variable set\nsecret set\n");
             assert_eq!(w.got("secret"), "the seed");
             assert_eq!(w.got("variable"), "abc");
+
+            // Over another machine's secret, with the last call failing: none is left for the
+            // variable to give to the key here.
+            w.put("secret", "another seed");
+            w.put("variable", "another sum");
+            w.put("fail", "3");
+            assert!(!send(true));
+            assert_eq!(w.got("calls"), "secret delete\nvariable set\nsecret set\n");
+            assert!(!w.at("gh/secret").exists());
         }
 
         /// Whatever happened to the environment while a question stood, the seed does not go into
@@ -1394,7 +1417,7 @@ exit $fail
                 assert!(w.got("policies").contains(r#""v*""#));
                 let cfg = w.at("cfg");
                 let send = format!(
-                    "\n  gh variable set {PUB_SUM} --env release --repo github.com/o/r --body {sum}\n  (seed=$(age -d -i '{0}/personal/identity.age' '{0}/release-key.age') && printf %s \"$seed\" | gh secret set {SECRET} --env release --repo github.com/o/r)\n",
+                    "\n  (seed=$(age -d -i '{0}/personal/identity.age' '{0}/release-key.age') && gh variable set {PUB_SUM} --env release --repo github.com/o/r --body {sum} && printf %s \"$seed\" | gh secret set {SECRET} --env release --repo github.com/o/r)\n",
                     cfg.display()
                 );
                 assert!(e.contains(&send), "{e}");
@@ -1432,6 +1455,52 @@ exit $fail
             assert!(!e.contains("is gone") && !e.contains("put it back"), "{e}");
             assert!(!e.contains("gh variable set"), "nothing to send: {e}");
             assert!(w.only_read() && w.key().is_empty());
+
+            // Nor does the plan, shown when the environment needs protecting, name that file.
+            w.put("env", r#"{"name":"release"}"#);
+            let mut plan = String::new();
+            let no = w.run_asked(1, &mut |p| {
+                plan = p.to_string();
+                Ok(false)
+            });
+            assert!(no.is_err());
+            assert!(plan.contains("make and send no key"), "{plan}");
+            assert!(!plan.contains("release-key.age"), "{plan}");
+        }
+
+        /// The key is to be sent by hand, into an environment whose administrators may bypass the
+        /// approval: only after that is accepted, and only while it is still as protected.
+        #[test]
+        fn a_put_back_asks_about_the_bypass_and_looks_again() {
+            let unsaid = env_json(ME, 0, CUSTOM).replace(r#""can_admins_bypass":false,"#, "");
+            let nobody = env_json("", 0, CUSTOM);
+            for (accept, after, says) in [
+                (false, &unsaid, "not confirmed"),
+                (true, &nobody, "changed meanwhile"),
+            ] {
+                let w = World::new();
+                w.run(1).unwrap();
+                std::fs::write(w.at("keys").join(PUB_FILE), b"").unwrap();
+                for gone in ["secret", "variable"] {
+                    std::fs::remove_file(w.at("gh").join(gone)).unwrap();
+                }
+                w.put("env", &unsaid);
+                w.put("made", &unsaid);
+                let mut asked = 0;
+                let e = w.run_asked(2, &mut |_| {
+                    asked += 1;
+                    if asked == 2 {
+                        w.put("env", after);
+                        return Ok(accept);
+                    }
+                    Ok(true)
+                });
+                let e = format!("{:#}", e.unwrap_err());
+                assert_eq!(asked, 2, "{e}");
+                assert!(e.contains(says), "{e}");
+                assert!(!e.contains("gh secret set"), "{e}");
+                assert!(w.got("secret").is_empty() && w.key().is_empty());
+            }
         }
 
         #[test]
