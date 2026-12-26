@@ -86,14 +86,12 @@ fn personal_items(cfg: &Config, archive: Option<&Path>) -> Vec<Item> {
     let mut seen = BTreeSet::new();
     let folder = |name: &str, dir: Option<&str>| {
         let mut i = Item::new(&parts::local(name), name, Group::Personal);
-        i.bytes = match (archive, dir) {
-            (Some(a), Some(d)) => size(&[a.join(parts::LOCAL_TREE).join(d)]),
-            (Some(_), None) => {
-                i.note = "not backed up yet".into();
-                Some(0)
-            }
-            (None, _) => None,
-        };
+        let backed_up = |a: &Path| dir.is_some_and(|d| parts::has_folder(a, d));
+        if archive.is_some_and(|a| !backed_up(a)) {
+            i.note = "not backed up yet".into();
+        }
+        i.bytes = archive
+            .and_then(|a| dir.map_or(Some(0), |d| size(&[a.join(parts::LOCAL_TREE).join(d)])));
         i
     };
     for f in &cfg.local {
@@ -105,7 +103,12 @@ fn personal_items(cfg: &Config, archive: Option<&Path>) -> Vec<Item> {
     for d in dirs {
         if valid_folder_name(&d) && !seen.contains(&d) {
             let mut i = folder(&d, Some(&d));
-            i.note = "no longer in config.toml; its archives are still on the primary".into();
+            i.note = if i.note.is_empty() {
+                "no longer in config.toml; its archives are still on the primary"
+            } else {
+                "not in config.toml, and the primary has nothing of it"
+            }
+            .into();
             out.push(i);
         }
     }
@@ -706,6 +709,33 @@ mod tests {
         assert_eq!(blind.len(), all.len() - 1);
         assert!(blind.iter().all(|i| i.bytes.is_none()));
         assert_eq!(blind[0].size(), "size unknown");
+    }
+
+    /// A first backup that failed leaves its directory, or a half-written archive in it.
+    #[test]
+    fn a_folder_without_an_archive_is_not_backed_up() {
+        let tmp = TempDir::new();
+        let a = tmp.path().join("preserver");
+        for d in ["empty", "gone"] {
+            std::fs::create_dir_all(a.join("local-personal").join(d).join("2026-11")).unwrap();
+        }
+        write(a.join("local-personal/half/2026-11/L0.tar.zst.age.tmp"), 5);
+        let items = personal_items(&cfg(&["empty", "half"]), Some(&a));
+        let notes: Vec<(&str, &str)> = items[1..]
+            .iter()
+            .map(|i| (i.title.as_str(), i.note.as_str()))
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                ("empty", "not backed up yet"),
+                ("half", "not backed up yet"),
+                (
+                    "gone",
+                    "not in config.toml, and the primary has nothing of it"
+                ),
+            ]
+        );
     }
 
     /// The room beside the total is the budget the plan of a run works with.

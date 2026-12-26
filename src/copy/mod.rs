@@ -82,6 +82,8 @@ pub(crate) struct Env<'a> {
     pub book: &'a (dyn Fn(&DriveId, &Path) -> Book + Sync),
     /// The job a rule makes as it is now.
     pub rule: &'a (dyn Fn(&str) -> Result<JobKind> + Sync),
+    /// Where the host keeps its own copy of the locked key.
+    pub home: &'a Path,
 }
 
 fn real_fstype(target: &Target, root: &Path) -> String {
@@ -113,6 +115,7 @@ fn with_real_env<T>(paths: &Paths, say: &(dyn Fn(&str) + Sync), f: impl FnOnce(&
             Book::new(&paths, id)
         },
         rule: &|id| rule_kind(paths, id),
+        home: &paths.personal,
     })
 }
 
@@ -293,6 +296,8 @@ struct Scan {
     skipped: Vec<(String, String)>,
     /// Named parts of the personal backups the primary has nothing of, with the reason.
     missing: Vec<(String, String)>,
+    /// Personal archives are selected and the primary has no key to go with them.
+    no_key: bool,
 }
 
 /// Reads the primary and the target (`None`: an empty, absent target) into planner inputs.
@@ -342,6 +347,7 @@ fn scan(
         .into_iter()
         .map(|t| (t, "no backups of it on the primary yet".to_string()))
         .collect();
+    let (mut archives, mut key) = (false, false);
     for tree in PERSONAL {
         let busy = tree != KIT_EXTRA;
         let want = if busy {
@@ -355,6 +361,8 @@ fn scan(
             let take = |rel: &str| !busy || parts::takes(&spelled, rel);
             walk_taken(&src.join(tree), tree, busy, &take, &mut files)?;
         }
+        archives |= busy && files.iter().any(|(rel, ..)| parts::is_archive(rel));
+        key |= files.iter().any(|(rel, ..)| rel == parts::KEY);
         let mut on_target = HashMap::new();
         if let Some(d) = dst {
             plain_dirs(&[&d.join(tree)])?;
@@ -591,8 +599,55 @@ fn scan(
             haves,
             skipped,
             missing,
+            no_key: archives && !key,
         },
     ))
+}
+
+/// The key files a copy of a primary without the key takes from home instead: `init` puts them on
+/// the primary of that day only, and backups go on without them on one chosen later. None when the
+/// target has the key already. An error is why the archives would not restore from the target.
+fn home_key(home: &Path, dst: Option<&Path>) -> Result<Vec<(&'static str, Vec<u8>)>> {
+    let found = |read: io::Result<Vec<u8>>, path: &Path| match read {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        r => r.map(Some).with_context(|| path.display().to_string()),
+    };
+    let at_home = |name: &str| {
+        let path = home.join(name);
+        found(std::fs::read(&path), &path)
+    };
+    let there = match dst.map(|d| d.join(parts::KEY)) {
+        Some(p) => found(read_meta(&p), &p)?,
+        None => None,
+    };
+    match (at_home("identity.age")?, there) {
+        (None, None) => bail!(
+            "neither the primary nor {} has identity.age, so the archives restore only where their key is; put it into preserver/github-repos-personal/ on the primary",
+            home.display()
+        ),
+        (Some(ours), Some(there)) if ours != there => bail!(
+            "the primary has no identity.age, and the one on the target is not the one in {}, so the new archives may not restore there; put the right one into preserver/github-repos-personal/ on the primary",
+            home.display()
+        ),
+        (_, Some(_)) => Ok(Vec::new()),
+        (Some(key), None) => {
+            let recipient = at_home("recipient.txt")?.map(|r| (parts::RECIPIENT, r));
+            Ok(recipient.into_iter().chain([(parts::KEY, key)]).collect())
+        }
+    }
+}
+
+/// Puts `files` on the target and reads them back.
+fn put_key(dst: &Path, files: &[(&'static str, Vec<u8>)]) -> Result<()> {
+    let mut check = Vec::new();
+    for (rel, data) in files {
+        let to = dst.join(rel);
+        platform::write_private(&to, data).with_context(|| to.display().to_string())?;
+        check.push((to, crate::resolve::hex(&Sha256::digest(data))));
+    }
+    let changed = platform::with_parents(dst, check.iter().map(|(p, _)| p.as_path()));
+    platform::sync_paths(dst, &changed).with_context(|| dst.display().to_string())?;
+    exec::verify(&check)
 }
 
 /// Plans a copy and runs it. `Ok(Some(_))`: a drive is not there, and why.
@@ -723,6 +778,18 @@ fn execute(
         .filter(|f| !early.contains(&f.rel))
         .cloned()
         .collect();
+    // Before the archives, so an interrupted run leaves none on the target that cannot be opened.
+    let mut keyless = None;
+    if scanned.no_key {
+        match home_key(env.home, Some(&dst)) {
+            Ok(files) if files.is_empty() => {}
+            Ok(files) => {
+                exec::ensure_dir(&dst, "github-repos-personal")?;
+                put_key(&dst, &files)?;
+            }
+            Err(e) => keyless = Some(e),
+        }
+    }
     let book = (env.book)(&job.drive, &primary);
     let mut damaged = Vec::new();
     let here = || mounted(env, &job.drive).is_ok_and(|p| p == primary);
@@ -793,6 +860,9 @@ fn execute(
     let changed = platform::with_parents(&root, listed.iter().map(PathBuf::as_path));
     platform::sync_paths(&root, &changed)?;
     let mut failed = Vec::new();
+    if let Some(e) = keyless {
+        failed.push(format!("this copy cannot be restored by itself: {e:#}"));
+    }
     // Verify reads the archives only: nothing says what a person's file should hold.
     let (archives, own): (Vec<_>, Vec<_>) = damaged.iter().partition(|(rel, _)| {
         crate::scrub::personal::UNITS
@@ -1292,7 +1362,7 @@ pub(crate) fn rows(
             .map(|(name, why)| format!("{name} ({why})"));
         each.collect::<Vec<_>>().join("; ")
     });
-    let next = rules::next_text(r, jobs, last.map(|l| l.time), now);
+    let next = rules::next_or_why_not(cat, r, jobs, last.map(|l| l.time), now);
     [
         ("Set to store", Some(rules::describe(&r.sets))),
         ("Never copied", rules::never_copied(cat, &r.sets)),
@@ -1499,6 +1569,11 @@ fn dry_run(
     };
     let src = pm.join("preserver");
     let cat = Catalog::embedded()?;
+    let missing = |s: &Scan, dst: Option<&Path>| {
+        let no_key = s.no_key.then(|| home_key(env.home, dst).err()).flatten();
+        let no_key = no_key.map(|e| ("the key for a restore".to_string(), format!("{e:#}")));
+        s.missing.iter().cloned().chain(no_key).collect::<Vec<_>>()
+    };
     let (inputs, skipped, missing, limits, note) = match target_root(env, target, false)? {
         Ok(root) if root.exists() => {
             let dst = root.join("preserver");
@@ -1517,7 +1592,8 @@ fn dry_run(
                 env.kit_lock,
                 false,
             )?;
-            (i, s.skipped, s.missing, limits, String::new())
+            let missing = missing(&s, dst.as_deref());
+            (i, s.skipped, missing, limits, String::new())
         }
         _ => {
             let Some(size) = size else {
@@ -1543,7 +1619,8 @@ fn dry_run(
                 target.name(),
                 crate::public::gb(size)
             );
-            (i, s.skipped, s.missing, limits, note)
+            let missing = missing(&s, None);
+            (i, s.skipped, missing, limits, note)
         }
     };
     let mut p = plan::plan(&inputs)?;

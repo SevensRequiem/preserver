@@ -11,6 +11,9 @@ pub(crate) const GITHUB: &str = "personal/github";
 const LOCAL: &str = "personal/local/";
 
 const GITHUB_TREE: &str = "github-repos-personal";
+/// The locked key, as `init` puts it on the primary, and its recipient.
+pub(super) const KEY: &str = "github-repos-personal/identity.age";
+pub(super) const RECIPIENT: &str = "github-repos-personal/recipient.txt";
 pub(crate) const LOCAL_TREE: &str = "local-personal";
 
 pub(crate) fn local(folder: &str) -> String {
@@ -82,12 +85,31 @@ pub(crate) fn spelling(archive: &Path, folder: &str) -> Option<String> {
         .cloned()
 }
 
-/// Whether the primary has a GitHub backup. `init` makes the directory for the key alone, so only
-/// a file below an owner's directory counts. A tree that cannot be read is left to the scan.
+/// Whether the primary has a GitHub backup.
 pub(crate) fn has_github(archive: &Path) -> bool {
+    has_archive(&archive.join(GITHUB_TREE))
+}
+
+/// Whether the primary has a backup of `folder`, spelled as there.
+pub(crate) fn has_folder(archive: &Path, folder: &str) -> bool {
+    has_archive(&archive.join(LOCAL_TREE).join(folder))
+}
+
+/// Whether a backup ever ended below `dir`. `init` makes the GitHub tree for the key alone, and a
+/// backup makes its directory before it writes, so only an archive in a directory of its own
+/// counts. A tree that cannot be read is left to the scan.
+fn has_archive(dir: &Path) -> bool {
     let mut files = Vec::new();
-    let read = super::walk(&archive.join(GITHUB_TREE), "", true, &mut files);
-    read.is_err() || files.iter().any(|(rel, ..)| rel.contains('/'))
+    let read = super::walk(dir, "", true, &mut files);
+    read.is_err()
+        || files
+            .iter()
+            .any(|(rel, ..)| rel.contains('/') && is_archive(rel))
+}
+
+/// A bundle or a local archive, not the key.
+pub(super) fn is_archive(rel: &str) -> bool {
+    rel != KEY && Path::new(rel).extension().is_some_and(|x| x == "age")
 }
 
 /// `sets` with each folder spelled as on the primary, and the parts named there is nothing of.
@@ -100,14 +122,15 @@ pub(crate) fn on_primary(archive: &Path, sets: &[String]) -> (Vec<String>, Vec<S
                 Some(n) => ("!", n),
                 None => ("", t.as_str()),
             };
-            let there = match folder(name) {
-                Some(f) => spelling(archive, f).map(|f| local(&f)),
-                None => (name != GITHUB || has_github(archive)).then(|| name.to_string()),
+            let spelled = folder(name).map(|f| spelling(archive, f).unwrap_or_else(|| f.into()));
+            let there = match &spelled {
+                Some(f) => has_folder(archive, f),
+                None => name != GITHUB || has_github(archive),
             };
-            if there.is_none() && not.is_empty() {
+            if !there && not.is_empty() {
                 missing.push(t.clone());
             }
-            there.map_or_else(|| t.clone(), |n| format!("{not}{n}"))
+            spelled.map_or_else(|| t.clone(), |f| format!("{not}{}", local(&f)))
         })
         .collect();
     (sets, missing)
@@ -174,7 +197,14 @@ mod tests {
     #[test]
     fn a_missing_part_is_named() {
         let tmp = crate::testutil::TempDir::new();
-        std::fs::create_dir_all(tmp.path().join("local-personal/Docs")).unwrap();
+        // A first backup that failed leaves the month's directory, or a half-written archive in it.
+        let month = tmp.path().join("local-personal/Docs/2026-11");
+        std::fs::create_dir_all(&month).unwrap();
+        let docs = [local("Docs")];
+        assert_eq!(on_primary(tmp.path(), &docs).1, docs);
+        std::fs::write(month.join("L0.tar.zst.age.tmp"), "half").unwrap();
+        assert_eq!(on_primary(tmp.path(), &docs).1, docs);
+        std::fs::write(month.join("L0.tar.zst.age"), "whole").unwrap();
         let sets = [
             local("Docs"),
             local("gone"),

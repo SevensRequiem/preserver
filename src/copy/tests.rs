@@ -69,6 +69,7 @@ impl Fake {
             capacity: Mutex::new(None),
             on_say: Mutex::new(None),
         };
+        write(&f.home().join("identity.age"), b"home key");
         f.version(
             "keys",
             "2026-11-01",
@@ -87,6 +88,11 @@ impl Fake {
 
     fn target(&self) -> PathBuf {
         self.tmp.path().join("target")
+    }
+
+    /// The host's own copy of the key.
+    fn home(&self) -> PathBuf {
+        crate::testutil::paths(self.tmp.path()).personal
     }
 
     fn dst(&self) -> PathBuf {
@@ -154,6 +160,7 @@ impl Fake {
                 self.book()
             },
             rule: &|id| rule_kind(&crate::testutil::paths(self.tmp.path()), id),
+            home: &self.home(),
         })
     }
 
@@ -407,6 +414,67 @@ fn a_part_the_primary_has_nothing_of_is_said_and_the_rest_is_copied() {
     );
 }
 
+/// `init` puts the key on the primary of that day. One chosen later never gets it, and backups go
+/// on there all the same.
+#[test]
+fn a_primary_without_the_key_makes_no_copy_without_one() {
+    for (sets, archive) in [
+        ("personal/local/docs", DOCS),
+        ("personal/github", BUNDLE),
+        ("personal", MUSIC),
+    ] {
+        let f = parts_fake();
+        std::fs::remove_file(f.primary().join("preserver").join(KEY)).unwrap();
+        write(&f.home().join("recipient.txt"), b"age1x");
+        let job = f.copy(&[sets]);
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+        assert!(f.stored().iter().any(|r| r == archive), "{sets}");
+        assert_eq!(read(&f.dst().join(KEY)), "home key", "{sets}");
+        assert_eq!(read(&f.dst().join(parts::RECIPIENT)), "age1x", "{sets}");
+
+        // The target has it now, so home may lose its own.
+        std::fs::remove_file(f.home().join("identity.age")).unwrap();
+        let job = f.copy(&[sets]);
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+
+        // Another key there is the only one its older archives open with: it stays.
+        write(&f.home().join("identity.age"), b"new key");
+        let job = f.copy(&[sets]);
+        assert_eq!(job.state, JobState::Failed);
+        assert!(job.error.unwrap().contains("not the one in"), "{sets}");
+        assert_eq!(read(&f.dst().join(KEY)), "home key", "{sets}");
+    }
+
+    // No key anywhere: the archives go, and the job says what they lack.
+    let f = parts_fake();
+    std::fs::remove_file(f.primary().join("preserver").join(KEY)).unwrap();
+    std::fs::remove_file(f.home().join("identity.age")).unwrap();
+    let sets = ["personal/local/docs".to_string()];
+    let plan = || {
+        let primary = PRIMARY.parse().unwrap();
+        f.with_env(|env| dry_run(env, &primary, &f.dir_target(), &sets, None))
+            .unwrap()
+    };
+    assert!(plan().contains("the key for a restore: neither"));
+    let job = f.copy(&["personal/local/docs"]);
+    assert_eq!(job.state, JobState::Failed);
+    let err = job.error.unwrap();
+    assert!(err.contains("cannot be restored by itself"), "{err}");
+    assert_eq!(f.stored(), [DOCS_DIFF, DOCS]);
+
+    // Without archives there is nothing to open.
+    let f = parts_fake();
+    let job = f.copy(&["keys", "-personal"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert_eq!(f.stored(), Vec::<String>::new());
+    for tree in ["github-repos-personal", "local-personal"] {
+        std::fs::remove_dir_all(f.primary().join("preserver").join(tree)).unwrap();
+    }
+    std::fs::remove_file(f.home().join("identity.age")).unwrap();
+    let job = f.copy(&["keys"]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+}
+
 /// What a part is for: with nothing but the copy, its archives restore.
 #[test]
 fn an_archive_restores_from_a_copy_of_its_part_alone() {
@@ -419,6 +487,7 @@ fn an_archive_restores_from_a_copy_of_its_part_alone() {
     paths.mnt = f.primary();
     let (locked, public) = crate::crypt::generate(pw()).unwrap();
     write(&src.join(KEY), &locked);
+    write(&paths.personal.join("identity.age"), &locked);
     let recipient = paths.personal.join("recipient.txt");
     write(&recipient, format!("{public}\n").as_bytes());
 
@@ -449,18 +518,25 @@ fn an_archive_restores_from_a_copy_of_its_part_alone() {
     // Another machine: no key at home, no primary.
     let mut other = crate::testutil::paths(&f.tmp.path().join("other"));
     other.mnt = PathBuf::new();
-    for (part, file, content) in [
-        ("personal/local/letters", "a.txt", "one"),
-        ("personal/github", "f.txt", "content"),
+    for (part, file, content, key_on_primary) in [
+        ("personal/local/letters", "a.txt", "one", true),
+        ("personal/github", "f.txt", "content", true),
+        ("personal/local/letters", "a.txt", "one", false),
+        ("personal/github", "f.txt", "content", false),
     ] {
+        if !key_on_primary {
+            let _ = std::fs::remove_file(src.join(KEY));
+        }
         std::fs::remove_dir_all(f.target()).unwrap();
         std::fs::create_dir(f.target()).unwrap();
         let job = f.copy(&[part]);
         assert_eq!(job.state, JobState::Done, "{:?}", job.error);
-        let archives: Vec<String> = f.stored().into_iter().filter(|r| r != KEY).collect();
+        let archive = |r: &String| parts::is_archive(r);
+        let archives: Vec<String> = f.stored().into_iter().filter(archive).collect();
         assert!(!archives.is_empty(), "{part}");
         for (n, rel) in archives.iter().enumerate() {
-            let out = f.tmp.path().join(format!("out-{file}-{n}"));
+            let out = format!("out-{file}-{n}-{key_on_primary}");
+            let out = f.tmp.path().join(out);
             restore::run_with(&other, &f.dst().join(rel), &out, |id| {
                 assert_eq!(id, f.dst().join(KEY));
                 Ok(pw())
@@ -2083,6 +2159,50 @@ fn list_shows_rules_and_jobs() {
     assert!(text.contains("failed: cannot go: a [2Jb c\n"), "{text:?}");
     let control = |c: char| c != '\n' && c.is_control();
     assert!(!text.contains(control), "{text:?}");
+}
+
+/// The daemon skips a rule that names a set the catalog lost: that has to be seen too.
+#[test]
+fn a_rule_with_a_lost_set_is_shown_as_not_running() {
+    let f = Fake::new();
+    let cat = Catalog::embedded().unwrap();
+    let target = f.dir_target();
+    let mut rule = rules::Rule {
+        id: rules::rule_id(&target),
+        interval: 86_400,
+        sets: vec!["personal".into(), "oldset".into()],
+        size: None,
+        target,
+    };
+    let last = Last {
+        time: "2026-11-01T12:00:00Z".parse().unwrap(),
+        state: "ok".into(),
+        error: String::new(),
+        left_out: Vec::new(),
+    };
+    let next = |rule: &rules::Rule, jobs: &[Job]| {
+        let rows = rows(&cat, rule, jobs, Some(&last), &Zoned::now());
+        let next = rows.into_iter().find(|(name, _)| *name == "Next run");
+        next.unwrap().1
+    };
+    let said = next(&rule, &[]);
+    assert!(
+        said.starts_with("does not run: no set \"oldset\""),
+        "{said}"
+    );
+
+    // One queued before the catalog changed still runs; a failed one is not tried again.
+    let mut job = f.job(f.dir_target(), &["personal"]);
+    if let JobKind::Copy { rule: id, .. } = &mut job.kind {
+        *id = Some(rule.id.clone());
+    }
+    assert_eq!(next(&rule, std::slice::from_ref(&job)), "queued");
+    job.state = JobState::Failed;
+    let said = next(&rule, std::slice::from_ref(&job));
+    assert!(said.starts_with("does not run"), "{said}");
+
+    rule.sets = vec!["personal".into(), "-oldset".into()];
+    assert_eq!(next(&rule, &[]), "now due");
 }
 
 /// A run that ends well may have left out things the rule asks for: that has to be seen.

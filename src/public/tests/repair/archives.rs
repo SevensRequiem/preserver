@@ -27,7 +27,9 @@ struct Arch {
 
 impl Arch {
     fn new() -> Self {
-        Self { fx: Fx::new() }
+        let fx = Fx::new();
+        write(&fx.env.paths.personal.join("identity.age"), b"home key");
+        Self { fx }
     }
 
     fn paths(&self) -> &Paths {
@@ -87,6 +89,7 @@ impl Arch {
             gate: &crate::gate::Gate::new(self.paths()),
             book: &|_, _| self.book(),
             rule: &|id| copy::rule_kind(self.paths(), id),
+            home: &self.paths().personal,
         };
         copy::work(store, &env, Pass::FRESH).unwrap();
         store.job(&id).unwrap()

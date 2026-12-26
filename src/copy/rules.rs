@@ -293,8 +293,29 @@ fn pending<'a>(jobs: &'a [Job], id: &str) -> Option<&'a Job> {
     })
 }
 
+/// `next_text`, or why there is no next run: `copy::schedule` skips a rule whose sets the catalog
+/// no longer has. A job from before that goes on as it was queued.
+pub(super) fn next_or_why_not(
+    cat: &Catalog,
+    r: &Rule,
+    jobs: &[Job],
+    last: Option<Timestamp>,
+    now: &Zoned,
+) -> String {
+    let goes_on = pending(jobs, &r.id).is_some_and(|j| {
+        matches!(
+            j.state,
+            JobState::Queued | JobState::Running { .. } | JobState::Blocked(_)
+        )
+    });
+    match rule_sets(cat, r) {
+        Err(e) if !goes_on => format!("does not run: {e:#}; edit the rule or remove it"),
+        _ => next_text(r, jobs, last, now),
+    }
+}
+
 /// When a rule runs next, for people: `last` is its last run as `due` counts it.
-pub(crate) fn next_text(r: &Rule, jobs: &[Job], last: Option<Timestamp>, now: &Zoned) -> String {
+fn next_text(r: &Rule, jobs: &[Job], last: Option<Timestamp>, now: &Zoned) -> String {
     let job = pending(jobs, &r.id);
     let since = match job.map(|j| (&j.state, j.updated)) {
         Some((JobState::Queued, _)) => return "queued".into(),
