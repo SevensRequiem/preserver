@@ -8,7 +8,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
-age = { version = "=0.12.1", default-features = false }
+age = { version = "=0.12.1", default-features = false, features = ["armor"] }
 anyhow = "=1.0.104"
 base64ct = "=1.8.3"
 clap = { version = "=4.6.7", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }

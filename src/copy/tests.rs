@@ -531,19 +531,196 @@ fn a_key_without_a_passphrase_never_goes_beside_the_archives() {
     }
 }
 
-/// The key was replaced by a clear one after the scan looked at it.
+/// The key was replaced by a clear one after the scan looked at it. Not one byte of that reaches
+/// the target: the ones found locked are written, and the primary's file is not read again.
 #[test]
-fn a_key_that_changes_under_the_copy_is_not_copied() {
+fn the_key_bytes_that_were_checked_are_the_ones_written() {
     let f = parts_fake();
     let on_primary = f.primary().join("preserver").join(KEY);
+    let checked = std::fs::read(&on_primary).unwrap();
     *f.on_say.lock().unwrap() = Some(Box::new(move || {
         write(&on_primary, b"AGE-SECRET-KEY-1QQQQ");
     }));
     let job = f.copy(&["personal/local/docs"]);
-    assert_eq!(job.state, JobState::Failed);
-    let err = job.error.unwrap();
-    assert!(err.contains(KEY), "{err}");
-    assert_eq!(f.stored(), [DOCS_DIFF, DOCS]);
+    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+    assert_eq!(std::fs::read(f.dst().join(KEY)).unwrap(), checked);
+    assert_eq!(f.stored(), [KEY, DOCS_DIFF, DOCS]);
+    assert_eq!(job.progress.files_done, job.progress.files_total);
+
+    // The next run finds the clear one, and the target keeps the key it has.
+    let err = f.copy(&["personal/local/docs"]).error.unwrap();
+    assert!(err.contains("on the primary is not an age file"), "{err}");
+    assert_eq!(std::fs::read(f.dst().join(KEY)).unwrap(), checked);
+}
+
+fn recipient() -> String {
+    age::x25519::Identity::generate().to_public().to_string()
+}
+
+/// The stick of a lost primary, copied to from its successor: its key is the only one left that
+/// opens what it holds.
+#[test]
+fn another_locked_key_on_the_target_is_kept() {
+    let (old, new) = (recipient(), recipient());
+    let deep = "local-personal/docs/identity.age";
+    // The recipients on the primary and on the target, and whether they show one key pair.
+    for (ours, theirs, one_pair) in [
+        (Some(&new), Some(&old), false),
+        (Some(&new), None, false),
+        (None, Some(&old), false),
+        (None, None, false),
+        (Some(&old), Some(&old), true),
+    ] {
+        for key in [KEY, deep] {
+            let beside = beside(key, "recipient.txt");
+            let f = parts_fake();
+            let src = f.primary().join("preserver");
+            write(&src.join(key), &locked("old"));
+            if let Some(r) = theirs {
+                write(&src.join(&beside), r.as_bytes());
+            }
+            let job = f.copy(&["personal/local/docs"]);
+            assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+            let before = std::fs::read(f.dst().join(key)).unwrap();
+
+            // Of the same length, as every key 'init' makes: only the bytes tell them apart.
+            let after = locked("new");
+            assert_eq!(before.len(), after.len());
+            write(&src.join(key), &after);
+            let _ = std::fs::remove_file(src.join(&beside));
+            if let Some(r) = ours {
+                write(&src.join(&beside), r.as_bytes());
+            }
+            write(&src.join(DOCS), b"a new archive");
+            // The second run must not find a recipient the first one put there.
+            for _ in 0..2 {
+                let job = f.copy(&["personal/local/docs"]);
+                let there = std::fs::read(f.dst().join(key)).unwrap();
+                assert_eq!(read(&f.dst().join(DOCS)), "a new archive");
+                if one_pair {
+                    assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+                    assert_eq!(there, after);
+                    continue;
+                }
+                assert_eq!(job.state, JobState::Failed);
+                let err = job.error.unwrap();
+                assert!(err.contains("is another key than the one"), "{err}");
+                assert_eq!(there, before, "{key} {ours:?} {theirs:?}");
+                let r = std::fs::read_to_string(f.dst().join(&beside)).ok();
+                assert_eq!(r.as_ref(), theirs);
+            }
+        }
+    }
+}
+
+/// A key swapped on the target itself is seen though its length and the record say nothing new.
+#[test]
+fn a_key_changed_on_the_target_is_kept_too() {
+    let f = parts_fake();
+    f.copy(&["personal"]);
+    let other = locked("yek");
+    write(&f.dst().join(KEY), &other);
+    let err = f.copy(&["personal"]).error.unwrap();
+    assert!(err.contains("is another key than the one"), "{err}");
+    assert_eq!(std::fs::read(f.dst().join(KEY)).unwrap(), other);
+}
+
+/// A recipient alone, without a key, would vouch for the primary's next key.
+#[test]
+fn a_recipient_does_not_go_beside_a_key_it_is_not_shown_to_belong_to() {
+    let f = parts_fake();
+    let src = f.primary().join("preserver");
+    std::fs::remove_file(src.join(KEY)).unwrap();
+    let (home, stale) = (recipient(), recipient());
+    write(&f.home().join("recipient.txt"), home.as_bytes());
+    write(&src.join(parts::RECIPIENT), stale.as_bytes());
+    // The key from home lands in this very run, after the scan found none.
+    for _ in 0..2 {
+        let err = f.copy(&["personal/local/docs"]).error.unwrap();
+        assert!(err.contains("nothing shows that it belongs"), "{err}");
+        assert_eq!(read(&f.dst().join(parts::RECIPIENT)), home);
+    }
+    write(&src.join(KEY), &locked("next"));
+    let err = f.copy(&["personal/local/docs"]).error.unwrap();
+    assert!(err.contains("is another key than the one"), "{err}");
+    let kept = std::fs::read(f.home().join("identity.age")).unwrap();
+    assert_eq!(std::fs::read(f.dst().join(KEY)).unwrap(), kept);
+}
+
+/// `restore` takes the key from any directory above an archive.
+#[test]
+fn a_clear_key_anywhere_in_the_personal_trees_is_left_out() {
+    let clear = b"AGE-SECRET-KEY-1QQQQ";
+    for rel in [
+        "local-personal/identity.age",
+        "local-personal/docs/identity.age",
+        "local-personal/docs/2026-11/Identity.age",
+        "github-repos-personal/Identity.age",
+        "github-repos-personal/o/IDENTITY.AGE",
+    ] {
+        let f = parts_fake();
+        let on_primary = f.primary().join("preserver").join(rel);
+        write(&on_primary, clear);
+        let job = f.copy(&["personal"]);
+        assert_eq!(job.state, JobState::Failed, "{rel}");
+        let err = job.error.unwrap();
+        let want = format!("{rel} on the primary is not an age file");
+        assert!(err.contains(&want), "{err}");
+        assert_eq!(f.stored(), [KEY, BUNDLE, DOCS_DIFF, DOCS, MUSIC]);
+
+        // One an earlier copy left there is named, and a locked one takes its place.
+        write(&f.dst().join(rel), clear);
+        let err = f.copy(&["personal"]).error.unwrap();
+        assert!(err.contains("anyone with this copy"), "{err}");
+        write(&on_primary, &locked("key"));
+        let job = f.copy(&["personal"]);
+        assert_eq!(job.state, JobState::Done, "{:?}", job.error);
+        let there = std::fs::read(f.dst().join(rel)).unwrap();
+        assert_eq!(there, std::fs::read(&on_primary).unwrap());
+    }
+}
+
+/// `age -p -a` locks a key all the same, but `restore` cannot read it.
+#[test]
+fn an_armored_key_is_called_that_and_not_clear() {
+    let armored = crate::testutil::armored(&locked("key"));
+    let f = parts_fake();
+    let on_primary = f.primary().join("preserver").join(KEY);
+    let told = |job: Job| {
+        assert_eq!(job.state, JobState::Failed);
+        let err = job.error.unwrap();
+        assert!(err.contains("ASCII-armored"), "{err}");
+        assert!(!err.contains("not an age file locked"), "{err}");
+        assert!(!err.contains("anyone with this copy"), "{err}");
+    };
+    write(&on_primary, &armored);
+    told(f.copy(&["personal"]));
+    assert!(!f.dst().join(KEY).exists());
+    // Nor is one on the target called clear, or replaced by another key.
+    write(&f.dst().join(KEY), &armored);
+    told(f.copy(&["personal"]));
+    write(&on_primary, &locked("another"));
+    let err = f.copy(&["personal"]).error.unwrap();
+    assert!(err.contains("is another key than the one"), "{err}");
+    assert_eq!(std::fs::read(f.dst().join(KEY)).unwrap(), armored);
+
+    let f = parts_fake();
+    std::fs::remove_file(f.primary().join("preserver").join(KEY)).unwrap();
+    write(&f.home().join("identity.age"), &armored);
+    told(f.copy(&["personal"]));
+}
+
+/// Unreadable is not the same as gone: it may still be the only key.
+#[test]
+fn a_target_key_that_cannot_be_read_is_not_replaced() {
+    let f = parts_fake();
+    f.copy(&["personal"]);
+    let there = f.dst().join(KEY);
+    std::fs::remove_file(&there).unwrap();
+    std::os::unix::fs::symlink("elsewhere", &there).unwrap();
+    let err = f.copy(&["personal"]).error.unwrap();
+    assert!(err.contains("so it was not replaced"), "{err}");
+    assert!(std::fs::symlink_metadata(&there).unwrap().is_symlink());
 }
 
 /// What a part is for: with nothing but the copy, its archives restore.

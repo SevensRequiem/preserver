@@ -1,7 +1,9 @@
+use age::armor::ArmoredReader;
 use age::secrecy::{ExposeSecret, SecretString};
 use age::stream::{StreamReader, StreamWriter};
 use age::{Decryptor, Encryptor, Identity, IdentityFile, Recipient, scrypt, x25519};
 use anyhow::{Context, Result, anyhow, bail};
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -15,19 +17,19 @@ const SCRYPT_MAX_WORK_FACTOR: u8 = 22;
 pub(crate) fn read_recipients(file: &Path) -> Result<Vec<x25519::Recipient>> {
     let text = std::fs::read_to_string(file)
         .with_context(|| format!("{}: run 'preserver init' first", file.display()))?;
-    let recipients = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(|l| {
-            l.parse::<x25519::Recipient>()
-                .map_err(|e| anyhow!("{}: {e}", file.display()))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let recipients = parse_recipients(&text).map_err(|e| anyhow!("{}: {e}", file.display()))?;
     if recipients.is_empty() {
         bail!("{} is empty: run 'preserver init' first", file.display());
     }
     Ok(recipients)
+}
+
+fn parse_recipients(text: &str) -> Result<Vec<x25519::Recipient>, &'static str> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::parse)
+        .collect()
 }
 
 /// Wraps `out` so that what is written comes out encrypted. The caller must `finish()` the writer.
@@ -45,9 +47,34 @@ pub(crate) fn decrypt<R: Read>(identities: &Identities, input: R) -> Result<Stre
     Ok(Decryptor::new(input)?.decrypt(identities.iter().map(|i| i.as_ref() as &dyn Identity))?)
 }
 
-/// Whether `data` is an age file only a passphrase opens, as an `identity.age` must be.
-pub(crate) fn is_locked(data: &[u8]) -> bool {
-    Decryptor::new(data).is_ok_and(|d| d.is_scrypt())
+/// What keeps the keys in an `identity.age` from whoever finds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lock {
+    /// A passphrase, as it must be.
+    Passphrase,
+    /// A passphrase, but in ASCII armor (`age -p -a`), which `unlock` does not read.
+    Armored,
+    /// None: anything but an age file only a passphrase opens.
+    Open,
+}
+
+pub(crate) fn lock_of(data: &[u8]) -> Lock {
+    if Decryptor::new(data).is_ok_and(|d| d.is_scrypt()) {
+        Lock::Passphrase
+    } else if Decryptor::new(ArmoredReader::new(data)).is_ok_and(|d| d.is_scrypt()) {
+        Lock::Armored
+    } else {
+        Lock::Open
+    }
+}
+
+/// Whether two `recipient.txt` name the same keys, and at least one.
+pub(crate) fn same_recipients(a: &[u8], b: &[u8]) -> bool {
+    let keys = |data: &[u8]| -> Option<BTreeSet<String>> {
+        let keys = parse_recipients(std::str::from_utf8(data).ok()?).ok()?;
+        Some(keys.iter().map(ToString::to_string).collect())
+    };
+    keys(a).is_some_and(|k| !k.is_empty() && keys(b) == Some(k))
 }
 
 /// Opens a passphrase-locked `identity.age` and returns the keys inside.
@@ -146,12 +173,35 @@ mod tests {
     #[test]
     fn only_a_passphrase_file_counts_as_locked() {
         let sealed = crate::testutil::locked("AGE-SECRET-KEY-1QQQQ");
-        assert!(is_locked(&sealed));
-        assert!(!is_locked(&sealed[..sealed.len() / 4]), "cut off");
+        assert_eq!(lock_of(&sealed), Lock::Passphrase);
+        assert_eq!(lock_of(&sealed[..sealed.len() / 4]), Lock::Open, "cut off");
         let to = x25519::Identity::generate().to_public();
         let for_a_key = encrypt(&[to], Vec::new()).unwrap().finish().unwrap();
-        assert!(!is_locked(&for_a_key));
-        assert!(!is_locked(b"AGE-SECRET-KEY-1QQQQ") && !is_locked(b""));
+        assert_eq!(lock_of(&for_a_key), Lock::Open);
+        assert_eq!(lock_of(b"AGE-SECRET-KEY-1QQQQ"), Lock::Open);
+        assert_eq!(lock_of(b""), Lock::Open);
+
+        // Armor hides neither what is locked nor what is not.
+        let armored = crate::testutil::armored(&sealed);
+        assert!(armored.starts_with(b"-----BEGIN AGE ENCRYPTED FILE-----"));
+        assert_eq!(lock_of(&armored), Lock::Armored);
+        assert_eq!(lock_of(&armored[..60]), Lock::Open, "cut off");
+        let for_a_key = crate::testutil::armored(&for_a_key);
+        assert_eq!(lock_of(&for_a_key), Lock::Open);
+    }
+
+    #[test]
+    fn recipients_are_the_same_by_the_keys_they_name() {
+        let [a, b] = [0, 1].map(|_| x25519::Identity::generate().to_public().to_string());
+        let same = |x: &str, y: &str| same_recipients(x.as_bytes(), y.as_bytes());
+        assert!(same(&a, &format!("# public key\r\n{a}\r\n")));
+        assert!(same(&format!("{a}\n{b}\n"), &format!("{b}\n{a}\n")));
+        assert!(!same(&a, &b));
+        assert!(!same(&a, &format!("{a}\n{b}\n")));
+        for nothing in ["", "# none\n", "age1x"] {
+            assert!(!same(nothing, nothing), "{nothing:?}");
+            assert!(!same(&a, nothing) && !same(nothing, &a), "{nothing:?}");
+        }
     }
 
     #[test]

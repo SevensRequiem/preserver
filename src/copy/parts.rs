@@ -14,6 +14,8 @@ const GITHUB_TREE: &str = "github-repos-personal";
 /// The locked key, as `init` puts it on the primary, and its recipient.
 pub(super) const KEY: &str = "github-repos-personal/identity.age";
 pub(super) const RECIPIENT: &str = "github-repos-personal/recipient.txt";
+pub(super) const KEY_NAME: &str = "identity.age";
+pub(super) const RECIPIENT_NAME: &str = "recipient.txt";
 pub(crate) const LOCAL_TREE: &str = "local-personal";
 
 pub(crate) fn local(folder: &str) -> String {
@@ -56,7 +58,7 @@ pub(crate) fn takes(sets: &[String], rel: &str) -> bool {
     let mut names = rel.split('/');
     let (tree, name, more) = (names.next(), names.next(), names.next());
     let part = match (tree, name, more) {
-        (Some(GITHUB_TREE), Some("identity.age" | "recipient.txt"), None) => {
+        (Some(GITHUB_TREE), Some(_), None) if is_key(rel) || is_recipient(rel) => {
             return has(ALL) || sets.iter().any(|s| is_part(s));
         }
         (Some(GITHUB_TREE), ..) => GITHUB.to_string(),
@@ -107,9 +109,28 @@ fn has_archive(dir: &Path) -> bool {
             .any(|(rel, ..)| rel.contains('/') && is_archive(rel))
 }
 
-/// A bundle or a local archive, not the key.
+/// A bundle or a local archive, not a key.
 pub(super) fn is_archive(rel: &str) -> bool {
-    rel != KEY && Path::new(rel).extension().is_some_and(|x| x == "age")
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    !name.eq_ignore_ascii_case(KEY_NAME) && Path::new(name).extension().is_some_and(|x| x == "age")
+}
+
+/// Whether a restore may take the file `rel` for a key: it looks in every directory above an
+/// archive, and a filesystem that ignores case opens the name in any.
+pub(super) fn is_key(rel: &str) -> bool {
+    named(rel, KEY_NAME)
+}
+
+pub(super) fn is_recipient(rel: &str) -> bool {
+    named(rel, RECIPIENT_NAME)
+}
+
+fn named(rel: &str, name: &str) -> bool {
+    let tree = rel.split('/').next();
+    matches!(tree, Some(GITHUB_TREE | LOCAL_TREE))
+        && rel
+            .rsplit_once('/')
+            .is_some_and(|(_, n)| n.eq_ignore_ascii_case(name))
 }
 
 /// `sets` with each folder spelled as on the primary, and the parts named there is nothing of.
@@ -171,6 +192,29 @@ mod tests {
         assert!(!takes(&sets, "local-personal/github2"));
         // An owner's directory may have the key's name.
         assert!(!takes(&sets, "github-repos-personal/identity.age/r"));
+        // On a filesystem that ignores case this is the key.
+        assert!(takes(&sets, "github-repos-personal/Identity.AGE"));
+    }
+
+    #[test]
+    fn a_key_is_one_at_any_depth_and_in_any_case() {
+        for rel in [
+            KEY,
+            "github-repos-personal/Identity.age",
+            "local-personal/identity.age",
+            "local-personal/docs/2026-11/IDENTITY.AGE",
+        ] {
+            assert!(is_key(rel) && !is_archive(rel), "{rel}");
+        }
+        for rel in [
+            "github-repos-personal/identity.age/r.bundle.age",
+            "local-personal/my-identity.age",
+            "kit-extra/identity.age",
+            "identity.age",
+        ] {
+            assert!(!is_key(rel), "{rel}");
+        }
+        assert!(is_recipient(RECIPIENT) && is_recipient("local-personal/docs/Recipient.txt"));
     }
 
     #[test]

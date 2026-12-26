@@ -40,6 +40,14 @@ pub(crate) fn locked(text: &str) -> Vec<u8> {
     w.finish().unwrap()
 }
 
+/// An age file in ASCII armor, as `age -a` writes it.
+pub(crate) fn armored(sealed: &[u8]) -> Vec<u8> {
+    use age::armor::{ArmoredWriter, Format};
+    let mut w = ArmoredWriter::wrap_output(Vec::new(), Format::AsciiArmor).unwrap();
+    std::io::Write::write_all(&mut w, sealed).unwrap();
+    w.finish().unwrap()
+}
+
 /// A FIFO at `path`, which a blocking open would wait on forever.
 #[cfg(unix)]
 pub(crate) fn fifo(path: &Path) {
