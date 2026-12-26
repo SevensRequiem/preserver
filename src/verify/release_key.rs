@@ -319,8 +319,7 @@ fn next(local: &Local, state: &State, repo: &str) -> Result<Step> {
     }
     let what = match &state.sum {
         Some(s) => format!(
-            "and its variable {PUB_SUM} names a public key with the SHA-256 {s}. The key here, {file}, has {ours}: another machine or checkout set that variable since. Finish the setup there. If two ran at the same time, the secret may still not be the key the variable names, so send that key again from its backup there:\n{}\nOnce a release signed with it is out, the key here is of no use",
-            local.send(repo, "")
+            "and its variable {PUB_SUM} names a public key with the SHA-256 {s}. The key here, {file}, has {ours}: another machine or checkout set that variable since. Finish the setup there. If two ran at the same time, the secret may still not be the key the variable names, so delete the secret then ({delete}) and run the setup there again, not here. Once a release signed with that key is out, the key here is of no use"
         ),
         None => format!(
             "but not the variable {PUB_SUM}, which is set before the key is sent: nothing says the secret is the key here, {file} (SHA-256 {ours}), and not one another machine set"
@@ -609,31 +608,24 @@ fn check_backup(file: &Path, sealed: &[u8]) -> Result<()> {
 }
 
 impl Local {
-    /// The shell command that sends the key in the backup to the environment, on gh's stdin. gh
-    /// runs only if age opened the backup: it would store an empty secret. `first` is what has to
-    /// happen between the two.
-    fn send(&self, repo: &str, first: &str) -> String {
-        let quoted = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
-        format!(
-            "  (seed=$(age -d -i {} {}) && {first}printf %s \"$seed\" | gh secret set {SECRET} --env {ENVIRONMENT} --repo github.com/{repo})",
-            quoted(&self.identity),
-            quoted(&self.backup)
-        )
-    }
-
-    /// `send`, after the variable that names the key: `sum`. A secret that is `held` may be
-    /// another machine's, so it goes before the variable changes: a command that then fails leaves
-    /// none, not one the variable gives to the key here.
+    /// The shell command that sends the key in the backup to the environment, on gh's stdin, after
+    /// the variable that names it: `sum`. gh runs only if age opened the backup: it would store an
+    /// empty secret. A secret that is `held` may be another machine's, so it goes before the
+    /// variable changes: a command that then fails leaves none, not one the variable gives to the
+    /// key here.
     fn put_back(&self, repo: &str, sum: &str, held: bool) -> String {
+        let quoted = |p: &Path| format!("'{}'", p.display().to_string().replace('\'', r"'\''"));
+        let at = format!("--env {ENVIRONMENT} --repo github.com/{repo}");
         let delete = if held {
-            format!("gh secret delete {SECRET} --env {ENVIRONMENT} --repo github.com/{repo} && ")
+            format!("gh secret delete {SECRET} {at} && ")
         } else {
             String::new()
         };
-        let name = format!(
-            "gh variable set {PUB_SUM} --env {ENVIRONMENT} --repo github.com/{repo} --body {sum} && "
-        );
-        self.send(repo, &(delete + &name))
+        format!(
+            "  (seed=$(age -d -i {} {}) && {delete}gh variable set {PUB_SUM} {at} --body {sum} && printf %s \"$seed\" | gh secret set {SECRET} {at})",
+            quoted(&self.identity),
+            quoted(&self.backup)
+        )
     }
 
     /// Forgets a seed that never reached GitHub. The backup first: one without a public key
@@ -1453,7 +1445,7 @@ exit $fail
             assert!(e.contains("another machine or checkout set"), "{e}");
             assert!(e.contains(&theirs), "{e}");
             assert!(!e.contains("is gone") && !e.contains("put it back"), "{e}");
-            assert!(!e.contains("gh variable set"), "nothing to send: {e}");
+            assert!(!e.contains(" set PRESERVER"), "nothing to send: {e}");
             assert!(w.only_read() && w.key().is_empty());
 
             // Nor does the plan, shown when the environment needs protecting, name that file.
@@ -1686,6 +1678,9 @@ exit $fail
                 assert!(w.at("cfg/release-key.pending.pub").exists());
                 assert!(w.at("cfg/release-key.age").exists());
                 assert!(e.contains(DELETE) && !e.contains("away"), "{e}");
+                // The key here is never sent under a variable that names another.
+                assert_eq!(e.matches("gh secret set").count(), 1, "{e}");
+                assert!(e.contains(&format!("--body {sum} && printf")), "{e}");
 
                 // The same for a key GitHub confirmed once; it also stands in a new one's way.
                 let sent = w.at("cfg/release-key.pub");
