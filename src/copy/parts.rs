@@ -82,27 +82,34 @@ pub(crate) fn spelling(archive: &Path, folder: &str) -> Option<String> {
         .cloned()
 }
 
+/// Whether the primary has a GitHub backup. `init` makes the directory for the key alone, so only
+/// a file below an owner's directory counts. A tree that cannot be read is left to the scan.
+pub(crate) fn has_github(archive: &Path) -> bool {
+    let mut files = Vec::new();
+    let read = super::walk(&archive.join(GITHUB_TREE), "", true, &mut files);
+    read.is_err() || files.iter().any(|(rel, ..)| rel.contains('/'))
+}
+
 /// `sets` with each folder spelled as on the primary, and the parts named there is nothing of.
 pub(crate) fn on_primary(archive: &Path, sets: &[String]) -> (Vec<String>, Vec<String>) {
     let mut missing = Vec::new();
-    let sets =
-        sets.iter()
-            .map(|t| {
-                let (not, name) = match left_out(t) {
-                    Some(n) => ("!", n),
-                    None => ("", t.as_str()),
-                };
-                let there = match folder(name) {
-                    Some(f) => spelling(archive, f).map(|f| local(&f)),
-                    None => (name != GITHUB || archive.join(GITHUB_TREE).is_dir())
-                        .then(|| name.to_string()),
-                };
-                if there.is_none() && not.is_empty() {
-                    missing.push(t.clone());
-                }
-                there.map_or_else(|| t.clone(), |n| format!("{not}{n}"))
-            })
-            .collect();
+    let sets = sets
+        .iter()
+        .map(|t| {
+            let (not, name) = match left_out(t) {
+                Some(n) => ("!", n),
+                None => ("", t.as_str()),
+            };
+            let there = match folder(name) {
+                Some(f) => spelling(archive, f).map(|f| local(&f)),
+                None => (name != GITHUB || has_github(archive)).then(|| name.to_string()),
+            };
+            if there.is_none() && not.is_empty() {
+                missing.push(t.clone());
+            }
+            there.map_or_else(|| t.clone(), |n| format!("{not}{n}"))
+        })
+        .collect();
     (sets, missing)
 }
 
@@ -178,6 +185,16 @@ mod tests {
         let (same, missing) = on_primary(tmp.path(), &sets);
         assert_eq!(same, sets);
         assert_eq!(missing, [local("gone"), GITHUB.to_string()]);
+        // Nor is there a backup when the tree holds the key 'init' put there, or an owner's
+        // directory a first backup did not get to fill.
+        let github = tmp.path().join(GITHUB_TREE);
+        std::fs::create_dir_all(github.join("owner/repo")).unwrap();
+        for key in ["identity.age", "recipient.txt"] {
+            std::fs::write(github.join(key), "key").unwrap();
+        }
+        assert_eq!(on_primary(tmp.path(), &sets).1, missing);
+        std::fs::write(github.join("owner/repo/2026-11-01.bundle.age"), "b").unwrap();
+        assert_eq!(on_primary(tmp.path(), &sets).1, [local("gone")]);
         // On a filesystem that ignores case the archive's own spelling counts.
         let blind = tmp.path().join("local-personal/docs").is_dir();
         let want = blind.then(|| "Docs".to_string());

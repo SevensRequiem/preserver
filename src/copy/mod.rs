@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, UNIX_EPOCH};
@@ -652,8 +653,10 @@ fn execute(
         true,
     )?;
     let mut plan: Plan = plan::plan(&inputs)?;
-    plan.skipped.splice(0..0, scanned.skipped.iter().cloned());
     plan.dropped.splice(0..0, scanned.missing.iter().cloned());
+    // Before the personal files that cannot go: those fail the job, which names them.
+    *prog.left_out.lock().unwrap_or_else(PoisonError::into_inner) = plan.left_out();
+    plan.skipped.splice(0..0, scanned.skipped.iter().cloned());
     let mut skipped = scanned.skipped.clone();
     (env.say)(&plan::render(&plan, &target.name(), &limits));
     prog.bytes_total.store(plan.write, Ordering::Relaxed);
@@ -988,6 +991,7 @@ fn run_job(store: &Store, env: &Env, mut job: Job) -> Result<()> {
     job.attempts += 1;
     job.error = None;
     job.progress = crate::queue::Progress::default();
+    job.left_out.clear();
     store.save(&mut job)?;
 
     let prog = Prog::default();
@@ -1027,6 +1031,8 @@ fn run_job(store: &Store, env: &Env, mut job: Job) -> Result<()> {
     job.progress.bytes_total = prog.bytes_total.load(Ordering::Relaxed);
     job.progress.files_done = prog.files.load(Ordering::Relaxed);
     job.progress.files_total = prog.files_total.load(Ordering::Relaxed);
+    let left_out = prog.left_out.lock();
+    job.left_out = std::mem::take(&mut *left_out.unwrap_or_else(PoisonError::into_inner));
     let gone = |job: &Job| {
         let JobKind::Copy { target, .. } = &job.kind else {
             return None;
@@ -1129,6 +1135,7 @@ fn record(store: &Store, file: &Path, start: Timestamp) -> Result<Vec<String>> {
             }
             Some(serde_json::json!({
                 "state": v["state"], "time": v["time"], "error": v["error"],
+                "left_out": v["left_out"],
             }))
         });
         st.sets.retain(|v| v["name"] != name.as_str());
@@ -1144,6 +1151,7 @@ fn record(store: &Store, file: &Path, start: Timestamp) -> Result<Vec<String>> {
             "state": state,
             "time": Timestamp::now().to_string(),
             "error": j.error.clone().unwrap_or_default(),
+            "left_out": j.left_out,
         });
         if let Some(ran) = ran {
             line["ran"] = ran;
@@ -1248,17 +1256,53 @@ pub(crate) struct Last {
     pub time: Timestamp,
     pub state: String,
     pub error: String,
+    /// What it did not put on the drive although the rule asks for it, and why.
+    pub left_out: Vec<(String, String)>,
 }
 
 impl Last {
-    pub(crate) fn text(last: Option<&Self>, now: &Zoned) -> String {
+    fn text(last: Option<&Self>, now: &Zoned) -> String {
         let Some(l) = last else {
             return "never".into();
         };
-        let why = if l.error.is_empty() { "" } else { ": " };
         let at = rules::local_time(l.time, now);
-        format!("{at}, {}{why}{}", l.state, l.error)
+        if !l.error.is_empty() {
+            return format!("{at}, {}: {}", l.state, l.error);
+        }
+        if l.state == "ok" && !l.left_out.is_empty() {
+            return format!("{at}, ok, but not with everything");
+        }
+        format!("{at}, {}", l.state)
     }
+}
+
+/// What a rule asks for and what came of it, as `copy --list` and the Drives page show it. File
+/// names from a drive are in here, so no control character gets out: one could drive the terminal.
+pub(crate) fn rows(
+    cat: &Catalog,
+    r: &rules::Rule,
+    jobs: &[Job],
+    last: Option<&Last>,
+    now: &Zoned,
+) -> Vec<(&'static str, String)> {
+    let left_out = last.filter(|l| !l.left_out.is_empty()).map(|l| {
+        let each = l
+            .left_out
+            .iter()
+            .map(|(name, why)| format!("{name} ({why})"));
+        each.collect::<Vec<_>>().join("; ")
+    });
+    let next = rules::next_text(r, jobs, last.map(|l| l.time), now);
+    [
+        ("Set to store", Some(rules::describe(&r.sets))),
+        ("Never copied", rules::never_copied(cat, &r.sets)),
+        ("Last run", Some(Last::text(last, now))),
+        ("Left out then", left_out),
+        ("Next run", Some(next)),
+    ]
+    .into_iter()
+    .filter_map(|(name, value)| Some((name, value?.replace(char::is_control, " "))))
+    .collect()
 }
 
 /// The last run of each rule that got to its drive, from `status/copy.json`.
@@ -1274,6 +1318,8 @@ pub(crate) fn last_results(file: &Path) -> HashMap<String, Last> {
             time: ran["time"].as_str()?.parse().ok()?,
             state: ran["state"].as_str()?.to_string(),
             error: ran["error"].as_str().unwrap_or_default().to_string(),
+            // Not in a line an older version wrote.
+            left_out: serde_json::from_value(ran["left_out"].clone()).unwrap_or_default(),
         };
         Some((v["name"].as_str()?.to_string(), last))
     };
@@ -1509,8 +1555,13 @@ fn dry_run(
     ))
 }
 
-/// `copy --list`: per drive what it stores, in the names `--sets` takes.
-fn list_text(rules: &[rules::Rule], jobs: &[Job], last: &HashMap<String, Last>) -> String {
+/// `copy --list`: per drive what it is set to store, in the names `--sets` takes, and how that went.
+fn list_text(
+    cat: &Catalog,
+    rules: &[rules::Rule],
+    jobs: &[Job],
+    last: &HashMap<String, Last>,
+) -> String {
     use std::fmt::Write as _;
     let now = Zoned::now();
     let mut o = String::new();
@@ -1518,20 +1569,19 @@ fn list_text(rules: &[rules::Rule], jobs: &[Job], last: &HashMap<String, Last>) 
         o.push_str("no copy rules; 'preserver copy TARGET -t 24:00:00' adds one\n");
     }
     for r in rules {
-        let last = last.get(&r.id);
         let _ = writeln!(
             o,
-            "{}  {}  every {}{}\n    stores  {}\n    last    {}\n    next    {}",
+            "{}  {}  every {}{}",
             r.id,
             r.target.name(),
             rules::show_interval(r.interval),
             r.size
                 .map(|s| format!(", at most {}", gb(s)))
                 .unwrap_or_default(),
-            rules::describe(&r.sets),
-            Last::text(last, &now),
-            rules::next_text(r, jobs, last.map(|l| l.time), &now)
         );
+        for (name, value) in rows(cat, r, jobs, last.get(&r.id), &now) {
+            let _ = writeln!(o, "    {:<13}  {value}", name.to_ascii_lowercase());
+        }
     }
     for j in jobs {
         if let JobKind::Copy { target, .. } = &j.kind {
@@ -1726,8 +1776,9 @@ fn edit(paths: &Paths, cfg: &Config, id: &str, a: &Args) -> Result<String> {
         .with_context(|| format!("no rule {id}; 'preserver copy --list' shows them"))?;
     let every = a.every.clone();
     let every = every.unwrap_or_else(|| rules::show_interval(rule.interval));
+    let kept = rules::without_lost(&Catalog::embedded()?, &rule.sets);
     let sets = if a.sets.is_empty() {
-        &rule.sets
+        &kept
     } else {
         check_folders(cfg, &a.sets, &rule.sets, &platform::locate)?;
         &a.sets
@@ -1747,7 +1798,10 @@ fn edit(paths: &Paths, cfg: &Config, id: &str, a: &Args) -> Result<String> {
         size,
         &was,
     )?;
-    Ok(format!("{msg}\nstores {}", rules::describe(&rule.sets)))
+    Ok(format!(
+        "{msg}\nset to store {}",
+        rules::describe(&rule.sets)
+    ))
 }
 
 /// `preserver copy`.
@@ -1758,6 +1812,7 @@ pub(crate) fn cli(paths: &mut Paths, cfg: &Config, a: Args) -> Result<()> {
         print!(
             "{}",
             list_text(
+                &Catalog::embedded()?,
                 &rules,
                 &store.jobs()?,
                 &last_results(&paths.status_file("copy"))

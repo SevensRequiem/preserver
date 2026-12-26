@@ -33,7 +33,7 @@ preserver public kernel specs       # mirror some sets (no args: every set)
 preserver copy /mnt/usb --size 32G  # copy what fits onto another drive
 preserver copy usb-label -t 24:00:00  # keep doing it daily whenever it's plugged in
 preserver copy usb-label -t 24:00:00 --sets personal/github,kit,keys  # store only these there
-preserver copy --list               # what each drive stores, its last and next run
+preserver copy --list               # what each drive is set to store, what its last run left out
 preserver copy --edit ID --sets personal,kit  # change that, keep the rest of the rule
 preserver queue list                # jobs and their progress
 preserver queue retry ID

@@ -1333,6 +1333,8 @@ fn fat32_skips_files_over_4_gib_and_says_so() {
     assert!(!t.join("fedora-keys/huge.iso").exists());
     assert_eq!(read(&t.join("fedora-keys/b.gpg")), "key b");
     assert!(!read(&t.join("SHA256SUMS")).contains("huge.iso"));
+    let why = format!("1 of its files: {}", plan::FAT_REASON);
+    assert_eq!(job.left_out, [("keys".to_string(), why)]);
 }
 
 #[test]
@@ -1923,15 +1925,19 @@ fn a_repair_finds_the_copies_of_rules_and_one_off_runs() {
     assert_eq!(found.away, ["gone"]);
 }
 
+fn letters_cfg() -> Config {
+    Config::parse(&format!(
+        "owners = []\nprimary_uuid = \"{PRIMARY}\"\n[[local]]\nname = \"letters\"\npath = \"//nas/x\"\n"
+    ))
+    .unwrap()
+}
+
 /// `copy --edit`: what is not given stays, and `copy --list` says what is stored in the same names.
 #[test]
 fn an_edit_keeps_the_settings_it_does_not_name() {
     let tmp = TempDir::new();
     let paths = crate::testutil::paths(tmp.path());
-    let cfg = Config::parse(&format!(
-        "owners = []\nprimary_uuid = \"{PRIMARY}\"\n[[local]]\nname = \"letters\"\npath = \"//nas/x\"\n"
-    ))
-    .unwrap();
+    let cfg = letters_cfg();
     let target = Target::Dir {
         path: tmp.path().into(),
     };
@@ -1954,13 +1960,16 @@ fn an_edit_keeps_the_settings_it_does_not_name() {
         };
         super::edit(&paths, &cfg, &rule.id, &a)?;
         let r = rules::load(&paths.copy_rules)?.remove(0);
-        let text = list_text(std::slice::from_ref(&r), &[], &HashMap::new());
-        let stores = text.lines().find_map(|l| l.trim().strip_prefix("stores  "));
+        let cat = Catalog::embedded()?;
+        let text = list_text(&cat, std::slice::from_ref(&r), &[], &HashMap::new());
+        let stores = text
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("set to store  "));
         anyhow::Ok((
             r.id == rule.id,
             r.interval,
             r.size,
-            stores.unwrap().to_string(),
+            stores.unwrap().trim().to_string(),
         ))
     };
     for (every, sets, size, want) in [
@@ -2006,7 +2015,23 @@ fn an_edit_keeps_the_settings_it_does_not_name() {
     assert!(edit(None, &[], None).is_err());
     assert!(edit(None, &["nope"], None).is_err());
 
-    // A folder's name is checked against config.toml and, for one no longer there, the drive.
+    // A set the rule leaves out and the catalog lost since does not get in the way of an edit
+    // of something else; typed, it is still refused.
+    let lost = rules::Rule {
+        sets: vec!["keys".into(), "-oldset".into()],
+        ..rule.clone()
+    };
+    rules::save(&paths.copy_rules, vec![lost]).unwrap();
+    assert!(edit(None, &["keys", "-oldset"], None).is_err());
+    let (_, interval, _, stores) = edit(Some("3:00:00"), &[], None).unwrap();
+    assert_eq!((interval, stores.as_str()), (10_800, "personal, keys"));
+}
+
+/// A folder's name is checked against config.toml and, for one no longer there, the drive.
+#[test]
+fn a_folder_nobody_heard_of_is_refused() {
+    let tmp = TempDir::new();
+    let cfg = letters_cfg();
     let token = |f: &str| vec![parts::local(f)];
     let check = |f: &str, kept: &[String], at: DriveAt| {
         check_folders(&cfg, &token(f), kept, &|_| at.clone())
@@ -2023,7 +2048,8 @@ fn an_edit_keeps_the_settings_it_does_not_name() {
 #[test]
 fn list_shows_rules_and_jobs() {
     let f = Fake::new();
-    assert!(list_text(&[], &[], &HashMap::new()).contains("no copy rules"));
+    let cat = Catalog::embedded().unwrap();
+    assert!(list_text(&cat, &[], &[], &HashMap::new()).contains("no copy rules"));
     let target = f.dir_target();
     let rule = rules::Rule {
         id: rules::rule_id(&target),
@@ -2034,6 +2060,7 @@ fn list_shows_rules_and_jobs() {
     };
     let job = f.job(f.dir_target(), &["keys"]);
     let text = list_text(
+        &cat,
         std::slice::from_ref(&rule),
         std::slice::from_ref(&job),
         &HashMap::new(),
@@ -2043,4 +2070,89 @@ fn list_shows_rules_and_jobs() {
         "{text}"
     );
     assert!(text.contains(&job.id), "{text}");
+
+    // An error names files as they are called, and a name may hold anything.
+    let last = Last {
+        time: Timestamp::now(),
+        state: "failed".into(),
+        error: "cannot go: a\u{1b}[2Jb\nc".into(),
+        left_out: vec![("specs".into(), "why\u{7}".into())],
+    };
+    let last = HashMap::from([(rule.id.clone(), last)]);
+    let text = list_text(&cat, std::slice::from_ref(&rule), &[], &last);
+    assert!(text.contains("failed: cannot go: a [2Jb c\n"), "{text:?}");
+    let control = |c: char| c != '\n' && c.is_control();
+    assert!(!text.contains(control), "{text:?}");
+}
+
+/// A run that ends well may have left out things the rule asks for: that has to be seen.
+#[test]
+fn what_a_run_left_out_is_on_record() {
+    let f = Fake::new();
+    let cat = Catalog::embedded().unwrap();
+    let big = vec![7u8; 400_000];
+    f.version("specs", "2026-11-14", &[("intel-sdm/sdm.pdf", &big)]);
+    f.version(
+        "isos",
+        "2026-11-14",
+        &[
+            ("fedora-netinst/a.iso", b"small"),
+            ("fedora-workstation/b.iso", &big),
+        ],
+    );
+    *f.capacity.lock().unwrap() = Some(200_000);
+    let rule = rules::Rule {
+        id: rules::rule_id(&f.dir_target()),
+        interval: 86_400,
+        sets: ["personal/local/new", "keys", "specs", "isos"]
+            .map(String::from)
+            .to_vec(),
+        size: None,
+        target: f.dir_target(),
+    };
+    let paths = crate::testutil::paths(f.tmp.path());
+    rules::save(&paths.copy_rules, vec![rule.clone()]).unwrap();
+    let file = f.tmp.path().join("status/copy.json");
+    let start = Timestamp::now() - jiff::SignedDuration::from_secs(3600);
+    let kind = rule_kind(&paths, &rule.id).unwrap();
+    let queue = || {
+        let primary = PRIMARY.parse().unwrap();
+        f.store.create(&kind, &primary, RULE_PRIORITY).unwrap()
+    };
+    let id = queue().id;
+    f.with_env(|env| work(&f.store, env, Pass::FRESH)).unwrap();
+    assert_eq!(f.store.job(&id).unwrap().state, JobState::Done);
+    record(&f.store, &file, start).unwrap();
+
+    let list = || list_text(&cat, std::slice::from_ref(&rule), &[], &last_results(&file));
+    let text = list();
+    let out = text
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("left out then"))
+        .unwrap_or_else(|| panic!("{text}"));
+    for part in [
+        "personal/local/new (no backups of it on the primary yet)",
+        "specs (the smallest variant",
+        "isos (in part, as ",
+    ] {
+        assert!(out.contains(part), "{part}: {text}");
+    }
+    assert!(!out.contains("keys"), "{text}");
+    assert!(text.contains("ok, but not with everything"), "{text}");
+
+    // A run that finds no drive does not hide it.
+    let mut j = queue();
+    j.state = JobState::Blocked(BlockReason::DriveAbsent);
+    f.store.save(&mut j).unwrap();
+    record(&f.store, &file, start).unwrap();
+    assert_eq!(list(), text);
+    f.store.remove(&j.id).unwrap();
+
+    // Nor is it said of a later run that had room for all of it.
+    *f.capacity.lock().unwrap() = None;
+    f.back_up("local-personal/new/2026-11/L0.tar.zst.age", b"first");
+    queue();
+    f.with_env(|env| work(&f.store, env, Pass::FRESH)).unwrap();
+    record(&f.store, &file, start).unwrap();
+    assert!(!list().contains("left out then"), "{}", list());
 }

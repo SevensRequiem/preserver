@@ -132,7 +132,8 @@ pub enum Command {
         /// Print the plan and write nothing
         #[arg(long)]
         dry_run: bool,
-        /// List what each drive with a rule stores, its last and next run, and the copy jobs
+        /// List what each drive with a rule is set to store, its last run and what that left out,
+        /// its next run, and the copy jobs
         #[arg(long, conflicts_with_all = ["target", "remove"])]
         list: bool,
         /// Remove a copy rule (by id) or cancel a copy job

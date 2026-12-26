@@ -79,6 +79,9 @@ fn dir_names(dir: &Path) -> Vec<String> {
 fn personal_items(cfg: &Config, archive: Option<&Path>) -> Vec<Item> {
     let mut github = Item::new(parts::GITHUB, "GitHub backups", Group::Personal);
     github.bytes = archive.and_then(|a| size(&[a.join("github-repos-personal")]));
+    if archive.is_some_and(|a| !parts::has_github(a)) {
+        github.note = "not backed up yet".into();
+    }
     let mut out = vec![github];
     let mut seen = BTreeSet::new();
     let folder = |name: &str, dir: Option<&str>| {
@@ -122,14 +125,10 @@ fn set_items(cat: &Catalog, archive: Option<&Path>) -> Vec<Item> {
     let mut out = Vec::new();
     for s in sets {
         let mut i = Item::new(&s.name, &s.title, Group::Sets);
-        let (in_place, versioned): (Vec<_>, Vec<_>) = s
-            .sources
-            .iter()
-            .filter(|s| s.on())
-            .partition(|s| s.kind().in_place());
+        let (in_place, whole) = s.primary_only();
         let have = newest(&s.name);
         i.bytes = have.and_then(|(bytes, _)| bytes);
-        if versioned.is_empty() && !in_place.is_empty() {
+        if whole {
             i.note = "nothing of it is copied: git mirrors and repo trees stay on the primary only"
                 .into();
         } else {
@@ -138,10 +137,9 @@ fn set_items(cat: &Catalog, archive: Option<&Path>) -> Vec<Item> {
                 notes.push("nothing on the primary yet".to_string());
             }
             if !in_place.is_empty() {
-                let names: Vec<&str> = in_place.iter().map(|s| s.name.as_str()).collect();
                 notes.push(format!(
                     "not copied: {} (git mirrors and repo trees stay on the primary only)",
-                    names.join(", ")
+                    in_place.join(", ")
                 ));
             }
             i.note = notes.join("; ");
@@ -695,6 +693,13 @@ mod tests {
                 );
             }
         }
+
+        // 'init' makes the directory for the key: that is no backup.
+        std::fs::remove_dir_all(a.join("github-repos-personal")).unwrap();
+        write(a.join("github-repos-personal/identity.age"), 5);
+        let fresh = items(&cat, &cfg, Some(&a), &[]);
+        assert_eq!(fresh[0].token, parts::GITHUB);
+        assert_eq!(fresh[0].note, "not backed up yet");
 
         // Without the primary the list is the same, but for what only it knows.
         let blind = items(&cat, &cfg, None, &[]);

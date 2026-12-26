@@ -147,6 +147,7 @@ impl Store {
                 recheck_seen: 0,
                 known_bad: false,
                 reported: Vec::new(),
+                left_out: Vec::new(),
             };
             let file = self.file(&job.id, "json")?;
             match platform::private_file_new(&file) {

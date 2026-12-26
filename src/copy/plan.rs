@@ -202,6 +202,8 @@ pub(crate) struct Plan {
     /// Selected sets (and `kit`) on the target that lost their place to higher priorities.
     pub deletes: Vec<String>,
     pub dropped: Vec<(String, String)>,
+    /// Sets that go in a smaller variant than they have, and why.
+    pub smaller: Vec<(String, String)>,
     pub skipped: Vec<(String, String)>,
     pub budget: u64,
     pub used: u64,
@@ -211,6 +213,22 @@ pub(crate) struct Plan {
     pub reserve_floor: u64,
     /// Why the target's kit stays as it is although the plan has no room for it.
     pub held: Option<String>,
+}
+
+impl Plan {
+    /// What was asked for and does not go, by name with the reason: things dropped, sets in a
+    /// smaller variant, and per set the files the target cannot hold.
+    pub(crate) fn left_out(&self) -> Vec<(String, String)> {
+        let files = self.sets.iter().filter_map(|s| {
+            let of = |rel: &str| rel.split_once('/').is_some_and(|(set, _)| set == s.name);
+            let mut own = self.skipped.iter().filter(|(rel, _)| of(rel));
+            let (_, why) = own.next()?;
+            let n = own.count() + 1;
+            Some((s.name.clone(), format!("{n} of its files: {why}")))
+        });
+        let named = self.dropped.iter().chain(&self.smaller).cloned();
+        named.chain(files).collect()
+    }
 }
 
 /// A file of an old kit assembly kept in `kit-extra/`: it goes on the target before the
@@ -465,6 +483,19 @@ fn greedy(inp: &Inputs) -> Result<Plan> {
         // The skips of the chosen variant only: what a smaller one leaves out is not news.
         if let Some((_, files)) = s.variants.iter().find(|(v, _)| *v == c.variant) {
             lim.admit(files, &format!("{}/", s.name), &mut p.skipped);
+        }
+        if c.variant != cands[0].variant {
+            let full = &cands[0];
+            p.smaller.push((
+                s.name.clone(),
+                format!(
+                    "in part, as {}: {} needs {}, {} left",
+                    c.variant,
+                    full.variant,
+                    gb(cost(full)),
+                    gb(left)
+                ),
+            ));
         }
         let n = cost(&c);
         left -= n;

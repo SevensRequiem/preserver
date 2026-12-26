@@ -7,7 +7,7 @@ use super::ticks::{self, Group, Item, Place, Room, Ticks};
 use super::{App, Done};
 use crate::catalog::Catalog;
 use crate::config::{Config, DriveId};
-use crate::copy::{self, Last, Was, rules};
+use crate::copy::{self, Was, rules};
 use crate::paths::Paths;
 use crate::platform::{self, DriveAt};
 use crate::queue::{Store, Target};
@@ -16,10 +16,14 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use jiff::Zoned;
 use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 /// How old what is known of the drives may get while the page is open.
 const LOOK_AGAIN: Duration = Duration::from_secs(20);
+
+/// Compiled in, and wanted at every frame: parsed once.
+static CATALOG: LazyLock<Result<Catalog, String>> = LazyLock::new(|| text(Catalog::embedded()));
 
 #[derive(Default)]
 pub(super) struct Form {
@@ -124,6 +128,16 @@ impl Edit {
         let tokens = self.ticks.tokens(&l.items);
         tokens.ok_or_else(|| "nothing is ticked; Remove deletes a rule".into())
     }
+
+    fn request(&self, size: Option<u64>) -> Result<Request, String> {
+        Ok(Request {
+            rule: self.rule.clone(),
+            target: self.target.clone(),
+            every: self.every.clone(),
+            sets: self.tokens()?,
+            size,
+        })
+    }
 }
 
 /// What Save and Preview send off.
@@ -149,14 +163,23 @@ impl Request {
         let was = self.rule.as_ref().map_or(Was::New, Was::Rule);
         let primary = &cfg.primary_uuid;
         let every = self.every.trim();
-        copy::save_rule(paths, primary, &target, every, &self.sets, self.size, &was)
-            .map(|(_, msg)| msg)
+        let sets = self.tokens()?;
+        copy::save_rule(paths, primary, &target, every, &sets, self.size, &was).map(|(_, msg)| msg)
+    }
+
+    /// The tokens to save. They are the rule's own while its ticks are as they were, and may
+    /// leave out a set the catalog lost since.
+    fn tokens(&self) -> Result<Vec<String>> {
+        Ok(rules::without_lost(&Catalog::embedded()?, &self.sets))
+    }
+
+    fn wanted(&self) -> Result<Vec<String>> {
+        rules::resolve_sets(&Catalog::embedded()?, &self.tokens()?)
     }
 
     fn plan(&self, paths: &Paths) -> Result<String> {
         let cfg = Config::load(&paths.cfg)?;
-        let sets = rules::resolve_sets(&Catalog::embedded()?, &self.sets)?;
-        copy::plan_text(&cfg, &self.target(paths, &cfg)?, &sets, self.size)
+        copy::plan_text(&cfg, &self.target(paths, &cfg)?, &self.wanted()?, self.size)
     }
 }
 
@@ -281,12 +304,19 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
             return;
         }
     };
+    let cat = match &*CATALOG {
+        Ok(c) => c,
+        Err(why) => {
+            ui.colored_label(ui.visuals().error_fg_color, why);
+            return;
+        }
+    };
     app.look(&rules);
     if rules.is_empty() {
         ui.label("No drive stores a copy yet.");
     }
     for r in &rules {
-        section(app, ui, r);
+        section(app, ui, r, cat);
         ui.separator();
     }
     if ui.button("Add a drive").clicked() {
@@ -294,14 +324,29 @@ pub(super) fn page(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn section(app: &mut App, ui: &mut egui::Ui, r: &rules::Rule) {
+/// The lines of a rule's section: where the drive is, how often, and what `copy --list` says.
+fn facts(ui: &mut egui::Ui, r: &rules::Rule, place: String, rows: Vec<(&'static str, String)>) {
+    let mut every = format!("every {}", rules::show_interval(r.interval));
+    if let Some(s) = r.size {
+        every = format!("{every}, at most {}", crate::public::gb(s));
+    }
+    egui::Grid::new(("drive", &r.id))
+        .num_columns(2)
+        .show(ui, |ui| {
+            for (name, value) in [("Now", place), ("Copied", every)].into_iter().chain(rows) {
+                ui.weak(name);
+                ui.add(egui::Label::new(value).wrap());
+                ui.end_row();
+            }
+        });
+}
+
+fn section(app: &mut App, ui: &mut egui::Ui, r: &rules::Rule, cat: &Catalog) {
     let Some(snap) = &app.snap else {
         return;
     };
-    let now = Zoned::now();
     let last = snap.last.get(&r.id);
-    let next = rules::next_text(r, &snap.inputs.jobs, last.map(|l| l.time), &now);
-    let last = Last::text(last, &now);
+    let rows = copy::rows(cat, r, &snap.inputs.jobs, last, &Zoned::now());
     let cmd = Command::CopyRule(r.id.clone());
     let can_run = snap
         .model
@@ -311,25 +356,7 @@ fn section(app: &mut App, ui: &mut egui::Ui, r: &rules::Rule) {
     ui.heading(r.target.name());
     let place = app.drives_page.places.get(&r.id);
     let place = place.map_or_else(|| "looking for it...".into(), |p| p.text(&r.target));
-    let mut every = format!("every {}", rules::show_interval(r.interval));
-    if let Some(s) = r.size {
-        every = format!("{every}, at most {}", crate::public::gb(s));
-    }
-    egui::Grid::new(("drive", &r.id))
-        .num_columns(2)
-        .show(ui, |ui| {
-            for (name, value) in [
-                ("Now", place),
-                ("Stores", rules::describe(&r.sets)),
-                ("Copied", every),
-                ("Last run", last),
-                ("Next run", next),
-            ] {
-                ui.weak(name);
-                ui.add(egui::Label::new(value).wrap());
-                ui.end_row();
-            }
-        });
+    facts(ui, r, place, rows);
     if app.drives_page.removing.as_ref() == Some(&r.id) {
         ui.label(
             "Removing deletes this rule and stops its waiting copy. The files on the drive stay as they are.",
@@ -530,19 +557,12 @@ fn settings(ui: &mut egui::Ui, e: &mut Edit) -> Result<Option<u64>, String> {
 
 fn send(app: &App, e: &mut Edit, size: Option<u64>, save: bool) {
     let asked = e.says();
-    let sets = match e.tokens() {
-        Ok(s) => s,
+    let ask = match e.request(size) {
+        Ok(r) => r,
         Err(why) => {
             e.planned = Some((asked, Some(Err(why))));
             return;
         }
-    };
-    let ask = Request {
-        rule: e.rule.clone(),
-        target: e.target.clone(),
-        every: e.every.clone(),
-        sets,
-        size,
     };
     e.planned = (!save).then(|| (asked.clone(), None));
     e.saving = save;
@@ -604,4 +624,101 @@ fn tick_list(ui: &mut egui::Ui, ticks: &mut Ticks, items: &[Item]) {
         });
     }
     ui.add_space(6.0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    fn rule(dir: &TempDir, sets: &[&str]) -> rules::Rule {
+        let target = Target::Dir {
+            path: dir.path().into(),
+        };
+        rules::Rule {
+            id: rules::rule_id(&target),
+            interval: 86_400,
+            sets: sets.iter().map(ToString::to_string).collect(),
+            size: None,
+            target,
+        }
+    }
+
+    /// The catalog lost a set the rule leaves out: nothing on the page shows it, so nothing may
+    /// trip over it.
+    #[test]
+    fn a_rule_with_a_lost_exception_can_be_edited() {
+        let tmp = TempDir::new();
+        let paths = crate::testutil::paths(tmp.path());
+        let text = "owners = []\nprimary_uuid = \"0123-ABCD\"\n";
+        std::fs::create_dir_all(&paths.cfg).unwrap();
+        std::fs::write(paths.cfg.join("config.toml"), text).unwrap();
+        let cfg = Config::load(&paths.cfg).unwrap();
+        let cat = Catalog::embedded().unwrap();
+        let mut r = rule(&tmp, &["keys", "-oldset", "-personal/github"]);
+        r.sets = copy::parts::stored(&r.sets);
+        rules::upsert(&paths.copy_rules, r.clone()).unwrap();
+
+        let mut e = Edit::new(1, Some(r.clone()));
+        let items = ticks::items(&cat, &cfg, None, &r.sets);
+        e.ticks = Ticks::of(&r.sets, &items);
+        e.loaded = Some(Ok(Loaded {
+            items,
+            primary: cfg.primary_uuid,
+        }));
+        e.every = "2:00:00".into();
+        let ask = e.request(None).unwrap();
+        // What Preview plans with, and Save.
+        let wanted = ask.wanted().unwrap();
+        assert_eq!(wanted, rules::rule_sets(&cat, &r).unwrap());
+        ask.save(&paths).unwrap();
+        let saved = rules::load(&paths.copy_rules).unwrap().remove(0);
+        assert_eq!(saved.interval, 7200);
+        assert_eq!(saved.sets, ["keys", "!personal/github"]);
+    }
+
+    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn a_section_says_what_the_last_run_left_out() {
+        let tmp = TempDir::new();
+        let cat = Catalog::embedded().unwrap();
+        let r = rule(&tmp, &["keys", "specs"]);
+        let last = copy::Last {
+            time: "2026-11-14T12:00:00Z".parse().unwrap(),
+            state: "ok".into(),
+            error: String::new(),
+            left_out: vec![("specs".into(), "needs 40.00 GB, 3.00 GB left".into())],
+        };
+        let ctx = egui::Context::default();
+        let mut seen = Vec::new();
+        // A grid only measures on its first pass.
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rows = copy::rows(&cat, &r, &[], Some(&last), &Zoned::now());
+                facts(ui, &r, "there".into(), rows);
+            });
+            // Nothing paints here, and egui panics when the font texture is dropped unseen.
+            out.textures_delta.clear();
+            seen.clear();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut seen));
+        }
+        let after = |name: &str| {
+            let at = seen.iter().position(|t| t == name);
+            at.and_then(|at| seen.get(at + 1))
+                .unwrap_or_else(|| panic!("no {name}: {seen:?}"))
+        };
+        assert_eq!(after("Set to store"), "personal, keys, specs");
+        assert!(after("Last run").ends_with("ok, but not with everything"));
+        assert_eq!(
+            after("Left out then"),
+            "specs (needs 40.00 GB, 3.00 GB left)"
+        );
+    }
 }

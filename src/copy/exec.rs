@@ -17,6 +17,7 @@ use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 const CHUNK: usize = 1 << 20;
@@ -73,7 +74,7 @@ impl std::fmt::Display for Unread {
 
 impl std::error::Error for Unread {}
 
-/// Counters the lane shows as progress, and the stop flag it sets. Relaxed throughout: they
+/// Counters the lane shows as progress, and the stop flag it sets. Relaxed throughout: these
 /// carry no data, and the lane joins the copy thread before it reads them for the record.
 #[derive(Default)]
 pub(crate) struct Prog {
@@ -82,6 +83,8 @@ pub(crate) struct Prog {
     pub files: AtomicU64,
     pub bytes_total: AtomicU64,
     pub files_total: AtomicU64,
+    /// `Plan::left_out` of the run, set before it writes, so a run that fails has it too.
+    pub left_out: Mutex<Vec<(String, String)>>,
 }
 
 pub(crate) struct Ctx<'a> {

@@ -207,16 +207,47 @@ pub(crate) fn resolve_sets(cat: &Catalog, tokens: &[String]) -> Result<Vec<Strin
     Ok(out)
 }
 
-/// The sets of a saved rule. A `-name` the catalog no longer has is ignored, a wanted one
-/// that is gone fails the rule.
-pub(crate) fn rule_sets(cat: &Catalog, r: &Rule) -> Result<Vec<String>> {
-    let tokens: Vec<String> = r
-        .sets
+/// A saved rule's tokens less each `-name` the catalog no longer has: there is nothing for it to
+/// leave out. An edit that keeps the list keeps it like this, since what is saved is checked as
+/// typed names are.
+pub(crate) fn without_lost(cat: &Catalog, tokens: &[String]) -> Vec<String> {
+    tokens
         .iter()
         .filter(|t| parts::left_out(t).is_none_or(|n| known(cat, n)))
         .cloned()
+        .collect()
+}
+
+/// The sets of a saved rule. A `-name` the catalog no longer has is ignored, a wanted one
+/// that is gone fails the rule.
+pub(crate) fn rule_sets(cat: &Catalog, r: &Rule) -> Result<Vec<String>> {
+    resolve_sets(cat, &without_lost(cat, &r.sets))
+}
+
+/// What of the sets a rule's tokens name no copy carries, or `None` when they are copied whole.
+pub(crate) fn never_copied(cat: &Catalog, tokens: &[String]) -> Option<String> {
+    let (plus, minus) = split(tokens);
+    let of: Vec<String> = cat
+        .sets
+        .iter()
+        .filter(|s| (plus.is_empty() || plus.contains(&s.name)) && !minus.contains(&s.name))
+        .filter_map(|s| {
+            let (names, whole) = s.primary_only();
+            if whole {
+                Some(format!("{} (all of it)", s.name))
+            } else if names.is_empty() {
+                None
+            } else {
+                Some(format!("{} ({})", s.name, names.join(", ")))
+            }
+        })
         .collect();
-    resolve_sets(cat, &tokens)
+    (!of.is_empty()).then(|| {
+        format!(
+            "git mirrors and repo trees, which stay on the primary only: {}",
+            of.join("; ")
+        )
+    })
 }
 
 /// What a rule's tokens store, in the names `--sets` takes.
@@ -609,6 +640,26 @@ mod tests {
         );
         assert!(remove(&file, &stale.id).unwrap());
         assert_eq!(load(&file).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn what_no_copy_carries_is_named_for_the_sets_of_the_rule() {
+        let cat = Catalog::embedded().unwrap();
+        let mut some = 0;
+        for s in &cat.sets {
+            let said = never_copied(&cat, &tokens(&[&s.name]));
+            let (names, _) = s.primary_only();
+            assert_eq!(said.is_some(), !names.is_empty(), "{}", s.name);
+            let Some(said) = said else { continue };
+            some += 1;
+            assert!(said.contains(&format!("{} (", s.name)), "{said}");
+            let all = never_copied(&cat, &[]).unwrap();
+            assert!(all.contains(&format!("{} (", s.name)), "{all}");
+            let but = never_copied(&cat, &[format!("-{}", s.name)]).unwrap_or_default();
+            assert!(!but.contains(&format!(": {} (", s.name)), "{but}");
+            assert!(!but.contains(&format!("; {} (", s.name)), "{but}");
+        }
+        assert!(some > 0);
     }
 
     fn job(rule: &str, state: JobState, updated: &str) -> Job {

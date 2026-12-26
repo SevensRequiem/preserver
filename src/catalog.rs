@@ -49,6 +49,18 @@ pub(crate) struct Variant {
 pub(crate) const RESERVED: [&str; 2] = ["personal", "kit"];
 
 impl Set {
+    /// The enabled git mirrors and repo trees, which no copy carries, and whether the set has
+    /// nothing else.
+    pub(crate) fn primary_only(&self) -> (Vec<&str>, bool) {
+        let (in_place, versioned): (Vec<_>, Vec<_>) = self
+            .sources
+            .iter()
+            .filter(|s| s.on())
+            .partition(|s| s.kind().in_place());
+        let whole = versioned.is_empty() && !in_place.is_empty();
+        (in_place.iter().map(|s| s.name.as_str()).collect(), whole)
+    }
+
     /// The listed variants plus an implicit "full" with every source, unless one is named so.
     pub(crate) fn variants(&self) -> Vec<Variant> {
         let mut v = self.variants.clone();

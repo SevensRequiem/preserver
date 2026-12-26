@@ -267,6 +267,9 @@ pub(crate) struct Job {
     /// reported. The ledger is on the drive: a skip is quiet only for a file named here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reported: Vec<String>,
+    /// A copy's last run: what it was asked for and did not put on the target, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<(String, String)>,
 }
 
 /// `<id>.ctl` (or `all.ctl` for every job): written by the CLI and tray only.
