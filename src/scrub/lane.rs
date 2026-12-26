@@ -273,12 +273,12 @@ fn attempt(
     let wanted = |unit: &str| wanted(&cat, !cfg.models.is_empty(), unit);
     let ids: BTreeSet<String> = store.jobs()?.into_iter().map(|j| j.id).collect();
     // `--accept` holds it for as long as it reads a file. Waited for here, since `status::job`
-    // would fail the run.
-    let accepting = status::lock_or_stop(&paths.lock_file("verify"), stop)?;
-    drop(accepting.ok_or(Halt::Stopped)?);
+    // would fail the run, and kept: a child another thread is starting shares a lock let go here
+    // until it runs its program, and taking it again would fail.
+    let lock = status::lock_or_stop(&paths.lock_file("verify"), stop)?.ok_or(Halt::Stopped)?;
 
     let mut sum = Summary::default();
-    let result = status::job(paths, "verify", |paths| {
+    let result = status::job_held(&lock, paths, "verify", |paths| {
         let file = StateFile::new(paths, &job.drive);
         if file.load()?.runs.keys().any(|id| !ids.contains(id)) {
             file.edit(|st| {

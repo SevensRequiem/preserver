@@ -86,9 +86,19 @@ pub(crate) fn job(
     name: &str,
     f: impl FnOnce(&mut Paths) -> Result<()>,
 ) -> Result<()> {
-    let Some(_lock) = try_lock(&paths.lock_file(name))? else {
+    let Some(lock) = try_lock(&paths.lock_file(name))? else {
         bail!("another {name} backup is already running");
     };
+    job_held(&lock, paths, name, f)
+}
+
+/// `job` for a caller that has the job's lock.
+pub(crate) fn job_held(
+    _lock: &File,
+    paths: &mut Paths,
+    name: &str,
+    f: impl FnOnce(&mut Paths) -> Result<()>,
+) -> Result<()> {
     let file = paths.status_file(name);
     let mut st = Status::read(&file);
     st.running = true;
