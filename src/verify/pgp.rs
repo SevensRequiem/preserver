@@ -30,6 +30,9 @@ const KEY_LIMIT: usize = 8 << 10;
 /// most one on a copy and 23 in a file.
 const COPY_REVOCATIONS: usize = 64;
 const FILE_REVOCATIONS: usize = 1024;
+/// Signatures in one signature file or clearsigned document. Each one tried hashes everything it
+/// covers again, a whole tarball for a detached one. Debian signs with the most keys, about three.
+const FILE_SIGNATURES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Signer {
@@ -395,6 +398,13 @@ fn issuer(sig: &Signature) -> String {
         .unwrap_or_default()
 }
 
+fn few(signatures: usize) -> Result<()> {
+    if signatures > FILE_SIGNATURES {
+        bail!("bad signature: the file holds more than {FILE_SIGNATURES} signatures");
+    }
+    Ok(())
+}
+
 /// Checks a detached signature file (binary or armored) over the bytes `open` yields. Every
 /// signature in it must verify; the last one names the signer, as with gpgv.
 pub(crate) fn detached(
@@ -404,9 +414,13 @@ pub(crate) fn detached(
 ) -> Result<Signer> {
     let (sigs, _) = DetachedSignature::from_reader_many(sig)
         .map_err(|e| anyhow::anyhow!("unreadable signature: {e}"))?;
+    let sigs = sigs
+        .take(FILE_SIGNATURES + 1)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("unreadable signature: {e}"))?;
+    few(sigs.len())?;
     let mut signer = None;
     for s in sigs {
-        let s = s.map_err(|e| anyhow::anyhow!("unreadable signature: {e}"))?;
         signer = Some(check(ring, &s.signature, open).context("bad signature")?);
     }
     signer.context("bad signature: the file holds no signature")
@@ -424,6 +438,7 @@ fn cleartext(doc: &[u8]) -> Result<(CleartextSignedMessage, String)> {
         .map_or(text.len(), |e| start + e + SIGNATURE_END.len());
     let (msg, _) = CleartextSignedMessage::from_string(&text[start..end])
         .map_err(|e| anyhow::anyhow!("unreadable clearsigned file: {e}"))?;
+    few(msg.signatures().len())?;
     let covered = msg.signed_text();
     Ok((msg, covered))
 }
@@ -989,6 +1004,29 @@ mod tests {
             verify(&ring, &both, DATA).unwrap().primary,
             other.fingerprint()
         );
+    }
+
+    #[test]
+    fn a_file_of_too_many_signatures_is_refused_before_any_is_tried() {
+        let key = TestKey::new();
+        let ring = keyring(&key.public());
+        let sig = key.sign(DATA);
+        verify(&key.public(), &sig.repeat(FILE_SIGNATURES), DATA).unwrap();
+        let mut open = || panic!("the signed file was read");
+        let err = detached(&ring, &sig.repeat(FILE_SIGNATURES + 1), &mut open).unwrap_err();
+        assert!(err.to_string().contains("more than 16"), "{err}");
+
+        let doc = |n| TestKey::clearsign_many("aaaa  one.iso\n", &vec![(&key, &key, true); n]);
+        let most = doc(FILE_SIGNATURES);
+        clearsigned(&ring, most.as_bytes()).unwrap();
+        release(&ring, most.as_bytes()).unwrap();
+        let over = doc(FILE_SIGNATURES + 1);
+        for err in [
+            clearsigned(&ring, over.as_bytes()).unwrap_err(),
+            release(&ring, over.as_bytes()).unwrap_err(),
+        ] {
+            assert!(err.to_string().contains("more than 16"), "{err}");
+        }
     }
 
     #[test]
