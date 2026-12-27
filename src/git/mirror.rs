@@ -1766,9 +1766,10 @@ mod tests {
         assert_eq!(config(&f), config_of(FORMAT.get()));
     }
 
-    /// The source deleted and made again in the other format.
-    fn recreate(f: &Fixture, format: &str, empty: bool) {
-        std::fs::remove_dir_all(&f.src).unwrap();
+    /// The source made again in the other format. At a new path, which the mirror never records:
+    /// on Windows a git the last fetch started can still hold the old one open.
+    fn recreate(f: &mut Fixture, format: &str, empty: bool) {
+        f.src.set_file_name("again");
         init(&f.src, format);
         if !empty {
             commit(&f.src, "z", "again");
@@ -1780,9 +1781,9 @@ mod tests {
         for (old, new) in [("sha1", "sha256"), ("sha256", "sha1")] {
             for empty in [false, true] {
                 FORMAT.set(old);
-                let f = fixture();
+                let mut f = fixture();
                 f.run().unwrap();
-                recreate(&f, new, empty);
+                recreate(&mut f, new, empty);
                 let before = snapshot(&f.mirror);
                 let msg = format!("{:#}", f.run().unwrap_err());
                 // An empty remote may not advertise a format at all, which reads as sha1.
@@ -1796,9 +1797,9 @@ mod tests {
     fn a_host_mirror_of_the_other_format_starts_afresh() {
         for (old, new) in [("sha1", "sha256"), ("sha256", "sha1")] {
             FORMAT.set(old);
-            let f = fixture();
+            let mut f = fixture();
             run_logged(&f, Trust::Host).0.unwrap();
-            recreate(&f, new, false);
+            recreate(&mut f, new, false);
             run_logged(&f, Trust::Host).0.unwrap();
             f.assert_mirrors("refs/heads/main");
             assert_eq!(config(&f), config_of(new));
@@ -1817,14 +1818,14 @@ mod tests {
     fn a_mirror_holding_nothing_changes_format_in_place() {
         for (old, new) in [("sha1", "sha256"), ("sha256", "sha1")] {
             let tmp = TempDir::new();
-            let f = Fixture {
+            let mut f = Fixture {
                 src: tmp.path().join("src"),
                 mirror: tmp.path().join("m.git"),
                 _tmp: tmp,
             };
             init(&f.src, old);
             f.run().unwrap();
-            recreate(&f, new, false);
+            recreate(&mut f, new, false);
             f.run().unwrap();
             f.assert_mirrors("refs/heads/main");
             assert_eq!(config(&f), config_of(new));
