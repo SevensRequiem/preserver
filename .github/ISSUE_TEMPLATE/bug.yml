@@ -1,0 +1,20 @@
+name: Bug
+description: It's broken, crashes or does the wrong thing
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps to make it happen
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Version and system
+      placeholder: 0.3.1 on Fedora 45
+    validations:
+      required: true

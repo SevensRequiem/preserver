@@ -154,3 +154,7 @@ Rust, with age, gix, ureq, rustls, pgp, minisign-verify, eframe, ksni and zbus.
 - **drive:** `preserver/`: `github-repos-personal/`, `local-personal/`, `public/` (unencrypted), `kit/`, `INDEX.html`
 - **service:** `preserver-daemon`, `preserver-tray` user units; `journalctl --user -u preserver-daemon`
 - **upgrade, uninstall:** `git pull && ./install.sh`, undo with `--rollback`; `--uninstall` keeps config, keys and backups
+
+## Issues
+
+[Open one](https://github.com/SevensRequiem/preserver/issues/new/choose) for a `bug`, an `enhancement`, a `performance` problem or a `question`.

@@ -1,0 +1,21 @@
+name: Performance
+description: It works, but it's slow or uses too much memory
+labels: [performance]
+body:
+  - type: textarea
+    attributes:
+      label: What is slow?
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: How slow?
+      placeholder: 4 seconds to open a 200 MB file
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Version and hardware
+      placeholder: 0.3.1, Ryzen 5 5600X, 16 GB
+    validations:
+      required: true

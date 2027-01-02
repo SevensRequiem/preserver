@@ -1,0 +1,9 @@
+name: Question
+description: How something works, or whether it's meant to
+labels: [question]
+body:
+  - type: textarea
+    attributes:
+      label: Your question
+    validations:
+      required: true
