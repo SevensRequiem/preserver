@@ -1,76 +1,156 @@
-<p align="center"><img src="docs/banner.svg" alt="preserver" width="100%"></p>
+<p align="center"><img src=".github/banner.gif" width="840" alt="preserver"></p>
+<p align="center">
+  <a href="https://ko-fi.com/C0C313F6NI"><img src="https://raw.githubusercontent.com/SevensRequiem/SevensRequiem/main/button-kofi.gif" width="416" alt="ko-fi"></a>
+  <a href="https://requiem.moe"><img src="https://raw.githubusercontent.com/SevensRequiem/SevensRequiem/main/button-site.gif" width="416" alt="requiem.moe"></a>
+</p>
+<p align="center">
+  <img src="https://img.shields.io/github/actions/workflow/status/SevensRequiem/preserver/ci.yml?style=flat-square&labelColor=0b0d17&label=ci" alt="ci">
+  <img src="https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-b48cff?style=flat-square&labelColor=0b0d17" alt="license">
+  <img src="https://img.shields.io/github/last-commit/SevensRequiem/preserver?style=flat-square&labelColor=0b0d17&color=8cd8f0" alt="last commit">
+</p>
 
-preserver backs up to drives you own. It keeps encrypted backups of your GitHub repositories and local folders, and an offline archive of public material: kernel and toolchain sources, specs, distro ISOs, Kiwix wikis, maps and local AI models. A background daemon runs the work as a job queue, and you control it from the CLI, a tray icon or a small GUI.
+# preserver
 
-- **Write without a password, read with one.** Backups are encrypted with [age](https://age-encryption.org) to a public key kept in your home directory. Restoring needs the passphrase-locked identity.
-- **Every download is checked.** Public files are verified against upstream PGP signatures, minisign or published checksums, with signing keys pinned and embedded in the binary. A source with none of those is trusted on first use and flagged if its bytes ever change.
-- **Copies fit the target.** `copy` fills another drive or directory by priority, choosing the largest variant of each set that fits. It handles FAT32 and exFAT limits.
+Backs up GitHub repos, local folders and public archives to drives you own. Runs on Linux; Windows support is unfinished.
 
-Runs on Linux. Windows support is in progress.
+- [age](https://age-encryption.org)-encrypted backups; restoring needs `identity.age` (on the drive) and your password
+- mirrors sources, specs, distro ISOs, Kiwix wikis, maps and AI models
+- checks upstream signatures or checksums; without either, trusts on first use
+- a daemon queues jobs and copies to other drives; CLI, tray, GUI
 
-## Install
+## How to
 
-Requires Rust 1.95+.
+Needs Rust 1.95+, systemd, udisks2, `git`, a signed-in `gh` and an SSH key GitHub accepts, or `transport = "https"`.
 
-```
-git clone https://github.com/SevensRequiem/preserver && cd preserver
-./install.sh
-```
-
-This builds the checkout and installs `preserver` and `preserver-gui` to `~/.local/bin`. It also installs and starts the systemd user units for the tray and the daemon. To install a downloaded release instead, run `./install.sh DIR`, where `DIR` holds the binaries and `SHA256SUMS`. `./install.sh --rollback` switches back to the previous binaries, and `--uninstall` removes everything except your config and backups.
-
-## Setup
-
-1. Copy `docs/config.example.toml` to `~/.config/preserver/config.toml`. Set `owners` (GitHub users or orgs) and `primary_uuid` (the backup drive's filesystem id; `preserver drives` lists them).
-2. Run `preserver init` in a terminal. It creates the key and asks for the restore password. To keep an existing key, run `preserver init --import identity.age` instead.
-
-## Use
-
-```
-preserver personal                  # back up GitHub repos and local folders
-preserver public --list             # catalog sets, sizes, what the drive holds
-preserver public kernel specs       # mirror some sets (no args: every set)
-preserver copy /mnt/usb --size 32G  # copy what fits onto another drive
-preserver copy usb-label -t 24:00:00  # keep doing it daily whenever it's plugged in
-preserver copy usb-label -t 24:00:00 --sets personal/github,kit,keys  # store only these there
-preserver copy --list               # what each drive is set to store, what its last run left out
-preserver copy --edit ID --sets personal,kit  # change that, keep the rest of the rule
-preserver queue list                # jobs and their progress
-preserver queue retry ID
-preserver restore FILE.bundle.age DIR
-preserver verify                    # read the whole archive back and check it
-preserver verify --list             # damage found so far
-preserver verify --repair           # mend what it found, from another copy or upstream
-preserver-gui                       # settings, progress, a tick list per drive, the same actions as the tray
+```sh
+git clone https://github.com/SevensRequiem/preserver && cd preserver && ./install.sh
+install -Dm600 docs/config.example.toml ~/.config/preserver/config.toml
+preserver drives     # find your backup drive's filesystem id
+$EDITOR ~/.config/preserver/config.toml   # set owners and primary_uuid
+preserver init && preserver personal      # choose the restore password, first backup
 ```
 
-`personal`, `public`, `copy` and `verify` add a job to the daemon's queue and return. Add `--foreground` to run the job in the terminal instead. To have the daemon run jobs on a timer, add a `[schedule]` table to the config:
+<details>
+<summary><b>Usage</b>: every command</summary>
 
-```toml
-[schedule]
-personal = "sun 12:30"  # weekly, on a day at a local time
-local = "01:30"         # daily at a local time
-public = "24:00:00"     # interval since the last run
-```
+`personal`, `public`, `kit`, `copy` and `verify` queue a job when the daemon runs; `--foreground` runs it in the terminal.
 
-What a drive stores is a list of names: public sets, `kit`, `user-models` (the models added in Settings) and `personal`, or parts of it: `personal/github` and `personal/local/FOLDER` for each local folder. `-name` leaves one out, and no list means everything, also what is added later. The locked key goes with any part, so each copy restores by itself. Leaving something out later deletes nothing from the drive. Git mirrors and package repo trees stay on the primary only.
+**Backup and restore**
 
-The daemon also reads a quarter of the archive back each week and notifies you of damage. To change that, add `[verify]` with `every = "24:00:00"` or `every = "off"`.
+| command | what it does |
+|---|---|
+| `preserver init [--import IDENTITY_AGE]` | create the age key, or import an `identity.age` |
+| `preserver personal [--local-only] [--transport ssh\|https] [--foreground]` | back up GitHub repos and local folders |
+| `preserver restore FILE DIR` | restore `.bundle.age` or `.tar.zst.age`; `Dnn` needs `L0` |
 
-## Layout
+**Public archive** ([sets and sources](catalog.toml), [design](docs/design.md))
 
-```
-<drive>/preserver/
-  github-repos-personal/<owner>/<repo>/DATE.bundle.age
-  local-personal/<name>/YYYY-MM/{L0,Dnn}.tar.zst.age
-  public/<set>/<version>/   SET.toml, SHA256SUMS
-  INDEX.html
-```
+| command | what it does |
+|---|---|
+| `preserver public [SETS...] [--foreground]` | mirror the named sets, or all of them |
+| `preserver public --list` | catalog sets, sizes and what the primary holds |
+| `preserver public [SETS...] --dry-run` | print what would be fetched, download nothing |
+| `preserver public [SETS...] --first-pass` | run in catalog order instead of by priority |
+| `preserver public [SETS...] --recheck` | download files that failed verification before again |
+| `preserver kit [--dry-run] [--foreground]` | fetch and verify the recovery kit's inputs |
+| `preserver serve --bind ADDR[:PORT] [--tree SET/SOURCE]... [--hours N]` | serve repo trees over plain HTTP; trusted LANs only |
+| `preserver write-iso ISO [DRIVE]` | overwrite a disk with a verified ISO; bare lists disks |
 
-Only the personal folders are encrypted. Everything under `public/` is plain files with checksums, readable without preserver.
+A changed unsigned download is flagged. To accept it, delete its line in `~/.local/state/preserver/tofu.json`, then run `preserver public --recheck`.
 
-`catalog.toml` lists the public sets and their sources. `docs/design.md` has the design.
+**Copies**
 
-## License
+| command | what it does |
+|---|---|
+| `preserver copy TARGET` | copy to a directory, filesystem id or label |
+| `preserver copy TARGET -t HH:MM:SS` | save a rule that repeats the copy |
+| `preserver copy TARGET --sets A,B` | choose sets, `user-models`, `kit`, `personal`; `-name` excludes |
+| `preserver copy TARGET --size 32G` | use at most this much of the target |
+| `preserver copy TARGET --dry-run` | print the plan, write nothing |
+| `preserver copy TARGET --foreground` | run in the terminal |
+| `preserver copy --list` | rules, last and next runs, and copy jobs |
+| `preserver copy --edit ID [--sets A,B] [-t HH:MM:SS] [--size N\|off]` | change a saved rule |
+| `preserver copy --rule ID [--foreground]` | run a saved rule now |
+| `preserver copy --remove ID` | remove a rule or cancel a copy job |
 
-MIT or Apache-2.0.
+`--sets` also takes `personal/github` and `personal/local/FOLDER`. The locked key goes with any personal part. Excluding something deletes nothing from the target.
+
+**Verify**
+
+| command | what it does |
+|---|---|
+| `preserver verify [--foreground]` | read the archive back and compare checksums |
+| `preserver verify --list` | findings so far and when each part was last checked |
+| `preserver verify --repair [--foreground]` | mend findings from another version, a copy or upstream |
+| `preserver verify --accept PATH` | settle a finding you caused by changing or removing files |
+
+**Queue**
+
+| command | what it does |
+|---|---|
+| `preserver queue list [--watch]` | jobs and their progress |
+| `preserver queue show ID` | one job and its log |
+| `preserver queue log ID` | complete log of a job's last run |
+| `preserver queue pause ID`, `pause --all` | pause one job or all |
+| `preserver queue resume ID`, `resume --all`, `resume --drive DRIVE_ID` | resume one job, all, or a drive's |
+| `preserver queue cancel ID` | cancel a job |
+| `preserver queue retry ID` | retry a job |
+| `preserver queue prio ID PRIORITY` | change a job's priority |
+| `preserver queue run` | mount the primary drive and run the queue here |
+
+**Desktop and services**
+
+| command | what it does |
+|---|---|
+| `preserver drives` | primary, registered and removable drives |
+| `preserver open` | mount the backup drive and open the archive |
+| `preserver tray` | run the tray icon |
+| `preserver daemon` | run the queue, schedules and copy rules |
+| `preserver install [--uninstall]` | Windows: register or remove the logon tasks |
+| `preserver-gui` | window: status, actions, settings, drives, public sets, ISOs |
+
+**Everywhere:** `-h`, `--help`; `preserver -V`, `--version`.
+
+</details>
+
+<details>
+<summary><b>Config</b>: <code>config.toml</code></summary>
+
+Start from [`docs/config.example.toml`](docs/config.example.toml).
+
+| key | what it does |
+|---|---|
+| `owners` | GitHub users or orgs to back up (required) |
+| `primary_uuid` | backup drive's filesystem id (required) |
+| `repos` | extra `owner/name` repositories |
+| `models` | Hugging Face models: `{ repo, assets }`, assets default `*.gguf` |
+| `transport` | `ssh` (default) or `https` |
+| `bandwidth_mbit` | public download cap, default 80, 0 for none |
+| `bandwidth_windows` | timed overrides: `from`, `to`, `mbit`, optional `days` |
+| `reserve_percent` | drive space kept free, 0 to 90, default 10 |
+| `[[local]]` `name`, `path` | a folder to back up; `path` is absolute |
+| `[[local]]` `origin` | reserved, nothing reads it yet |
+| `[schedule]` `personal`, `local`, `public` | `"H:MM:SS"` interval, `"HH:MM"` daily, `"sun 12:30"` weekly |
+| `[verify]` `every` | weekly by default; a schedule or `"off"` |
+
+Other files in `~/.config/preserver/`:
+
+| file | what it holds |
+|---|---|
+| `copy.toml` | copy rules, written by `preserver copy` |
+| `drives.d/<id>.toml` | extra drives: `role`, `label` |
+| `hf-token` | Hugging Face token, only for gated models |
+
+</details>
+
+## Stack
+
+Rust, with age, gix, ureq, rustls, pgp, minisign-verify, eframe, ksni and zbus.
+
+## Ops
+
+- **config, keys:** `~/.config/preserver/`; keys in `personal/`, copied to the drive
+- **state, cache:** `~/.local/state/preserver/` (job logs in `logs/`), `~/.cache/preserver/`
+- **drive:** `preserver/`: `github-repos-personal/`, `local-personal/`, `public/` (unencrypted), `kit/`, `INDEX.html`
+- **service:** `preserver-daemon`, `preserver-tray` user units; `journalctl --user -u preserver-daemon`
+- **upgrade, uninstall:** `git pull && ./install.sh`, undo with `--rollback`; `--uninstall` keeps config, keys and backups
